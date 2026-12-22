@@ -3333,6 +3333,401 @@ async fn mcp_dashboard_write_rechecks_live_token_in_transaction() {
 }
 
 #[tokio::test]
+async fn mcp_initialize_lifecycle_and_jsonrpc_response_messages() {
+    let _env = ENV_LOCK.lock().await;
+    std::env::set_var(ENV_NAME, HA_TOKEN);
+    let w = setup_world().await;
+    let (status, created) =
+        create_token(&w.h, &w.admin_cookie, &w.admin_id, &["write:dashboards"]).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let token = created["token"].as_str().unwrap().to_string();
+
+    // Proper MCP lifecycle: initialize -> initialized notification -> tools/list.
+    let initialize = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": { "name": "lifecycle-test", "version": "1.0" }
+        }
+    });
+    let (status, _, bytes) = call_bearer(&w.h.app, Some(&token), &initialize.to_string()).await;
+    assert_eq!(status, StatusCode::OK);
+    let init: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
+    assert_eq!(
+        init["result"]["capabilities"]["tools"]["listChanged"],
+        false
+    );
+
+    // Version negotiation returns the advertised supported version when the
+    // client asks for one this server does not support.
+    let older = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": { "name": "lifecycle-test", "version": "1.0" }
+        }
+    });
+    let (status, _, bytes) = call_bearer(&w.h.app, Some(&token), &older.to_string()).await;
+    assert_eq!(status, StatusCode::OK);
+    let neg: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(neg["result"]["protocolVersion"], "2025-03-26");
+    let bad_init = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "initialize",
+        "params": { "protocolVersion": 123 }
+    });
+    let (status, _, bytes) = call_bearer(&w.h.app, Some(&token), &bad_init.to_string()).await;
+    assert_eq!(status, StatusCode::OK);
+    let bad: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(bad["error"]["code"], -32602);
+
+    let initialized = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+    let (status, _, bytes) = call_bearer(&w.h.app, Some(&token), &initialized.to_string()).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert!(bytes.is_empty());
+
+    let tools_list = json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"});
+    let (status, _, bytes) = call_bearer(&w.h.app, Some(&token), &tools_list.to_string()).await;
+    assert_eq!(status, StatusCode::OK);
+    let list: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 8);
+
+    // Valid JSON-RPC response messages (replies to server requests) are
+    // accepted with 202 and no body, alone or in a batch.
+    let response_messages = [
+        json!({"jsonrpc": "2.0", "id": 7, "result": { "ok": true }}),
+        json!({"jsonrpc": "2.0", "id": "abc", "error": { "code": -32601, "message": "nope" }}),
+        json!([
+            {"jsonrpc": "2.0", "id": 8, "result": {}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"}
+        ]),
+    ];
+    for payload in response_messages {
+        let (status, _, bytes) = call_bearer(&w.h.app, Some(&token), &payload.to_string()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{payload}");
+        assert!(bytes.is_empty(), "{payload}");
+    }
+
+    // In a mixed batch, response/notification entries are omitted and only
+    // request responses remain.
+    let mixed = json!([
+        {"jsonrpc": "2.0", "id": 9, "result": {}},
+        {"jsonrpc": "2.0", "id": 10, "method": "ping"},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"}
+    ]);
+    let (status, _, bytes) = call_bearer(&w.h.app, Some(&token), &mixed.to_string()).await;
+    assert_eq!(status, StatusCode::OK);
+    let responses: Value = serde_json::from_slice(&bytes).unwrap();
+    let responses = responses.as_array().unwrap();
+    assert_eq!(responses.len(), 1);
+    assert_eq!(responses[0]["id"], 10);
+
+    // Malformed response-shaped messages (missing id, or both result+error)
+    // are invalid requests rather than silently accepted.
+    for invalid in [
+        json!({"jsonrpc": "2.0", "result": {}}),
+        json!({"jsonrpc": "2.0", "id": 11, "result": {}, "error": {"code": -1, "message": "x"}}),
+    ] {
+        let (status, _, bytes) = call_bearer(&w.h.app, Some(&token), &invalid.to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{invalid}");
+        let err: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(err["error"]["code"], -32600, "{invalid}");
+    }
+}
+
+#[tokio::test]
+async fn mcp_oversized_batch_and_output_caps_reject_before_effects() {
+    let _env = ENV_LOCK.lock().await;
+    std::env::set_var(ENV_NAME, HA_TOKEN);
+    let w = setup_world().await;
+    let (status, created) =
+        create_token(&w.h, &w.admin_cookie, &w.admin_id, &["write:dashboards"]).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let token = created["token"].as_str().unwrap().to_string();
+
+    // Batch length is checked before any item runs: an overlong batch whose
+    // first item is a write must not create the dashboard.
+    let mut overlong = vec![json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "create_dashboard",
+            "arguments": {
+                "site_id": w.site1,
+                "name": "must not exist",
+                "html": "<p>nope</p>",
+                "slug": "must-not-exist"
+            }
+        }
+    })];
+    for id in 2..=(castellan_core::routes::mcp::MAX_MCP_BATCH_ITEMS + 1) {
+        overlong.push(json!({"jsonrpc": "2.0", "id": id, "method": "ping"}));
+    }
+    assert_eq!(
+        overlong.len(),
+        castellan_core::routes::mcp::MAX_MCP_BATCH_ITEMS + 1
+    );
+    let (status, _, bytes) =
+        call_bearer(&w.h.app, Some(&token), &json!(overlong).to_string()).await;
+    assert_eq!(status, StatusCode::OK);
+    let err: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(err["error"]["code"], -32600);
+    let dashboards: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dashboards")
+        .fetch_one(&w.h.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        dashboards, 0,
+        "overlong batch must not execute its first item"
+    );
+
+    // Seed enough groups/description bytes that several list_groups calls
+    // exceed the aggregate output cap. A following write in the same batch
+    // must not be executed once the batch response budget is exhausted.
+    let long_description = "d".repeat(500);
+    let mut tx = w.h.pool.begin().await.unwrap();
+    for i in 0..500 {
+        sqlx::query(
+            "INSERT INTO groups (id, name, description, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(format!("bulk-group-{i:04}"))
+        .bind(format!("Bulk Group {i:04}"))
+        .bind(&long_description)
+        .bind("2026-01-01T00:00:00Z")
+        .bind("2026-01-01T00:00:00Z")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+
+    let mut batch = Vec::new();
+    for id in 1..=12 {
+        batch.push(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": "list_groups", "arguments": { "limit": 500 } }
+        }));
+    }
+    batch.push(json!({
+        "jsonrpc": "2.0",
+        "id": 13,
+        "method": "tools/call",
+        "params": {
+            "name": "create_dashboard",
+            "arguments": {
+                "site_id": w.site1,
+                "name": "after cap",
+                "html": "<p>after cap</p>",
+                "slug": "after-cap"
+            }
+        }
+    }));
+    let (status, _, bytes) = call_bearer(&w.h.app, Some(&token), &json!(batch).to_string()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(bytes.len() <= castellan_core::routes::mcp::MAX_MCP_RESPONSE_BYTES);
+    let responses: Value = serde_json::from_slice(&bytes).unwrap();
+    let responses = responses.as_array().unwrap();
+    assert!(
+        responses.len() < batch.len(),
+        "batch must stop at the output cap: {}",
+        responses.len()
+    );
+    assert_eq!(responses[0]["result"]["isError"], false);
+    let last = responses.last().unwrap();
+    assert_eq!(last["error"]["code"], -32603);
+    assert_eq!(last["error"]["message"], "response output limit exceeded");
+    let dashboards: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dashboards")
+        .fetch_one(&w.h.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        dashboards, 0,
+        "write after exhausted output cap must not run"
+    );
+}
+
+#[tokio::test]
+async fn mcp_sequential_writes_revocation_and_batch_auth_preservation() {
+    let _env = ENV_LOCK.lock().await;
+    std::env::set_var(ENV_NAME, HA_TOKEN);
+    let w = setup_world().await;
+
+    // Sequential MCP writes: first succeeds and persists, then token revocation
+    // makes the next write fail with 401 without creating anything.
+    let (status, created) =
+        create_token(&w.h, &w.admin_cookie, &w.admin_id, &["write:dashboards"]).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let token = created["token"].as_str().unwrap().to_string();
+    let token_id = created["id"].as_str().unwrap().to_string();
+    let first_result = mcp_tool(
+        &w.h.app,
+        &token,
+        "create_dashboard",
+        json!({
+            "site_id": w.site1,
+            "name": "Sequential one",
+            "html": "<p>one</p>",
+            "slug": "sequential-one"
+        }),
+    )
+    .await;
+    assert_eq!(tool_text(&first_result)["slug"], "sequential-one");
+
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::DELETE,
+        &format!("/api/v1/api-tokens/{token_id}"),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    let blocked = json!({
+        "jsonrpc": "2.0",
+        "id": 20,
+        "method": "tools/call",
+        "params": {
+            "name": "create_dashboard",
+            "arguments": {
+                "site_id": w.site1,
+                "name": "Sequential two",
+                "html": "<p>two</p>",
+                "slug": "sequential-two"
+            }
+        }
+    });
+    let (status, _, _) = call_bearer(&w.h.app, Some(&token), &blocked.to_string()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let slugs: Vec<String> = sqlx::query_scalar("SELECT slug FROM dashboards ORDER BY slug")
+        .fetch_all(&w.h.pool)
+        .await
+        .unwrap();
+    assert_eq!(slugs, vec!["sequential-one".to_string()]);
+
+    // Batch write preservation: a trigger revokes this token inside the first
+    // write transaction (simulating an intervening revocation). The first
+    // item's success response must remain visible alongside the second item's
+    // authorization error, and later items must not run.
+    let (status, created_batch) =
+        create_token(&w.h, &w.admin_cookie, &w.admin_id, &["write:dashboards"]).await;
+    assert_eq!(status, StatusCode::CREATED, "{created_batch}");
+    let batch_token = created_batch["token"].as_str().unwrap().to_string();
+    let batch_token_id = created_batch["id"].as_str().unwrap().to_string();
+    // The id is a server-generated UUID from the token creation response.
+    let trigger_sql = format!(
+        "CREATE TRIGGER revoke_token_after_first_dashboard \
+         AFTER INSERT ON dashboards BEGIN \
+           UPDATE api_tokens SET revoked_at = '2026-12-22T23:59:59Z' WHERE id = '{batch_token_id}'; \
+         END"
+    );
+    sqlx::query(sqlx::AssertSqlSafe(trigger_sql))
+        .execute(&w.h.pool)
+        .await
+        .unwrap();
+
+    let batch = json!([
+        {
+            "jsonrpc": "2.0",
+            "id": 31,
+            "method": "tools/call",
+            "params": {
+                "name": "create_dashboard",
+                "arguments": {
+                    "site_id": w.site1,
+                    "name": "Batch one",
+                    "html": "<p>batch one</p>",
+                    "slug": "batch-one"
+                }
+            }
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 32,
+            "method": "tools/call",
+            "params": {
+                "name": "create_dashboard",
+                "arguments": {
+                    "site_id": w.site1,
+                    "name": "Batch two",
+                    "html": "<p>batch two</p>",
+                    "slug": "batch-two"
+                }
+            }
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 33,
+            "method": "tools/call",
+            "params": {
+                "name": "create_dashboard",
+                "arguments": {
+                    "site_id": w.site1,
+                    "name": "Batch three",
+                    "html": "<p>batch three</p>",
+                    "slug": "batch-three"
+                }
+            }
+        }
+    ]);
+    let (status, _, bytes) = call_bearer(&w.h.app, Some(&batch_token), &batch.to_string()).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "earlier responses must be preserved"
+    );
+    let responses: Value = serde_json::from_slice(&bytes).unwrap();
+    let responses = responses.as_array().unwrap();
+    assert_eq!(responses.len(), 2, "{responses:?}");
+    assert_eq!(responses[0]["id"], 31);
+    assert_eq!(responses[0]["result"]["isError"], false);
+    assert_eq!(responses[1]["id"], 32);
+    assert_eq!(responses[1]["error"]["code"], -32001);
+    assert!(
+        responses[1].get("result").is_none(),
+        "failed item must not claim success"
+    );
+
+    let slugs: Vec<String> = sqlx::query_scalar("SELECT slug FROM dashboards ORDER BY slug")
+        .fetch_all(&w.h.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        slugs,
+        vec!["batch-one".to_string(), "sequential-one".to_string()],
+        "only the first batch write may commit"
+    );
+    let revoked: Option<String> =
+        sqlx::query_scalar("SELECT revoked_at FROM api_tokens WHERE id = ?")
+            .bind(&batch_token_id)
+            .fetch_one(&w.h.pool)
+            .await
+            .unwrap();
+    assert!(revoked.is_some());
+
+    // Subsequent request with the now-revoked token stays rejected.
+    let (status, _, _) = call_bearer(
+        &w.h.app,
+        Some(&batch_token),
+        &json!({"jsonrpc": "2.0", "id": 40, "method": "ping"}).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
 async fn group_membership_expansion_requires_disclosure_acknowledgement() {
     let _env = ENV_LOCK.lock().await;
     std::env::set_var(ENV_NAME, HA_TOKEN);
@@ -3627,6 +4022,18 @@ async fn legacy_python_database_is_rejected_without_modification() {
         .unwrap();
     raw.close().await;
 
+    let bytes_before = std::fs::read(&path).unwrap();
+    let header_before: [u8; 16] = bytes_before[..16].try_into().unwrap();
+    assert_eq!(&header_before, b"SQLite format 3\0");
+    // The legacy fixture must be in rollback-journal mode before the call;
+    // opening it with WAL would flip these header bytes.
+    assert_eq!((bytes_before[18], bytes_before[19]), (1, 1));
+    #[cfg(unix)]
+    let mode_before = {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(&path).unwrap().permissions().mode()
+    };
+
     let err = db::connect(&path)
         .await
         .expect_err("legacy Python DB must be rejected");
@@ -3635,6 +4042,26 @@ async fn legacy_python_database_is_rejected_without_modification() {
         message.contains("legacy Python") && message.contains("distinct"),
         "{message}"
     );
+
+    // Rejection must be byte-for-byte inert: no WAL header rewrite, no
+    // sidecars, no data/permission changes before returning the error.
+    let bytes_after = std::fs::read(&path).unwrap();
+    assert_eq!(bytes_before, bytes_after);
+    assert_eq!(
+        (bytes_after[18], bytes_after[19]),
+        (1, 1),
+        "legacy DB header must not be rewritten to WAL"
+    );
+    let wal = dir.path().join("legacy.db-wal");
+    let shm = dir.path().join("legacy.db-shm");
+    assert!(!wal.exists(), "rejection must not create a WAL sidecar");
+    assert!(!shm.exists(), "rejection must not create an SHM sidecar");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode_after = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode_before, mode_after, "rejection must not chmod DB");
+    }
 
     // Existing data is preserved and no Rust migration table was created.
     let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&path);

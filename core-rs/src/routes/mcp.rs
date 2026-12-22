@@ -21,6 +21,19 @@ use crate::state::AppState;
 use crate::visibility;
 
 const PROTOCOL_VERSION: &str = "2025-03-26";
+/// Bound JSON-RPC batch fan-out and aggregate response bytes so an
+/// authenticated client cannot turn one acceptable request body into unbounded
+/// response memory by fanning out many tool calls.
+pub const MAX_MCP_BATCH_ITEMS: usize = 32;
+pub const MAX_MCP_RESPONSE_BYTES: usize = 1_048_576;
+/// Headroom reserved before executing a batch item that may mutate state, so
+/// an exhausted response budget rejects the write *before* its side effect
+/// rather than committing a write whose response cannot be returned. Dashboard
+/// write responses are metadata-only and well below this bound.
+const MAX_MCP_WRITE_RESPONSE_BYTES: usize = 64 * 1024;
+/// Space kept within the aggregate cap for a compact terminal/error response.
+const RESPONSE_ERROR_RESERVE: usize = 1024;
+const RPC_AUTH_ERROR_CODE: i64 = -32001;
 
 enum CallFailure {
     Tool(String),
@@ -532,6 +545,129 @@ fn rpc_error_value(id: Value, code: i64, message: &str) -> Value {
     })
 }
 
+fn valid_rpc_id(value: &Value) -> bool {
+    matches!(value, Value::Null | Value::String(_) | Value::Number(_))
+}
+
+fn request_error_id(request: &Value) -> Value {
+    match request.get("id") {
+        Some(id) if valid_rpc_id(id) => id.clone(),
+        _ => Value::Null,
+    }
+}
+
+/// A JSON-RPC response received from the client (e.g. a reply to a server
+/// request) has `jsonrpc`, a valid `id`, and exactly one of `result`/`error`;
+/// it must be accepted without producing a response body (HTTP 202).
+fn valid_rpc_response(object: &serde_json::Map<String, Value>) -> bool {
+    let Some(id) = object.get("id") else {
+        return false;
+    };
+    if !valid_rpc_id(id) {
+        return false;
+    }
+    let has_result = object.contains_key("result");
+    let has_error = object.contains_key("error");
+    if has_result == has_error {
+        return false;
+    }
+    if !has_error {
+        return true;
+    }
+    let Some(error) = object.get("error").and_then(Value::as_object) else {
+        return false;
+    };
+    error.get("code").and_then(Value::as_i64).is_some()
+        && error.get("message").and_then(Value::as_str).is_some()
+}
+
+struct CountingWriter {
+    len: usize,
+}
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.len = self.len.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Serialized JSON size without allocating a second copy of the value.
+fn serialized_len(value: &Value) -> usize {
+    let mut writer = CountingWriter { len: 0 };
+    let _ = serde_json::to_writer(&mut writer, value);
+    writer.len
+}
+
+fn is_write_tool_call(request: &Value) -> bool {
+    request.get("method").and_then(Value::as_str) == Some("tools/call")
+        && request
+            .get("params")
+            .and_then(|params| params.get("name"))
+            .and_then(Value::as_str)
+            .is_some_and(|name| matches!(name, "create_dashboard" | "update_dashboard"))
+}
+
+/// Validate the advertised MCP initialize lifecycle. The server advertises a
+/// single protocol version (`2025-03-26`), so protocol negotiation returns that
+/// version (which also satisfies a client asking for it). Malformed optional
+/// fields are rejected as Invalid params.
+fn negotiated_protocol_version(params: Option<&Value>) -> Result<&'static str, &'static str> {
+    let Some(params) = params else {
+        return Ok(PROTOCOL_VERSION);
+    };
+    let Some(object) = params.as_object() else {
+        return Err("Invalid params");
+    };
+    if let Some(version) = object.get("protocolVersion") {
+        match version {
+            Value::String(value) if !value.is_empty() => {}
+            _ => return Err("Invalid params"),
+        }
+    }
+    if object
+        .get("capabilities")
+        .is_some_and(|value| !value.is_object())
+    {
+        return Err("Invalid params");
+    }
+    if object
+        .get("clientInfo")
+        .is_some_and(|value| !value.is_object())
+    {
+        return Err("Invalid params");
+    }
+    Ok(PROTOCOL_VERSION)
+}
+
+/// Append `value` to a batch response while keeping the aggregate serialized
+/// output within the cap. Returns false if it would not fit.
+fn append_with_budget(
+    responses: &mut Vec<Value>,
+    used: &mut usize,
+    limit: usize,
+    value: Value,
+) -> bool {
+    let separator = usize::from(!responses.is_empty());
+    let size = serialized_len(&value);
+    let Some(next) = used
+        .checked_add(separator)
+        .and_then(|n| n.checked_add(size))
+    else {
+        return false;
+    };
+    if next > limit {
+        return false;
+    }
+    *used = next;
+    responses.push(value);
+    true
+}
+
 /// Process one JSON-RPC message. Returns `Ok(None)` for notifications/responses
 /// that must not produce a body (HTTP 202 when nothing else is in the batch).
 async fn process_message(
@@ -546,15 +682,43 @@ async fn process_message(
             "Invalid Request",
         )));
     };
-    let id = request.get("id").cloned().unwrap_or(Value::Null);
-    let has_id = object.contains_key("id");
     if request.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        return Ok(Some(rpc_error_value(id, -32600, "Invalid Request")));
+        return Ok(Some(rpc_error_value(
+            Value::Null,
+            -32600,
+            "Invalid Request",
+        )));
+    }
+    let has_id = object.contains_key("id");
+    let id = request.get("id").cloned().unwrap_or(Value::Null);
+    if has_id && !valid_rpc_id(&id) {
+        return Ok(Some(rpc_error_value(
+            Value::Null,
+            -32600,
+            "Invalid Request",
+        )));
+    }
+    if !object.contains_key("method") {
+        if valid_rpc_response(object) {
+            return Ok(None);
+        }
+        return Ok(Some(rpc_error_value(
+            request_error_id(request),
+            -32600,
+            "Invalid Request",
+        )));
     }
     let Some(method) = request.get("method").and_then(Value::as_str) else {
-        return Ok(Some(rpc_error_value(id, -32600, "Invalid Request")));
+        return Ok(Some(rpc_error_value(
+            request_error_id(request),
+            -32600,
+            "Invalid Request",
+        )));
     };
     if method == "notifications/initialized" {
+        if has_id {
+            return Ok(Some(rpc_error_value(id, -32600, "Invalid Request")));
+        }
         return Ok(None);
     }
     if !has_id {
@@ -562,18 +726,21 @@ async fn process_message(
     }
 
     match method {
-        "initialize" => Ok(Some(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": { "tools": {} },
-                "serverInfo": {
-                    "name": "castellan",
-                    "version": crate::VERSION
+        "initialize" => match negotiated_protocol_version(request.get("params")) {
+            Ok(protocol_version) => Ok(Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": protocol_version,
+                    "capabilities": { "tools": { "listChanged": false } },
+                    "serverInfo": {
+                        "name": "castellan",
+                        "version": crate::VERSION
+                    }
                 }
-            }
-        }))),
+            }))),
+            Err(message) => Ok(Some(rpc_error_value(id, -32602, message))),
+        },
         "ping" => Ok(Some(json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -653,18 +820,73 @@ pub async fn mcp_endpoint(
             if items.is_empty() {
                 return rpc_error(Value::Null, -32600, "Invalid Request");
             }
+            if items.len() > MAX_MCP_BATCH_ITEMS {
+                return rpc_error(
+                    Value::Null,
+                    -32600,
+                    &format!("Invalid Request: batch exceeds {MAX_MCP_BATCH_ITEMS} messages"),
+                );
+            }
             let mut responses = Vec::new();
+            // `[...]` overhead; leave enough headroom for a compact terminal error.
+            let normal_limit = MAX_MCP_RESPONSE_BYTES.saturating_sub(RESPONSE_ERROR_RESERVE);
+            let mut used = 2usize;
             for item in &items {
+                let item_id = request_error_id(item);
+                // A write that cannot fit with its (bounded) success response
+                // is rejected before the tool runs, so it cannot commit
+                // invisibly when the aggregate output cap is exhausted.
+                if is_write_tool_call(item)
+                    && normal_limit.saturating_sub(used) < MAX_MCP_WRITE_RESPONSE_BYTES
+                {
+                    let _ = append_with_budget(
+                        &mut responses,
+                        &mut used,
+                        MAX_MCP_RESPONSE_BYTES,
+                        rpc_error_value(item_id, -32603, "response output limit exceeded"),
+                    );
+                    break;
+                }
                 match process_message(&state, &auth, item).await {
-                    Ok(Some(response)) => responses.push(response),
+                    Ok(Some(response)) => {
+                        if !append_with_budget(&mut responses, &mut used, normal_limit, response) {
+                            let _ = append_with_budget(
+                                &mut responses,
+                                &mut used,
+                                MAX_MCP_RESPONSE_BYTES,
+                                rpc_error_value(item_id, -32603, "response output limit exceeded"),
+                            );
+                            break;
+                        }
+                    }
                     Ok(None) => {}
-                    Err(CallFailure::Auth(err)) => return mcp_auth_response(err),
+                    Err(CallFailure::Auth(err)) => {
+                        // If earlier batch items already succeeded (and may
+                        // have committed writes), return their responses plus
+                        // an error for this item instead of discarding them
+                        // behind a bare 401. Stop processing: remaining items
+                        // must not run under an authorization that just failed.
+                        if responses.is_empty() {
+                            return mcp_auth_response(err);
+                        }
+                        let message = app_error_message(err);
+                        let _ = append_with_budget(
+                            &mut responses,
+                            &mut used,
+                            MAX_MCP_RESPONSE_BYTES,
+                            rpc_error_value(item_id, RPC_AUTH_ERROR_CODE, &message),
+                        );
+                        break;
+                    }
                     Err(CallFailure::Tool(message)) => {
-                        responses.push(rpc_error_value(
-                            item.get("id").cloned().unwrap_or(Value::Null),
-                            -32603,
-                            &message,
-                        ));
+                        if !append_with_budget(
+                            &mut responses,
+                            &mut used,
+                            MAX_MCP_RESPONSE_BYTES,
+                            rpc_error_value(item_id, -32603, &message),
+                        ) {
+                            break;
+                        }
                     }
                 }
             }
@@ -675,7 +897,17 @@ pub async fn mcp_endpoint(
             }
         }
         other => match process_message(&state, &auth, &other).await {
-            Ok(Some(response)) => ok_json(response),
+            Ok(Some(response)) => {
+                if serialized_len(&response) > MAX_MCP_RESPONSE_BYTES {
+                    ok_json(rpc_error_value(
+                        request_error_id(&other),
+                        -32603,
+                        "response output limit exceeded",
+                    ))
+                } else {
+                    ok_json(response)
+                }
+            }
             Ok(None) => StatusCode::ACCEPTED.into_response(),
             Err(CallFailure::Auth(err)) => mcp_auth_response(err),
             Err(CallFailure::Tool(message)) => rpc_error(Value::Null, -32603, &message),

@@ -1,7 +1,7 @@
 //! Process configuration, read from the environment at startup.
 //! Source-available, All Rights Reserved (see LICENSE).
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 
 #[derive(Clone)]
@@ -125,6 +125,17 @@ pub fn default_allowed_hosts(bind: SocketAddr) -> Vec<String> {
         }
     }
     hosts
+}
+
+/// Pick the loopback address the `healthcheck` subcommand connects to. A
+/// wildcard IPv4 listener is reached on 127.0.0.1 and a wildcard IPv6 listener
+/// (`[::]`) must be reached on `[::1]`, not an IPv4 loopback address.
+pub fn healthcheck_connect_ip(bind: SocketAddr) -> IpAddr {
+    match bind.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ip => ip,
+    }
 }
 
 /// Pick the Host header used by the `healthcheck` subcommand. The Host
@@ -320,7 +331,8 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::{
-        default_allowed_hosts, healthcheck_host, validate_allowed_host, validate_token_env_name,
+        default_allowed_hosts, healthcheck_connect_ip, healthcheck_host, validate_allowed_host,
+        validate_token_env_name,
     };
 
     #[test]
@@ -337,6 +349,30 @@ mod tests {
             "castellan.example:8443"
         );
         assert!(healthcheck_host(Some("bad\r\nhost")).is_err());
+    }
+
+    #[test]
+    fn healthcheck_connect_ip_uses_matching_loopback_for_wildcards() {
+        assert_eq!(
+            healthcheck_connect_ip("0.0.0.0:8080".parse().unwrap()),
+            "127.0.0.1".parse::<std::net::IpAddr>().unwrap()
+        );
+        assert_eq!(
+            healthcheck_connect_ip("[::]:8080".parse().unwrap()),
+            "::1".parse::<std::net::IpAddr>().unwrap()
+        );
+        assert_eq!(
+            healthcheck_connect_ip("127.0.0.1:8080".parse().unwrap()),
+            "127.0.0.1".parse::<std::net::IpAddr>().unwrap()
+        );
+        assert_eq!(
+            healthcheck_connect_ip("[::1]:8080".parse().unwrap()),
+            "::1".parse::<std::net::IpAddr>().unwrap()
+        );
+        assert_eq!(
+            healthcheck_connect_ip("[2001:db8::5]:8080".parse().unwrap()),
+            "2001:db8::5".parse::<std::net::IpAddr>().unwrap()
+        );
     }
 
     #[test]

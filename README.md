@@ -180,11 +180,16 @@ implementation; the Python M0 core above is legacy reference code.
     There is deliberately no `allow-same-origin`, and **scripts are disabled
     entirely** (no `allow-scripts`/`script-src`): even sandboxed scripts could
     copy data present in the HTML and navigate themselves to an attacker URL to
-    exfiltrate it. The opaque-origin sandbox plus `connect-src 'none'`/form/
-    frame/object/base/navigate blocks means dashboards are **static** HTML:
-    they cannot fetch Castellan/HA APIs, navigate the frame, or hold live
-    dynamic data (future live dashboards need an explicit safe data-channel
-    design). The CSP does not restrict what data is already present in the HTML
+    exfiltrate it. The opaque-origin sandbox plus `connect-src 'none'` and the
+    form/child-frame/frame/object/base directives keep dashboards **static**
+    HTML: they cannot fetch Castellan/HA APIs, submit forms, embed frames or
+    load plugins, or hold live dynamic data (future live dashboards need an
+    explicit safe data-channel design). The `navigate-to 'none'` directive is
+    retained as a forward-compatible extra but is **not broadly supported by
+    browsers and is not relied upon**: static HTML can still contain links or
+    meta refreshes that navigate the iframe itself (the sandbox prevents
+    top-level navigation), so every URL in a dashboard is deliberate static
+    content. The CSP does not restrict what data is already present in the HTML
     and does not enforce underlying device permissions on viewers; a viewer of
     a dashboard sees exactly the static content deliberately granted to their
     group.
@@ -209,13 +214,21 @@ implementation; the Python M0 core above is legacy reference code.
   and `last_used_at` is updated only after the request body has been read and
   authentication succeeds.
 - **MCP endpoint** (`POST /mcp`, JSON-RPC 2.0, stateless streamable HTTP):
-  supports `initialize` (protocol `2025-03-26`), `notifications/initialized`
+  supports the advertised `initialize` lifecycle (`protocolVersion`
+  `2025-03-26`, `capabilities.tools`, `serverInfo`; unknown requested versions
+  negotiate to the advertised supported version), `notifications/initialized`
   (202, no body), `ping`, `tools/list` and `tools/call`, plus JSON-RPC 2.0
   batches per the 2025-03-26 transport (an array returns an array containing
-  only responses for requests, notifications are omitted, all-notification
-  batches return 202 with no body; invalid entries get `-32600`). Tool errors,
-  scope failures and validation failures return `isError: true`; malformed
-  JSON, unknown methods and unknown tools return JSON-RPC errors. Authentication
+  only responses for requests; notifications and valid client JSON-RPC
+  **response** messages are omitted, all-notification/response-only batches
+  return 202 with no body; malformed response shapes and other invalid entries
+  get `-32600`). Batches are bounded to 32 messages and aggregate serialized
+  response output to 1 MiB: an overlong batch is rejected before any item
+  runs, a write item is not started once remaining output headroom could not
+  carry its response, and hitting the cap stops the remaining batch with a
+  `-32603` error while preserving earlier responses. Tool errors, scope
+  failures and validation failures return `isError: true`; malformed JSON,
+  unknown methods and unknown tools return JSON-RPC errors. Authentication
   runs only after the full request body has been read, so a stalled upload
   cannot hold an authorization that is revoked while it waits; reads are
   authorized at that post-body live check, and privileged dashboard writes
@@ -223,7 +236,11 @@ implementation; the Python M0 core above is legacy reference code.
   the same `BEGIN IMMEDIATE` transaction as the mutation. Linearization: either
   the write commits before a concurrent revocation/demotion, or the revocation
   wins and the write is rejected; a revocation committed before the post-body
-  check rejects the whole request with 401. Tools reuse the same
+  check rejects the whole request with 401. If a later batch item's live
+  authorization fails after earlier items already succeeded, the earlier
+  responses are returned together with a `-32001` JSON-RPC error for the failed
+  item (so committed writes are not hidden behind a bare 401), and no remaining
+  batch items run. Tools reuse the same
   visibility/redaction/validation helpers as REST:
   - `list_sites`, `list_devices` (`site_id`), `list_entities` (`site_id`,
     `domain/area_id/q`), `list_areas` (`site_id`, with `area_limit`/
@@ -282,11 +299,13 @@ implementation; the Python M0 core above is legacy reference code.
   (`core/castellan/`) uses a different, incompatible schema. **There is no
   Python↔Rust migration or compatibility layer, and the Python core is not
   maintained.** Rust deployments must use a **distinct** `CASTELLAN_DB` path
-  from any Python database. `db::connect` detects any non-empty SQLite file
-  with no Rust `_sqlx_migrations` history and refuses to start with a clear
-  error, leaving the existing data untouched (it never attempts a destructive or
-  half-applied migration). Back up and archive a Python DB separately; do not
-  reuse it as the Rust database.
+  from any Python database. Before opening an existing non-empty database with
+  writable SQLite options (WAL mode/permissions), `db::connect` preflights the
+  file read-only/immutable and refuses a non-SQLite file or a SQLite database
+  that has schema tables but no Rust `_sqlx_migrations` history, with a clear
+  error leaving the file bytes, header, permissions and sidecars untouched (it
+  never attempts a destructive or half-applied migration). Back up and archive
+  a Python DB separately; do not reuse it as the Rust database.
 - **Not in this slice yet**: fine-grained allow/deny RBAC policy engine, audit
   log, TOTP/passkeys, OIDC, Postgres, live data-bound dashboards, web UI. The
   Rust core intentionally has no root/UI route; there is no product frontend.
@@ -348,7 +367,9 @@ in-process throttle is per-username and per-instance.
   `localhost` will be rejected unless that name is also allowlisted; do not
   allowlist wildcard/attacker names. HTTP health probes and the container
   `castellan healthcheck` use the first entry in `CASTELLAN_ALLOWED_HOSTS` as
-  their Host header, so a proxy-only allowlist still passes health checks.
+  their Host header, so a proxy-only allowlist still passes health checks; the
+  healthcheck connect target maps wildcard IPv4 binds to `127.0.0.1` and
+  wildcard IPv6 binds (`[::]`) to `[::1]`.
 - **Bootstrap lifecycle**: no bootstrap credential is required by
   `compose.yaml`. Start the stack, then create the first admin interactively
   with `docker compose exec castellan /usr/local/bin/castellan create-admin

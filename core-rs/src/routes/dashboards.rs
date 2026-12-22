@@ -26,10 +26,12 @@ use crate::visibility;
 /// dashboard content and navigate themselves to an attacker URL to exfiltrate
 /// it. `sandbox` without `allow-scripts`/`allow-same-origin` gives the document
 /// an opaque origin with no script execution; the remaining directives block
-/// every network fetch, form, frame, object and base-URL escape. `navigate-to`
-/// is honoured where supported as extra protection against meta-refresh/link
-/// navigation of the frame itself (which is otherwise a deliberate-content
-/// disclosure surface, not a script escape hatch).
+/// network fetch, form submission, child frames, plugins, objects and base-URL
+/// escape. `navigate-to 'none'` is retained only as a forward-compatible extra;
+/// browsers do not broadly support it, so it is NOT relied on. Static HTML can
+/// still contain links or meta refreshes that navigate the iframe itself (and
+/// cannot navigate the top-level page under `sandbox`), which is treated as
+/// deliberate static content rather than a script escape hatch.
 pub const DASHBOARD_CSP: &str = "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; child-src 'none'; object-src 'none'; navigate-to 'none'; frame-ancestors 'self'";
 
 #[derive(Deserialize)]
