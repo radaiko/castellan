@@ -1,0 +1,441 @@
+//! Agentless read-only Home Assistant connector: REST config/states plus
+//! WebSocket registry reads. Never calls HA services, never sends writes.
+//! Source-available, All Rights Reserved (see LICENSE).
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use reqwest::{Client, Url};
+use serde_json::{json, Value};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::Message;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+/// Upper bound for any single HA response or WebSocket message.
+const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct Floor {
+    pub floor_id: String,
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Area {
+    pub area_id: String,
+    pub name: Option<String>,
+    pub floor_id: Option<String>,
+    pub floor_name: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Entity {
+    pub entity_id: String,
+    pub domain: String,
+    pub friendly_name: Option<String>,
+    pub state: Option<String>,
+    pub area_id: Option<String>,
+    pub area_name: Option<String>,
+    pub floor_id: Option<String>,
+    pub floor_name: Option<String>,
+    pub last_updated: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Inventory {
+    pub ha_version: Option<String>,
+    pub location_name: Option<String>,
+    pub floors: Vec<Floor>,
+    pub areas: Vec<Area>,
+    pub entities: Vec<Entity>,
+}
+
+/// Build the shared HTTP client. Redirects are disabled so the bearer token is
+/// never forwarded to a redirect target; timeouts bound every request.
+pub fn build_client() -> Result<Client, String> {
+    Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
+        .user_agent(concat!("castellan-core/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|err| format!("failed to build HTTP client: {err}"))
+}
+
+/// Parse and normalise a site base URL: http(s) only, no embedded credentials,
+/// no query or fragment, at most 300 characters, trailing slash removed.
+pub fn validate_base_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.len() > 300 {
+        return Err("url must be 1-300 characters".to_string());
+    }
+    let parsed =
+        Url::parse(trimmed).map_err(|_| "url must be http(s)://host[:port]".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("url must use http or https".to_string());
+    }
+    if parsed.host_str().is_none() {
+        return Err("url must include a host".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("url must not contain credentials".to_string());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("url must not contain a query string or fragment".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+async fn read_capped(response: reqwest::Response, max: usize) -> Result<Vec<u8>, String> {
+    if response
+        .content_length()
+        .is_some_and(|len| len as usize > max)
+    {
+        return Err("response body too large".to_string());
+    }
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| "failed reading response body".to_string())?;
+        if body.len() + chunk.len() > max {
+            return Err("response body too large".to_string());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+async fn get_json(client: &Client, base: &Url, path: &str, token: &str) -> Result<Value, String> {
+    let url = base
+        .join(path)
+        .map_err(|_| "invalid site URL".to_string())?;
+    let response = client
+        .get(url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|err| {
+            format!(
+                "request to Home Assistant failed: {}",
+                safe_reqwest_error(&err)
+            )
+        })?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!(
+            "Home Assistant returned HTTP {} for {}",
+            status.as_u16(),
+            path
+        ));
+    }
+    let body = read_capped(response, MAX_BODY_BYTES).await?;
+    serde_json::from_slice(&body)
+        .map_err(|_| format!("invalid JSON from Home Assistant for {path}"))
+}
+
+/// Map reqwest errors to a short message that never includes request headers
+/// (and therefore never the bearer token).
+fn safe_reqwest_error(err: &reqwest::Error) -> &'static str {
+    if err.is_timeout() {
+        "timeout"
+    } else if err.is_connect() {
+        "connection failed"
+    } else if err.is_body() || err.is_decode() {
+        "invalid response body"
+    } else {
+        "request error"
+    }
+}
+
+fn ws_url(base: &Url) -> Result<String, String> {
+    let scheme = match base.scheme() {
+        "https" => "wss",
+        "http" => "ws",
+        _ => return Err("unsupported URL scheme".to_string()),
+    };
+    let host = base.host_str().ok_or("site URL has no host")?;
+    let host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    let mut out = format!("{scheme}://{host}");
+    if let Some(port) = base.port() {
+        out.push_str(&format!(":{port}"));
+    }
+    out.push_str(base.path().trim_end_matches('/'));
+    out.push_str("/api/websocket");
+    Ok(out)
+}
+
+async fn registry_calls(base: &Url, token: &str) -> Result<HashMap<String, Vec<Value>>, String> {
+    const COMMANDS: [&str; 4] = [
+        "config/entity_registry/list",
+        "config/device_registry/list",
+        "config/area_registry/list",
+        "config/floor_registry/list",
+    ];
+    let url = ws_url(base)?;
+    let request = url
+        .into_client_request()
+        .map_err(|_| "invalid websocket URL".to_string())?;
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_BODY_BYTES))
+        .max_frame_size(Some(MAX_BODY_BYTES));
+    let connect =
+        tokio_tungstenite::connect_async_tls_with_config(request, Some(config), false, None);
+    let (mut ws, _) = tokio::time::timeout(REQUEST_TIMEOUT, connect)
+        .await
+        .map_err(|_| "Home Assistant websocket connect timeout".to_string())?
+        .map_err(|_| "Home Assistant websocket connect failed".to_string())?;
+
+    let work = async {
+        let first = recv_json(&mut ws).await?;
+        if first.get("type").and_then(Value::as_str) != Some("auth_required") {
+            return Err("unexpected Home Assistant websocket handshake".to_string());
+        }
+        send_json(&mut ws, json!({ "type": "auth", "access_token": token })).await?;
+        let auth = recv_json(&mut ws).await?;
+        if auth.get("type").and_then(Value::as_str) != Some("auth_ok") {
+            return Err("Home Assistant websocket authentication failed".to_string());
+        }
+        for (idx, cmd) in COMMANDS.iter().enumerate() {
+            send_json(&mut ws, json!({ "id": idx + 1, "type": cmd })).await?;
+        }
+        let mut results = HashMap::new();
+        let mut pending: HashMap<u64, &str> = COMMANDS
+            .iter()
+            .enumerate()
+            .map(|(idx, cmd)| ((idx + 1) as u64, *cmd))
+            .collect();
+        while !pending.is_empty() {
+            let msg = recv_json(&mut ws).await?;
+            let Some(id) = msg.get("id").and_then(Value::as_u64) else {
+                continue;
+            };
+            let Some(cmd) = pending.remove(&id) else {
+                continue;
+            };
+            if msg.get("success").and_then(Value::as_bool) != Some(true) {
+                let code = msg
+                    .get("error")
+                    .and_then(|e| e.get("code"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("error");
+                return Err(format!("Home Assistant denied {cmd}: {code}"));
+            }
+            let list = msg
+                .get("result")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            results.insert(cmd.to_string(), list);
+        }
+        Ok(results)
+    };
+    tokio::time::timeout(REQUEST_TIMEOUT, work)
+        .await
+        .map_err(|_| "Home Assistant websocket timeout".to_string())?
+}
+
+type WsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn send_json(ws: &mut WsStream, value: Value) -> Result<(), String> {
+    ws.send(Message::Text(value.to_string().into()))
+        .await
+        .map_err(|_| "Home Assistant websocket send failed".to_string())
+}
+
+async fn recv_json(ws: &mut WsStream) -> Result<Value, String> {
+    loop {
+        let frame = ws
+            .next()
+            .await
+            .ok_or_else(|| "Home Assistant websocket closed".to_string())?
+            .map_err(|_| "Home Assistant websocket error".to_string())?;
+        match frame {
+            Message::Text(text) => {
+                return serde_json::from_str(&text)
+                    .map_err(|_| "invalid JSON from Home Assistant websocket".to_string());
+            }
+            Message::Close(_) => return Err("Home Assistant websocket closed".to_string()),
+            _ => continue,
+        }
+    }
+}
+
+fn str_field(value: &Value, key: &str) -> Option<String> {
+    value.get(key).and_then(Value::as_str).map(str::to_string)
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    s.chars().filter(|c| !c.is_control()).take(max).collect()
+}
+
+/// Fetch the read-only inventory of one Home Assistant instance.
+pub async fn fetch_inventory(
+    client: &Client,
+    base_url: &str,
+    token: &str,
+) -> Result<Inventory, String> {
+    let mut base = Url::parse(base_url).map_err(|_| "invalid site URL".to_string())?;
+    base.set_query(None);
+    base.set_fragment(None);
+    if !base.path().ends_with('/') {
+        let path = format!("{}/", base.path().trim_end_matches('/'));
+        base.set_path(&path);
+    }
+
+    let config = get_json(client, &base, "api/config", token).await?;
+    let states = get_json(client, &base, "api/states", token).await?;
+    let states = states
+        .as_array()
+        .ok_or_else(|| "Home Assistant /api/states returned a non-array".to_string())?;
+    if states.len() > 100_000 {
+        return Err("Home Assistant returned too many entities".to_string());
+    }
+
+    let reg = registry_calls(&base, token).await?;
+    let floors_raw = reg
+        .get("config/floor_registry/list")
+        .cloned()
+        .unwrap_or_default();
+    let areas_raw = reg
+        .get("config/area_registry/list")
+        .cloned()
+        .unwrap_or_default();
+    let devices_raw = reg
+        .get("config/device_registry/list")
+        .cloned()
+        .unwrap_or_default();
+    let entities_raw = reg
+        .get("config/entity_registry/list")
+        .cloned()
+        .unwrap_or_default();
+
+    let floors: Vec<Floor> = floors_raw
+        .iter()
+        .filter_map(|f| {
+            Some(Floor {
+                floor_id: str_field(f, "floor_id")?,
+                name: str_field(f, "name").map(|n| truncate_chars(&n, 255)),
+            })
+        })
+        .collect();
+    let floor_names: HashMap<&str, Option<String>> = floors
+        .iter()
+        .map(|f| (f.floor_id.as_str(), f.name.clone()))
+        .collect();
+
+    let areas: Vec<Area> = areas_raw
+        .iter()
+        .filter_map(|a| {
+            let area_id = str_field(a, "area_id")?;
+            let floor_id = str_field(a, "floor_id");
+            Some(Area {
+                area_id,
+                name: str_field(a, "name").map(|n| truncate_chars(&n, 255)),
+                floor_name: floor_id
+                    .as_deref()
+                    .and_then(|id| floor_names.get(id).cloned().flatten()),
+                floor_id,
+            })
+        })
+        .collect();
+    let area_map: HashMap<&str, &Area> = areas.iter().map(|a| (a.area_id.as_str(), a)).collect();
+
+    let mut device_area: HashMap<String, String> = HashMap::new();
+    for device in &devices_raw {
+        if let (Some(id), Some(area)) = (str_field(device, "id"), str_field(device, "area_id")) {
+            device_area.insert(id, area);
+        }
+    }
+    let mut entity_reg: HashMap<String, &Value> = HashMap::new();
+    for entry in &entities_raw {
+        if let Some(entity_id) = str_field(entry, "entity_id") {
+            entity_reg.insert(entity_id, entry);
+        }
+    }
+
+    let mut entities = Vec::with_capacity(states.len());
+    for state in states {
+        let Some(entity_id) = str_field(state, "entity_id") else {
+            continue;
+        };
+        if entity_id.len() > 255 {
+            continue;
+        }
+        let entry = entity_reg.get(&entity_id).copied();
+        let area_id = entry.and_then(|e| str_field(e, "area_id")).or_else(|| {
+            entry
+                .and_then(|e| str_field(e, "device_id"))
+                .and_then(|device_id| device_area.get(&device_id).cloned())
+        });
+        let area = area_id.as_deref().and_then(|id| area_map.get(id).copied());
+        let floor_id = area.and_then(|a| a.floor_id.clone());
+        let floor_name = area.and_then(|a| a.floor_name.clone());
+        let friendly_name = state
+            .get("attributes")
+            .and_then(|attrs| attrs.get("friendly_name"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| entry.and_then(|e| str_field(e, "name")))
+            .unwrap_or_else(|| entity_id.clone());
+        let domain = entity_id
+            .split_once('.')
+            .map(|(d, _)| d.to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+
+        entities.push(Entity {
+            entity_id,
+            domain: truncate_chars(&domain, 64),
+            friendly_name: Some(truncate_chars(&friendly_name, 255)),
+            state: str_field(state, "state").map(|s| truncate_chars(&s, 255)),
+            area_name: area.and_then(|a| a.name.clone()),
+            area_id,
+            floor_id,
+            floor_name,
+            last_updated: str_field(state, "last_updated"),
+        });
+    }
+
+    Ok(Inventory {
+        ha_version: str_field(&config, "version"),
+        location_name: str_field(&config, "location_name"),
+        floors,
+        areas,
+        entities,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_validation() {
+        assert_eq!(
+            validate_base_url(" https://ha.example/ha/ ").unwrap(),
+            "https://ha.example/ha"
+        );
+        assert!(validate_base_url("ftp://ha.example").is_err());
+        assert!(validate_base_url("https://user:pass@ha.example").is_err());
+        assert!(validate_base_url("https://ha.example/?x=1").is_err());
+        assert!(validate_base_url("not a url").is_err());
+    }
+
+    #[test]
+    fn ws_url_keeps_path_prefix_and_port() {
+        let base = Url::parse("https://ha.example:8123/ha/").unwrap();
+        assert_eq!(
+            ws_url(&base).unwrap(),
+            "wss://ha.example:8123/ha/api/websocket"
+        );
+        let base = Url::parse("http://10.0.0.2:8123/").unwrap();
+        assert_eq!(ws_url(&base).unwrap(), "ws://10.0.0.2:8123/api/websocket");
+    }
+}

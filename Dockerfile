@@ -22,7 +22,11 @@ COPY core-rs/src ./src
 RUN find src -type f -exec touch {} + && cargo build --release --locked
 
 FROM docker.io/library/debian@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
-RUN install -d -m 0700 -o 10001 -g 10001 /data
+# reqwest's rustls backend verifies HTTPS against the system trust store.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && install -d -m 0700 -o 10001 -g 10001 /data
 COPY --from=builder /repo/core-rs/target/release/castellan /usr/local/bin/castellan
 USER 10001:10001
 ENV CASTELLAN_BIND=0.0.0.0:8080 \

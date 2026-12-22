@@ -25,6 +25,8 @@ pub struct AppState {
     /// Bounds concurrent Argon2 operations so unauthenticated login traffic
     /// cannot exhaust CPU/memory or the blocking thread pool.
     pub argon2_slots: Arc<Semaphore>,
+    /// Shared HTTP client for read-only Home Assistant connector calls.
+    pub http: reqwest::Client,
 }
 
 impl AppState {
@@ -48,6 +50,8 @@ impl AppState {
             dummy_hash: Arc::new(dummy_hash),
             login_throttle: Arc::new(LoginThrottle::new()),
             argon2_slots: Arc::new(Semaphore::new(slots)),
+            http: crate::connector::build_client()
+                .expect("HTTP client configuration must be valid"),
         }
     }
 

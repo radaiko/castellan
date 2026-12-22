@@ -70,7 +70,22 @@ async fn serve() -> Result<(), String> {
     }
 
     let bind = config.bind;
-    let app = routes::router(AppState::new(pool, config));
+    let sync_seconds = config.sync_seconds;
+    let state = AppState::new(pool, config);
+    let app = routes::router(state.clone());
+    if state.config.sync_enabled {
+        let loop_state = state.clone();
+        let interval = Duration::from_secs(sync_seconds);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await; // first tick fires immediately; skip it
+            loop {
+                ticker.tick().await;
+                castellan_core::sync::sync_all(&loop_state).await;
+            }
+        });
+    }
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .map_err(|err| format!("failed to bind {bind}: {err}"))?;

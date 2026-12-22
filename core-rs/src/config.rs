@@ -15,6 +15,10 @@ pub struct Config {
     /// Add the `Secure` attribute to the session cookie (`CASTELLAN_COOKIE_SECURE`,
     /// default true; set to `false` only for local plain-HTTP development).
     pub cookie_secure: bool,
+    /// Background sync interval in seconds (`CASTELLAN_SYNC_SECONDS`, 10..=86400, default 60).
+    pub sync_seconds: u64,
+    /// Enable the background sync loop (`CASTELLAN_NO_LOOP=1` disables it).
+    pub sync_enabled: bool,
     /// Optional first-run admin bootstrap (`CASTELLAN_ADMIN_USERNAME` +
     /// `CASTELLAN_ADMIN_PASSWORD`). Used only while the users table is empty.
     /// The password is never stored in plaintext and never logged.
@@ -30,6 +34,8 @@ impl std::fmt::Debug for Config {
             .field("db_path", &self.db_path)
             .field("session_ttl_secs", &self.session_ttl_secs)
             .field("cookie_secure", &self.cookie_secure)
+            .field("sync_seconds", &self.sync_seconds)
+            .field("sync_enabled", &self.sync_enabled)
             .field(
                 "bootstrap_admin",
                 &self.bootstrap_admin.as_ref().map(|(user, _)| user.as_str()),
@@ -114,11 +120,25 @@ impl Config {
             (None, None) => None,
         };
 
+        let sync_seconds: u64 = match std::env::var("CASTELLAN_SYNC_SECONDS") {
+            Ok(v) => v
+                .trim()
+                .parse()
+                .map_err(|_| "CASTELLAN_SYNC_SECONDS must be an integer (seconds)".to_string())?,
+            Err(_) => 60,
+        };
+        let sync_seconds = sync_seconds.clamp(10, 86_400);
+        let sync_enabled = std::env::var("CASTELLAN_NO_LOOP")
+            .map(|v| v.trim() != "1")
+            .unwrap_or(true);
+
         Ok(Self {
             bind,
             db_path,
             session_ttl_secs: ttl_hours.saturating_mul(3600),
             cookie_secure,
+            sync_seconds,
+            sync_enabled,
             bootstrap_admin,
         })
     }
@@ -129,6 +149,8 @@ impl Config {
             db_path: db_path.into(),
             session_ttl_secs: 3600,
             cookie_secure: true,
+            sync_seconds: 60,
+            sync_enabled: false,
             bootstrap_admin: None,
         }
     }

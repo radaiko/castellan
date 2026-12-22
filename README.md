@@ -16,18 +16,12 @@ management (updates, backups, health).
 - Contributing (prior permission and copyright assignment required for outside patches): [CONTRIBUTING.md](CONTRIBUTING.md)
 - CI: `.github/workflows/ci.yml` — fmt, clippy, tests, `cargo audit`, container build + hardened smoke test
 
-## Current state — M0 vertical slice
+## Current state
 
-Implemented so far:
-
-- **Core** (`core/castellan`): FastAPI app with a SQLite store, site registry,
-  inventory sync loop and a minimal read-only web page.
-- **Connector** (agentless, read-only): queries one Home Assistant over its
-  REST + WebSocket API (`/api/config`, `/api/states`, entity/device/area/floor
-  registries) and stores version, counts and an entity cache.
-- **Secrets rule**: the Core never stores a token. A site references an
-  environment variable name (`token_env`), and the token is read only from the
-  process environment when syncing.
+The Rust core (`core-rs/`) is the product and owns identity (users, groups,
+sessions) plus the M0 site registry and read-only Home Assistant connector.
+The original Python M0 core (`core/castellan/`) is legacy reference code and is
+not developed further.
 
 Not implemented yet (see `PLAN.md`): user/group RBAC, mirroring, dashboards,
 fleet updates, Mode B proxy, mobile shells.
@@ -63,11 +57,10 @@ python -m castellan.cli sync
 python -m castellan.cli sites
 ```
 
-## Rust core (`core-rs/`) — identity slice
+## Rust core (`core-rs/`) — identity, sites and read-only connector
 
-The new core is a Rust service (axum + sqlx/SQLite). This first slice owns
-local accounts, login sessions and group management; the Python M0 core above is
-still present and untouched.
+The core is a Rust service (axum + sqlx/SQLite). It is the only maintained
+implementation; the Python M0 core above is legacy reference code.
 
 - **Login**: username + password (Argon2id), server-side sessions stored as
   SHA-256 hashes, session cookie `HttpOnly; SameSite=Strict; Secure` by default
@@ -92,11 +85,38 @@ still present and untouched.
   bootstrap. Alternatively run `castellan create-admin --username NAME` which
   reads the password from the terminal/stdin. Passwords are never accepted on
   the command line or logged.
+- **Sites** (admin-only until RBAC exists): `GET/POST /api/v1/sites`,
+  `GET/PATCH/DELETE /api/v1/sites/{id}`, `POST /api/v1/sites/{id}/sync`,
+  `GET /api/v1/sites/{id}/entities` (`domain`, `q`, `area_id`, `limit`,
+  `offset`) and `GET /api/v1/sites/{id}/areas`. Creating a site syncs it
+  immediately; sync failures are stored in `status.error` while the last-known
+  inventory stays visible.
+- **Connector** (agentless, read-only): GET `/api/config` and `/api/states`
+  over REST plus WebSocket registry reads (`config/entity_registry/list`,
+  `device_registry/list`, `area_registry/list`, `floor_registry/list`).
+  Status exposes HA version, location, entity/unavailable/area/floor counts and
+  `last_seen_at`; cached entities carry friendly name, state, area and floor.
+  It never calls HA services and never writes.
+  - **Secrets rule**: the DB stores only `token_env` (an env-var *name*). The
+    token is read from the process environment at sync time, wrapped in a
+    zeroizing buffer and dropped after the sync; it is never stored, logged or
+    returned. Reserved names are refused: `CASTELLAN_*`, `LD_*`, `DYLD_*`,
+    `RUST*`, `CARGO*`, `AWS_*`, `GITHUB_*`, `PATH`, `HOME`, `USER`, etc.
+  - **Outbound hardening**: redirects are disabled (the bearer token is never
+    forwarded to a redirect target), requests and WS reads time out (5s
+    connect / 15s overall), response/WS bodies are capped at 16 MiB, base URLs
+    must be `http(s)` with no embedded credentials/query/fragment, and error
+    messages contain only status codes/paths — never headers or tokens.
+  - Background sync runs every `CASTELLAN_SYNC_SECONDS` (10–86400, default 60);
+    `CASTELLAN_NO_LOOP=1` disables it. Inventory replacement is a single
+    `BEGIN IMMEDIATE` transaction.
 - **Config env**: `CASTELLAN_BIND` (default `0.0.0.0:8080`), `CASTELLAN_DB`
   (default `castellan.db`), `CASTELLAN_SESSION_TTL_HOURS` (168, max 720),
-  `CASTELLAN_COOKIE_SECURE` (true), `RUST_LOG`.
+  `CASTELLAN_COOKIE_SECURE` (true), `CASTELLAN_SYNC_SECONDS` (60),
+  `CASTELLAN_NO_LOOP`, `RUST_LOG`, plus site token variables (for example
+  `HA_HOME_TOKEN`).
 - **Not in this slice yet**: roles with allow/deny grants (RBAC policy engine),
-  TOTP/passkeys, OIDC, audit log, Postgres, web UI.
+  audit log, filtered user-facing views, TOTP/passkeys, OIDC, Postgres, web UI.
 - **Security hardening (post-review)**:
   - Per-username login throttle (10 failures / 15 min → HTTP 429 +
     `Retry-After`; unknown usernames tracked identically; success resets), same
@@ -161,7 +181,7 @@ when SQLite is unreachable. SQLite lives in the `/data` volume. (Podman's
 default OCI image format ignores `HEALTHCHECK`; pass `--format docker` to
 `podman build` if you want it.)
 
-## API (M0, Python core)
+## API (legacy Python M0 reference; the Rust core exposes the same site routes admin-only, plus auth/users/groups)
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -178,9 +198,8 @@ default OCI image format ignores `HEALTHCHECK`; pass `--format docker` to
 ## Layout
 
 ```
-core/castellan/   Python package: app.py, store.py, connector.py, sync.py, cli.py
-core/tests/       pytest suite (store + API with a fake connector)
-web/              minimal static page
+core-rs/          Rust core: auth, users, groups, sites, read-only HA connector, deployment
+core/castellan/   legacy Python M0 reference (not developed further)
 PLAN.md           product/architecture plan
 ```
 

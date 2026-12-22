@@ -4,11 +4,13 @@
 
 pub mod auth;
 pub mod config;
+pub mod connector;
 pub mod db;
 pub mod error;
 pub mod models;
 pub mod routes;
 pub mod state;
+pub mod sync;
 pub mod throttle;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
