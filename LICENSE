@@ -1,0 +1,17 @@
+Copyright (c) 2026 Aiko Radlingmayr. All rights reserved.
+
+This source code is published for viewing and review only. No licence is
+granted to use, copy, modify, distribute, sublicense, publish, fork, or create
+derivative works of this software or any part of it. Any use requires the
+copyright holder's prior written permission.
+
+Portions of the software may be derived from third-party components with their
+own licences (e.g. Apache License 2.0 for Home Assistant frontend-derived
+code); those portions remain governed by their respective licences.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND. IN NO EVENT
+SHALL THE COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY ARISING FROM OR IN CONNECTION WITH THE SOFTWARE.
+
+This is a source-available, all-rights-reserved notice — not an open-source
+licence. Confirm with a lawyer before enforcement.

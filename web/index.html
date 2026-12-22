@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Castellan</title>
+<style>
+  :root { color-scheme: dark light; font-family: system-ui, sans-serif; }
+  body { margin: 0; padding: 24px; max-width: 960px; margin-inline: auto; }
+  header { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+  h1 { margin: 0; font-size: 1.6rem; }
+  .banner { font-size: .78rem; border: 1px solid #8886; border-radius: 6px; padding: 4px 8px; opacity: .85; }
+  .sites { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 16px; margin-top: 24px; }
+  .card { border: 1px solid #8884; border-radius: 12px; padding: 16px; }
+  .card h2 { margin: 0 0 8px; font-size: 1.1rem; }
+  .ok { color: #2e9a4c; } .bad { color: #c54a4a; }
+  .muted { opacity: .7; font-size: .85rem; }
+  table { width: 100%; border-collapse: collapse; font-size: .9rem; }
+  td, th { text-align: left; padding: 4px 6px; border-bottom: 1px solid #8882; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Castellan</h1>
+  <span class="banner">SOURCE-AVAILABLE FOR REVIEW ONLY — ALL RIGHTS RESERVED — NOT OPEN SOURCE</span>
+</header>
+<p class="muted">One front door to many Home Assistants. M0 read-only inventory slice.</p>
+<div id="sites" class="sites">Loading…</div>
+<script>
+async function load() {
+  const el = document.getElementById('sites');
+  try {
+    const sites = await (await fetch('/api/v1/sites')).json();
+    if (!sites.length) {
+      el.innerHTML = '<p class="muted">No sites yet. POST /api/v1/sites with {name,url,token_env}.</p>';
+      return;
+    }
+    el.innerHTML = '';
+    for (const s of sites) {
+      const card = document.createElement('div');
+      card.className = 'card';
+      const status = s.ok ? '<span class="ok">online</span>' : '<span class="bad">offline</span>';
+      card.innerHTML = `
+        <h2>${escapeHtml(s.name)} ${status}</h2>
+        <div class="muted">${escapeHtml(s.url)}</div>
+        <table>
+          <tr><th>HA version</th><td>${escapeHtml(s.ha_version || '—')}</td></tr>
+          <tr><th>Entities</th><td>${s.entity_count ?? 0}</td></tr>
+          <tr><th>Areas / floors</th><td>${s.area_count ?? 0} / ${s.floor_count ?? 0}</td></tr>
+          <tr><th>Last seen</th><td>${escapeHtml(s.last_seen_at || '—')}</td></tr>
+        </table>
+        ${s.error ? `<p class="bad">${escapeHtml(s.error)}</p>` : ''}
+      `;
+      el.appendChild(card);
+    }
+  } catch (err) {
+    el.innerHTML = `<p class="bad">Failed to load sites: ${escapeHtml(String(err))}</p>`;
+  }
+}
+function escapeHtml(v) {
+  return String(v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+load();
+setInterval(load, 30000);
+</script>
+</body>
+</html>
