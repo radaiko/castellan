@@ -319,10 +319,13 @@ implementation; the Python M0 core above is legacy reference code.
   maintained.** Rust deployments must use a **distinct** `CASTELLAN_DB` path
   from any Python database. Before opening an existing non-empty database with
   writable SQLite options (WAL mode/permissions), `db::connect` preflights it by
-  copying the main file plus any `-wal`/`-journal` sidecars into a private
-  temporary directory and inspecting that copy with SQLite (so committed but
-  uncheckpointed WAL schema/rows are observed) without opening the original
-  writable, locking or checkpointing it. It refuses a non-SQLite file or a
+  copying the main file plus any `-wal`/`-journal` sidecars into a private 0700
+  staging directory beside the database file on its writable volume (not the
+  system temp directory/`/tmp`), creating the copies 0600 rather than inheriting
+  broad source permissions, removing the staging directory on success or
+  failure, and inspecting that copy with SQLite (so committed but uncheckpointed
+  WAL schema/rows are observed) without opening the original writable, locking
+  or checkpointing it. It refuses a non-SQLite file or a
   SQLite database that has schema tables but no Rust `_sqlx_migrations`
   history, with a clear error leaving the original file bytes, header,
   permissions and sidecars untouched (it never attempts a destructive or

@@ -4056,6 +4056,7 @@ async fn legacy_python_database_is_rejected_without_modification() {
     let shm = dir.path().join("legacy.db-shm");
     assert!(!wal.exists(), "rejection must not create a WAL sidecar");
     assert!(!shm.exists(), "rejection must not create an SHM sidecar");
+    assert_no_inspection_staging_leftovers(dir.path());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -4079,6 +4080,21 @@ async fn legacy_python_database_is_rejected_without_modification() {
     .unwrap();
     assert_eq!(migration_tables, 0);
     raw.close().await;
+}
+
+/// Assert that no private inspection staging directories were left beside the
+/// database after preflight (success or rejection).
+fn assert_no_inspection_staging_leftovers(parent: &std::path::Path) {
+    let leftovers: Vec<String> = std::fs::read_dir(parent)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".castellan-db-inspect-"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "inspection staging directories left behind: {leftovers:?}"
+    );
 }
 
 /// Create a copy of `source` plus its real uncheckpointed `-wal` (and `-shm`
@@ -4192,6 +4208,7 @@ async fn legacy_database_with_committed_uncheckpointed_wal_is_rejected_without_m
         );
     }
     assert!(!dir.path().join("legacy-wal.db-journal").exists());
+    assert_no_inspection_staging_leftovers(dir.path());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -4264,4 +4281,96 @@ async fn valid_rust_database_with_uncheckpointed_wal_is_accepted_and_data_is_vis
         .unwrap();
     assert!(migrations > 0);
     pool.close().await;
+    assert_no_inspection_staging_leftovers(dir.path());
+}
+
+/// Child-process helper for the TMPDIR-independence regression test. Invoked
+/// with TMPDIR pointing at a regular file, so any attempt to stage the
+/// inspection copy in the system temp directory would fail.
+#[tokio::test]
+#[ignore = "helper invoked in a child process by db_preflight_does_not_depend_on_tmpdir"]
+async fn db_preflight_child_without_tmpdir() {
+    let db_path = std::env::var("CASTELLAN_TEST_PREFLIGHT_DB")
+        .expect("child test requires CASTELLAN_TEST_PREFLIGHT_DB");
+    let target = std::path::PathBuf::from(db_path);
+    let pool = db::connect(&target)
+        .await
+        .expect("preflight must not depend on the system temp directory");
+    let rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE username = 'wal-user-no-tmp'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(rows, 1, "committed WAL row must be visible after preflight");
+    pool.close().await;
+    assert_no_inspection_staging_leftovers(target.parent().unwrap());
+}
+
+/// Regression: WAL preflight must stage its inspection copy beside the database
+/// on the database's writable volume, not in the system temp directory (which
+/// may be a small tmpfs or unavailable in a read-only container), and must
+/// clean the staging directory up again.
+#[test]
+fn db_preflight_does_not_depend_on_tmpdir() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source-no-tmp.db");
+    let target = dir.path().join("valid-wal-no-tmp.db");
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let initial = db::connect(&source).await.unwrap();
+        initial.close().await;
+
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&source)
+            .create_if_missing(false)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);
+        let mut conn = SqliteConnection::connect_with(&options).await.unwrap();
+        sqlx::query("PRAGMA wal_autocheckpoint = 0")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO users \
+             (id, username, password_hash, is_admin, is_active, created_at, updated_at) \
+             VALUES ('wal-no-tmp', 'wal-user-no-tmp', 'not-a-real-hash', 0, 1, \
+                     '2026-12-22T00:00:00Z', '2026-12-22T00:00:00Z')",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let (target_wal, _) = copy_wal_database(&source, &target, false);
+        assert_ne!(target_wal.metadata().unwrap().len(), 0);
+        conn.close().await.unwrap();
+    });
+
+    // An unusable TMPDIR: a regular file, so `temp_dir()/...` cannot be created.
+    let unusable_tmp = dir.path().join("tmp-is-a-file");
+    std::fs::write(&unusable_tmp, b"not a directory").unwrap();
+
+    let exe = std::env::current_exe().unwrap();
+    let output = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "db_preflight_child_without_tmpdir",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("CASTELLAN_TEST_PREFLIGHT_DB", &target)
+        .env("TMPDIR", &unusable_tmp)
+        .output()
+        .expect("spawn child preflight test");
+    assert!(
+        output.status.success(),
+        "preflight failed with an unusable TMPDIR; staging must be beside the DB\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "child test filter did not execute the expected helper:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_no_inspection_staging_leftovers(dir.path());
 }
