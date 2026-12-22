@@ -43,7 +43,7 @@ impl AppError {
             | AppError::Conflict(m)
             | AppError::Unprocessable(m)
             | AppError::Internal(m) => m,
-            AppError::TooManyRequests { .. } => "too many login attempts; try again later",
+            AppError::TooManyRequests { .. } => "too many requests; try again later",
         }
     }
 }

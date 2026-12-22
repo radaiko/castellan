@@ -1,0 +1,357 @@
+//! Site sync orchestration: the HA token is read from the environment variable
+//! named by `token_env` at sync time and zeroized afterwards. It is never
+//! stored in the database, logged, or returned by the API.
+//! Source-available, All Rights Reserved (see LICENSE).
+
+use sqlx::{QueryBuilder, Sqlite};
+use zeroize::Zeroizing;
+
+use crate::auth;
+use crate::connector;
+use crate::error::AppError;
+use crate::models::{SiteRecord, SiteView};
+use crate::state::AppState;
+
+/// Rows per multi-row INSERT in the inventory transaction.
+const INSERT_CHUNK: usize = 200;
+
+/// Persist a failed sync, but only if the site is still at the revision the
+/// failed sync started with; a stale failure must never overwrite the status
+/// of a newer configuration.
+async fn record_failure(
+    state: &AppState,
+    site_id: &str,
+    expected_revision: i64,
+    message: &str,
+) -> Result<(), AppError> {
+    let safe: String = message
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(300)
+        .collect();
+    sqlx::query(
+        "UPDATE site_status SET ok = 0, error = ? WHERE site_id = ? \
+         AND EXISTS (SELECT 1 FROM sites WHERE id = ? AND revision = ?)",
+    )
+    .bind(&safe)
+    .bind(site_id)
+    .bind(site_id)
+    .bind(expected_revision)
+    .execute(&state.pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn load_site(state: &AppState, site_id: &str) -> Result<Option<SiteView>, AppError> {
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {} FROM sites s LEFT JOIN site_status st ON st.site_id = s.id WHERE s.id = ?",
+        crate::models::SITE_COLUMNS
+    )))
+    .bind(site_id)
+    .fetch_optional(&state.pool)
+    .await?;
+    row.as_ref()
+        .map(SiteView::from_row)
+        .transpose()
+        .map_err(Into::into)
+}
+
+pub async fn list_sites(state: &AppState) -> Result<Vec<SiteView>, AppError> {
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {} FROM sites s LEFT JOIN site_status st ON st.site_id = s.id \
+         ORDER BY s.created_at, s.name",
+        crate::models::SITE_COLUMNS
+    )))
+    .fetch_all(&state.pool)
+    .await?;
+    let sites = rows
+        .iter()
+        .map(SiteView::from_row)
+        .collect::<Result<Vec<_>, sqlx::Error>>()?;
+    Ok(sites)
+}
+
+fn load_sync_record(row: &sqlx::sqlite::SqliteRow) -> Result<SiteRecord, sqlx::Error> {
+    use sqlx::Row;
+    Ok(SiteRecord {
+        id: row.try_get("id")?,
+        url: row.try_get("url")?,
+        token_env: row.try_get("token_env")?,
+        revision: row.try_get("revision")?,
+    })
+}
+
+/// Run one sync for a site and return the refreshed view (with status). A
+/// connector failure is recorded in `site_status.error`, not returned as an
+/// HTTP error, so the caller always sees the observed status via read-back.
+///
+/// Concurrency: the global sync slot bounds how many syncs run at once, and
+/// the per-site lock serializes syncs of the same site. Results from a sync
+/// whose site configuration changed while it was in flight are discarded.
+pub async fn sync_site(state: &AppState, site_id: &str) -> Result<SiteView, AppError> {
+    // Take the per-site lock before a global slot so queued same-site syncs do
+    // not consume global permits while they wait.
+    let site_lock = state.site_sync_lock(site_id);
+    let _guard = site_lock.lock().await;
+    let slot = state.try_sync_slot()?;
+    sync_site_locked(state, site_id, slot).await
+}
+
+/// Run a sync with a slot the caller already reserved (used by `create_site`
+/// so a saturated sync queue rejects creation before anything is persisted).
+pub async fn sync_site_with_slot(
+    state: &AppState,
+    site_id: &str,
+    slot: tokio::sync::OwnedSemaphorePermit,
+) -> Result<SiteView, AppError> {
+    let site_lock = state.site_sync_lock(site_id);
+    let _guard = site_lock.lock().await;
+    sync_site_locked(state, site_id, slot).await
+}
+
+async fn sync_site_locked(
+    state: &AppState,
+    site_id: &str,
+    _slot: tokio::sync::OwnedSemaphorePermit,
+) -> Result<SiteView, AppError> {
+    let site: Option<SiteRecord> =
+        sqlx::query("SELECT id, url, token_env, revision FROM sites WHERE id = ?")
+            .bind(site_id)
+            .fetch_optional(&state.pool)
+            .await?
+            .as_ref()
+            .map(load_sync_record)
+            .transpose()?;
+    let Some(site) = site else {
+        return Err(AppError::NotFound("site not found".to_string()));
+    };
+
+    if !state
+        .config
+        .allowed_token_envs
+        .iter()
+        .any(|allowed| allowed == &site.token_env)
+    {
+        record_failure(
+            state,
+            site_id,
+            site.revision,
+            "token_env is not in the operator allowlist (CASTELLAN_TOKEN_ENVS)",
+        )
+        .await?;
+        return load_site(state, site_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("site not found".to_string()));
+    }
+
+    let token = match std::env::var(&site.token_env) {
+        Ok(value) if !value.is_empty() => Zeroizing::new(value),
+        _ => {
+            record_failure(
+                state,
+                site_id,
+                site.revision,
+                &format!("environment variable {} is not set", site.token_env),
+            )
+            .await?;
+            return load_site(state, site_id)
+                .await?
+                .ok_or_else(|| AppError::NotFound("site not found".to_string()));
+        }
+    };
+
+    let expected_revision = site.revision;
+    let result = connector::fetch_inventory(&state.http, &site.url, token.as_str()).await;
+    drop(token);
+
+    match result {
+        Err(err) => {
+            tracing::warn!(site_id = %site_id, error = %err, "site sync failed");
+            record_failure(state, site_id, expected_revision, &err).await?;
+        }
+        Ok(inventory) => {
+            match replace_inventory(state, site_id, expected_revision, &inventory).await {
+                Ok(true) => {
+                    tracing::info!(
+                        site_id = %site_id,
+                        entities = inventory.entities.len(),
+                        areas = inventory.areas.len(),
+                        floors = inventory.floors.len(),
+                        "site sync succeeded"
+                    );
+                }
+                Ok(false) => {
+                    tracing::info!(
+                        site_id = %site_id,
+                        "site configuration changed during sync; result discarded"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(site_id = %site_id, error = %err, "could not store site inventory");
+                    record_failure(
+                        state,
+                        site_id,
+                        expected_revision,
+                        "failed to store inventory",
+                    )
+                    .await?;
+                }
+            }
+        }
+    }
+    load_site(state, site_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("site not found".to_string()))
+}
+
+async fn insert_floors(
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    site_id: &str,
+    floors: &[connector::Floor],
+) -> Result<(), sqlx::Error> {
+    for chunk in floors.chunks(INSERT_CHUNK) {
+        let mut qb: QueryBuilder<Sqlite> =
+            QueryBuilder::new("INSERT OR REPLACE INTO floors (site_id, floor_id, name) ");
+        qb.push_values(chunk, |mut b, floor| {
+            b.push_bind(site_id)
+                .push_bind(&floor.floor_id)
+                .push_bind(&floor.name);
+        });
+        qb.build().execute(&mut **tx).await?;
+    }
+    Ok(())
+}
+
+async fn insert_areas(
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    site_id: &str,
+    areas: &[connector::Area],
+) -> Result<(), sqlx::Error> {
+    for chunk in areas.chunks(INSERT_CHUNK) {
+        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+            "INSERT OR REPLACE INTO areas (site_id, area_id, name, floor_id, floor_name) ",
+        );
+        qb.push_values(chunk, |mut b, area| {
+            b.push_bind(site_id)
+                .push_bind(&area.area_id)
+                .push_bind(&area.name)
+                .push_bind(&area.floor_id)
+                .push_bind(&area.floor_name);
+        });
+        qb.build().execute(&mut **tx).await?;
+    }
+    Ok(())
+}
+
+async fn insert_entities(
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    site_id: &str,
+    entities: &[connector::Entity],
+) -> Result<(), sqlx::Error> {
+    for chunk in entities.chunks(INSERT_CHUNK) {
+        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+            "INSERT OR REPLACE INTO entities \
+             (site_id, entity_id, domain, friendly_name, state, area_id, area_name, \
+              floor_id, floor_name, last_updated) ",
+        );
+        qb.push_values(chunk, |mut b, entity| {
+            b.push_bind(site_id)
+                .push_bind(&entity.entity_id)
+                .push_bind(&entity.domain)
+                .push_bind(&entity.friendly_name)
+                .push_bind(&entity.state)
+                .push_bind(&entity.area_id)
+                .push_bind(&entity.area_name)
+                .push_bind(&entity.floor_id)
+                .push_bind(&entity.floor_name)
+                .push_bind(&entity.last_updated);
+        });
+        qb.build().execute(&mut **tx).await?;
+    }
+    Ok(())
+}
+
+/// Atomically replace a site's inventory. Returns `false` (and writes nothing)
+/// when the site's revision changed since the sync started, so an older sync
+/// cannot overwrite newer configuration or status.
+async fn replace_inventory(
+    state: &AppState,
+    site_id: &str,
+    expected_revision: i64,
+    inventory: &connector::Inventory,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+
+    let revision: Option<i64> = sqlx::query_scalar("SELECT revision FROM sites WHERE id = ?")
+        .bind(site_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if revision != Some(expected_revision) {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+
+    sqlx::query("DELETE FROM entities WHERE site_id = ?")
+        .bind(site_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM areas WHERE site_id = ?")
+        .bind(site_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM floors WHERE site_id = ?")
+        .bind(site_id)
+        .execute(&mut *tx)
+        .await?;
+
+    insert_floors(&mut tx, site_id, &inventory.floors).await?;
+    insert_areas(&mut tx, site_id, &inventory.areas).await?;
+    insert_entities(&mut tx, site_id, &inventory.entities).await?;
+
+    let unavailable = inventory
+        .entities
+        .iter()
+        .filter(|e| e.state.as_deref() == Some("unavailable"))
+        .count() as i64;
+
+    let updated = sqlx::query(
+        "UPDATE site_status SET ok = 1, error = NULL, ha_version = ?, location_name = ?, \
+         entity_count = ?, unavailable_count = ?, area_count = ?, floor_count = ?, \
+         last_seen_at = ? WHERE site_id = ?",
+    )
+    .bind(&inventory.ha_version)
+    .bind(&inventory.location_name)
+    .bind(inventory.entities.len() as i64)
+    .bind(unavailable)
+    .bind(inventory.areas.len() as i64)
+    .bind(inventory.floors.len() as i64)
+    .bind(auth::now_iso())
+    .bind(site_id)
+    .execute(&mut *tx)
+    .await?;
+    if updated.rows_affected() != 1 {
+        tx.rollback().await?;
+        return Err(sqlx::Error::RowNotFound);
+    }
+
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// Sync every registered site once (best-effort; errors are recorded per site).
+pub async fn sync_all(state: &AppState) {
+    let ids: Result<Vec<String>, _> =
+        sqlx::query_scalar("SELECT id FROM sites ORDER BY created_at")
+            .fetch_all(&state.pool)
+            .await;
+    match ids {
+        Ok(ids) => {
+            for id in ids {
+                if let Err(err) = sync_site(state, &id).await {
+                    tracing::warn!(site_id = %id, error = %err.message(), "sync skipped");
+                }
+            }
+        }
+        Err(err) => tracing::error!(error = %err, "could not list sites for sync"),
+    }
+}

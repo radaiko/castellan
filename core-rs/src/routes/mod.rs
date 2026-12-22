@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod groups;
+pub mod sites;
 pub mod users;
 
 use axum::extract::{Request, State};
@@ -121,6 +122,19 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/groups/{id}/members/{user_id}",
             put(groups::add_member).delete(groups::remove_member),
         )
+        .route(
+            "/api/v1/sites",
+            get(sites::list_sites).post(sites::create_site),
+        )
+        .route(
+            "/api/v1/sites/{id}",
+            get(sites::get_site)
+                .patch(sites::update_site)
+                .delete(sites::delete_site),
+        )
+        .route("/api/v1/sites/{id}/sync", post(sites::trigger_sync))
+        .route("/api/v1/sites/{id}/entities", get(sites::list_entities))
+        .route("/api/v1/sites/{id}/areas", get(sites::list_areas))
         .layer(middleware::from_fn(security_headers))
         .with_state(state)
 }

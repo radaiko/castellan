@@ -15,6 +15,15 @@ pub struct Config {
     /// Add the `Secure` attribute to the session cookie (`CASTELLAN_COOKIE_SECURE`,
     /// default true; set to `false` only for local plain-HTTP development).
     pub cookie_secure: bool,
+    /// Background sync interval in seconds (`CASTELLAN_SYNC_SECONDS`, 10..=86400, default 60).
+    pub sync_seconds: u64,
+    /// Enable the background sync loop (`CASTELLAN_NO_LOOP=1` disables it).
+    pub sync_enabled: bool,
+    /// Operator allowlist of environment variable names that site records may
+    /// reference as `token_env` (`CASTELLAN_TOKEN_ENVS`, comma-separated).
+    /// Empty means no token variable can be used: env vars not on this list
+    /// are never read, so a site cannot exfiltrate unrelated process secrets.
+    pub allowed_token_envs: Vec<String>,
     /// Optional first-run admin bootstrap (`CASTELLAN_ADMIN_USERNAME` +
     /// `CASTELLAN_ADMIN_PASSWORD`). Used only while the users table is empty.
     /// The password is never stored in plaintext and never logged.
@@ -30,12 +39,70 @@ impl std::fmt::Debug for Config {
             .field("db_path", &self.db_path)
             .field("session_ttl_secs", &self.session_ttl_secs)
             .field("cookie_secure", &self.cookie_secure)
+            .field("sync_seconds", &self.sync_seconds)
+            .field("sync_enabled", &self.sync_enabled)
+            .field("allowed_token_envs", &self.allowed_token_envs)
             .field(
                 "bootstrap_admin",
                 &self.bootstrap_admin.as_ref().map(|(user, _)| user.as_str()),
             )
             .finish()
     }
+}
+
+/// Prefixes that are never allowed as site token variables, whether listed in
+/// `CASTELLAN_TOKEN_ENVS` or not.
+pub const RESERVED_ENV_PREFIXES: [&str; 5] = ["CASTELLAN_", "LD_", "DYLD_", "AWS_", "GITHUB_"];
+/// Exact variable names that are never allowed as site token variables.
+pub const RESERVED_ENV_NAMES: [&str; 17] = [
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "HOSTNAME",
+    "TMPDIR",
+    "PWD",
+    "TERM",
+    "LANG",
+    "LC_ALL",
+    "SSH_AUTH_SOCK",
+    "GNUPGHOME",
+    "RUST_LOG",
+    "RUST_BACKTRACE",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+];
+
+/// True if `name` is a reserved Castellan/system variable (prefix `RUST` or
+/// `CARGO` included so Rust toolchain variables cannot be selected).
+pub fn is_reserved_env_name(name: &str) -> bool {
+    RESERVED_ENV_PREFIXES.iter().any(|p| name.starts_with(p))
+        || name.starts_with("RUST")
+        || name.starts_with("CARGO")
+        || RESERVED_ENV_NAMES.contains(&name)
+}
+
+/// A site token variable name must be well formed (A-Z, 0-9, _; 1-80 chars,
+/// not starting with a digit) and not reserved.
+pub fn well_formed_env_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    (1..=80).contains(&bytes.len())
+        && (bytes[0].is_ascii_uppercase() || bytes[0] == b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+}
+
+pub fn validate_token_env_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if !well_formed_env_name(name) || is_reserved_env_name(name) {
+        return Err(
+            "token_env must be an environment variable name (A-Z, 0-9, _) that is not a reserved Castellan or system variable"
+                .to_string(),
+        );
+    }
+    Ok(name.to_string())
 }
 
 impl Config {
@@ -114,11 +181,48 @@ impl Config {
             (None, None) => None,
         };
 
+        let sync_seconds: u64 = match std::env::var("CASTELLAN_SYNC_SECONDS") {
+            Ok(v) => v
+                .trim()
+                .parse()
+                .map_err(|_| "CASTELLAN_SYNC_SECONDS must be an integer (seconds)".to_string())?,
+            Err(_) => 60,
+        };
+        let sync_seconds = sync_seconds.clamp(10, 86_400);
+        let sync_enabled = std::env::var("CASTELLAN_NO_LOOP")
+            .map(|v| v.trim() != "1")
+            .unwrap_or(true);
+
+        let allowed_token_envs = match std::env::var("CASTELLAN_TOKEN_ENVS") {
+            Ok(raw) => {
+                let mut out = Vec::new();
+                for item in raw.split(',') {
+                    let name = item.trim();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    if let Err(reason) = validate_token_env_name(name) {
+                        return Err(format!(
+                            "CASTELLAN_TOKEN_ENVS contains an invalid or reserved variable name: {name}: {reason}"
+                        ));
+                    }
+                    if !out.iter().any(|existing| existing == name) {
+                        out.push(name.to_string());
+                    }
+                }
+                out
+            }
+            Err(_) => Vec::new(),
+        };
+
         Ok(Self {
             bind,
             db_path,
             session_ttl_secs: ttl_hours.saturating_mul(3600),
             cookie_secure,
+            sync_seconds,
+            sync_enabled,
+            allowed_token_envs,
             bootstrap_admin,
         })
     }
@@ -129,7 +233,49 @@ impl Config {
             db_path: db_path.into(),
             session_ttl_secs: 3600,
             cookie_secure: true,
+            sync_seconds: 60,
+            sync_enabled: false,
+            allowed_token_envs: Vec::new(),
             bootstrap_admin: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_token_env_name;
+
+    #[test]
+    fn token_env_names_are_trimmed_and_validated() {
+        assert_eq!(
+            validate_token_env_name(" HA_HOME_TOKEN ").unwrap(),
+            "HA_HOME_TOKEN"
+        );
+        assert!(validate_token_env_name("ha_token").is_err());
+        assert!(validate_token_env_name("").is_err());
+        assert!(validate_token_env_name("1_TOKEN").is_err());
+        assert!(validate_token_env_name(&"A".repeat(81)).is_err());
+    }
+
+    #[test]
+    fn reserved_names_are_rejected_everywhere() {
+        for name in [
+            "PATH",
+            "HOME",
+            "SSH_AUTH_SOCK",
+            "GNUPGHOME",
+            "RUST_LOG",
+            "CARGO_HOME",
+            "CASTELLAN_DB",
+            "LD_PRELOAD",
+            "DYLD_FOO",
+            "AWS_SECRET_ACCESS_KEY",
+            "GITHUB_TOKEN",
+        ] {
+            assert!(
+                validate_token_env_name(name).is_err(),
+                "{name} must be reserved"
+            );
         }
     }
 }

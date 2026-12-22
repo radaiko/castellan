@@ -72,6 +72,68 @@ impl GroupView {
     }
 }
 
+/// Column list for sites joined with site_status (aliased `s` / `st`).
+pub const SITE_COLUMNS: &str = "s.id AS id, s.name AS name, s.url AS url, \
+    s.token_env AS token_env, s.created_at AS created_at, s.updated_at AS updated_at, \
+    coalesce(st.ok, 0) AS ok, st.ha_version AS ha_version, st.location_name AS location_name, \
+    coalesce(st.entity_count, 0) AS entity_count, \
+    coalesce(st.unavailable_count, 0) AS unavailable_count, \
+    coalesce(st.area_count, 0) AS area_count, coalesce(st.floor_count, 0) AS floor_count, \
+    st.last_seen_at AS last_seen_at, st.error AS error";
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SiteView {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    /// Name of the environment variable holding the token (never the token).
+    pub token_env: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub ok: bool,
+    pub ha_version: Option<String>,
+    pub location_name: Option<String>,
+    pub entity_count: i64,
+    pub unavailable_count: i64,
+    pub area_count: i64,
+    pub floor_count: i64,
+    pub last_seen_at: Option<String>,
+    pub error: Option<String>,
+}
+
+impl SiteView {
+    pub fn from_row(row: &SqliteRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            id: row.try_get("id")?,
+            name: row.try_get("name")?,
+            url: row.try_get("url")?,
+            token_env: row.try_get("token_env")?,
+            created_at: row.try_get("created_at")?,
+            updated_at: row.try_get("updated_at")?,
+            ok: row.try_get::<i64, _>("ok")? != 0,
+            ha_version: row.try_get("ha_version")?,
+            location_name: row.try_get("location_name")?,
+            entity_count: row.try_get("entity_count")?,
+            unavailable_count: row.try_get("unavailable_count")?,
+            area_count: row.try_get("area_count")?,
+            floor_count: row.try_get("floor_count")?,
+            last_seen_at: row.try_get("last_seen_at")?,
+            error: row.try_get("error")?,
+        })
+    }
+}
+
+/// Internal sync record (no status). Has no `Debug` to keep it out of logs.
+#[derive(Clone)]
+pub struct SiteRecord {
+    pub id: String,
+    pub url: String,
+    pub token_env: String,
+    /// Bumped on every site PATCH; in-flight syncs for older revisions are
+    /// discarded instead of overwriting newer state.
+    pub revision: i64,
+}
+
 /// Column list shared by user queries (no password_hash).
 pub const USER_COLUMNS: &str =
     "id, username, display_name, is_admin, is_active, created_at, updated_at, last_login_at";
