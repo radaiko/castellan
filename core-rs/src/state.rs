@@ -2,7 +2,7 @@
 //! Source-available, All Rights Reserved (see LICENSE).
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use sqlx::SqlitePool;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -34,7 +34,34 @@ pub struct AppState {
     /// memory or hold the SQLite writer indefinitely.
     pub sync_slots: Arc<Semaphore>,
     /// Per-site async mutex family: serializes syncs for the same site.
-    site_locks: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    site_locks: Arc<std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>,
+}
+
+pub struct SiteSyncLock {
+    lock: Option<Arc<tokio::sync::Mutex<()>>>,
+    site_id: String,
+    locks: Arc<std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>,
+}
+
+impl SiteSyncLock {
+    pub async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.lock
+            .as_ref()
+            .expect("lock exists until drop")
+            .lock()
+            .await
+    }
+}
+
+impl Drop for SiteSyncLock {
+    fn drop(&mut self) {
+        let mut locks = self.locks.lock().expect("site lock map poisoned");
+        let lock = self.lock.take().expect("lock exists until drop");
+        if Arc::strong_count(&lock) == 1 {
+            locks.remove(&self.site_id);
+        }
+        drop(lock);
+    }
 }
 
 impl AppState {
@@ -75,24 +102,18 @@ impl AppState {
             })
     }
 
-    /// Per-site lock that serializes syncs of one site. The entry is kept for
-    /// the process lifetime (bounded by the number of sites ever created).
-    pub fn site_sync_lock(&self, site_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    /// Serialize syncs while retaining map entries only for active users.
+    pub fn site_sync_lock(&self, site_id: &str) -> SiteSyncLock {
         let mut map = self.site_locks.lock().expect("site lock map poisoned");
-        Arc::clone(
-            map.entry(site_id.to_string())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-        )
-    }
-
-    /// Drop a site's lock entry once no sync holds or waits on it, so deleted
-    /// sites do not accumulate in the map.
-    pub fn remove_site_sync_lock(&self, site_id: &str) {
-        let mut map = self.site_locks.lock().expect("site lock map poisoned");
-        if let Some(lock) = map.get(site_id) {
-            if Arc::strong_count(lock) == 1 {
-                map.remove(site_id);
-            }
+        let lock = map.get(site_id).and_then(Weak::upgrade).unwrap_or_else(|| {
+            let lock = Arc::new(tokio::sync::Mutex::new(()));
+            map.insert(site_id.to_string(), Arc::downgrade(&lock));
+            lock
+        });
+        SiteSyncLock {
+            lock: Some(lock),
+            site_id: site_id.to_string(),
+            locks: Arc::clone(&self.site_locks),
         }
     }
 
@@ -105,5 +126,31 @@ impl AppState {
             .map_err(|_| AppError::TooManyRequests {
                 retry_after_secs: 1,
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn site_locks_are_shared_and_reclaimed_after_last_user() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .connect_lazy("sqlite::memory:")
+            .unwrap();
+        let state = AppState::new(pool, Config::for_tests("unused.db"));
+        let first = state.site_sync_lock("site");
+        let second = state.site_sync_lock("site");
+        let guard = first.lock().await;
+        assert!(second.lock.as_ref().unwrap().try_lock().is_err());
+        drop(guard);
+        drop(first);
+        assert_eq!(state.site_locks.lock().unwrap().len(), 1);
+        drop(second);
+        assert!(state.site_locks.lock().unwrap().is_empty());
+        for n in 0..1000 {
+            drop(state.site_sync_lock(&n.to_string()));
+        }
+        assert!(state.site_locks.lock().unwrap().is_empty());
     }
 }

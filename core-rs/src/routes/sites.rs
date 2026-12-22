@@ -199,7 +199,6 @@ pub async fn delete_site(
     if result.rows_affected() == 0 {
         return Err(AppError::NotFound("site not found".to_string()));
     }
-    state.remove_site_sync_lock(&id);
     Ok(StatusCode::NO_CONTENT)
 }
 
