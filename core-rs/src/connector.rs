@@ -376,11 +376,17 @@ pub async fn fetch_inventory(
             return Err("Home Assistant returned an invalid entity identifier".to_string());
         }
         let entry = entity_reg.get(&entity_id).copied();
-        let area_id = entry.and_then(|e| str_field(e, "area_id")).or_else(|| {
+        let area_id = match entry.and_then(|e| str_field(e, "area_id")).or_else(|| {
             entry
                 .and_then(|e| str_field(e, "device_id"))
                 .and_then(|device_id| device_area.get(&device_id).cloned())
-        });
+        }) {
+            None => None,
+            Some(id) if id.is_empty() || id.chars().count() > 128 => {
+                return Err("Home Assistant returned an invalid area identifier".to_string());
+            }
+            Some(id) => Some(id),
+        };
         let area = area_id.as_deref().and_then(|id| area_map.get(id).copied());
         let floor_id = area.and_then(|a| a.floor_id.clone());
         let floor_name = area.and_then(|a| a.floor_name.clone());
@@ -405,13 +411,13 @@ pub async fn fetch_inventory(
             area_id,
             floor_id,
             floor_name,
-            last_updated: str_field(state, "last_updated"),
+            last_updated: str_field(state, "last_updated").map(|v| truncate_chars(&v, 64)),
         });
     }
 
     Ok(Inventory {
-        ha_version: str_field(&config, "version"),
-        location_name: str_field(&config, "location_name"),
+        ha_version: str_field(&config, "version").map(|v| truncate_chars(&v, 64)),
+        location_name: str_field(&config, "location_name").map(|v| truncate_chars(&v, 255)),
         floors,
         areas,
         entities,

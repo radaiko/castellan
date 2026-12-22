@@ -89,10 +89,31 @@ fn load_sync_record(row: &sqlx::sqlite::SqliteRow) -> Result<SiteRecord, sqlx::E
 /// the per-site lock serializes syncs of the same site. Results from a sync
 /// whose site configuration changed while it was in flight are discarded.
 pub async fn sync_site(state: &AppState, site_id: &str) -> Result<SiteView, AppError> {
-    let _slot = state.try_sync_slot()?;
+    // Take the per-site lock before a global slot so queued same-site syncs do
+    // not consume global permits while they wait.
     let site_lock = state.site_sync_lock(site_id);
     let _guard = site_lock.lock().await;
+    let slot = state.try_sync_slot()?;
+    sync_site_locked(state, site_id, slot).await
+}
 
+/// Run a sync with a slot the caller already reserved (used by `create_site`
+/// so a saturated sync queue rejects creation before anything is persisted).
+pub async fn sync_site_with_slot(
+    state: &AppState,
+    site_id: &str,
+    slot: tokio::sync::OwnedSemaphorePermit,
+) -> Result<SiteView, AppError> {
+    let site_lock = state.site_sync_lock(site_id);
+    let _guard = site_lock.lock().await;
+    sync_site_locked(state, site_id, slot).await
+}
+
+async fn sync_site_locked(
+    state: &AppState,
+    site_id: &str,
+    _slot: tokio::sync::OwnedSemaphorePermit,
+) -> Result<SiteView, AppError> {
     let site: Option<SiteRecord> =
         sqlx::query("SELECT id, url, token_env, revision FROM sites WHERE id = ?")
             .bind(site_id)

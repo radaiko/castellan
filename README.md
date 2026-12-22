@@ -113,7 +113,9 @@ implementation; the Python M0 core above is legacy reference code.
     messages contain only status codes/paths — never headers or tokens.
   - Background sync runs every `CASTELLAN_SYNC_SECONDS` (10–86400, default 60);
     `CASTELLAN_NO_LOOP=1` disables it. Syncs are serialized per site and capped
-    at 4 concurrently (saturated manual syncs return 429). Inventory
+    at 4 concurrently (saturated manual syncs return 429; site creation checks
+    for a free slot before writing anything, so a rejected create leaves no
+    site behind). Inventory
     replacement is a single `BEGIN IMMEDIATE` transaction with batched
     inserts; each site has a revision counter, so an in-flight sync for an old
     configuration is discarded rather than overwriting newer status or

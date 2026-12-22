@@ -50,6 +50,61 @@ impl std::fmt::Debug for Config {
     }
 }
 
+/// Prefixes that are never allowed as site token variables, whether listed in
+/// `CASTELLAN_TOKEN_ENVS` or not.
+pub const RESERVED_ENV_PREFIXES: [&str; 5] = ["CASTELLAN_", "LD_", "DYLD_", "AWS_", "GITHUB_"];
+/// Exact variable names that are never allowed as site token variables.
+pub const RESERVED_ENV_NAMES: [&str; 17] = [
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "HOSTNAME",
+    "TMPDIR",
+    "PWD",
+    "TERM",
+    "LANG",
+    "LC_ALL",
+    "SSH_AUTH_SOCK",
+    "GNUPGHOME",
+    "RUST_LOG",
+    "RUST_BACKTRACE",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+];
+
+/// True if `name` is a reserved Castellan/system variable (prefix `RUST` or
+/// `CARGO` included so Rust toolchain variables cannot be selected).
+pub fn is_reserved_env_name(name: &str) -> bool {
+    RESERVED_ENV_PREFIXES.iter().any(|p| name.starts_with(p))
+        || name.starts_with("RUST")
+        || name.starts_with("CARGO")
+        || RESERVED_ENV_NAMES.contains(&name)
+}
+
+/// A site token variable name must be well formed (A-Z, 0-9, _; 1-80 chars,
+/// not starting with a digit) and not reserved.
+pub fn well_formed_env_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    (1..=80).contains(&bytes.len())
+        && (bytes[0].is_ascii_uppercase() || bytes[0] == b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+}
+
+pub fn validate_token_env_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if !well_formed_env_name(name) || is_reserved_env_name(name) {
+        return Err(
+            "token_env must be an environment variable name (A-Z, 0-9, _) that is not a reserved Castellan or system variable"
+                .to_string(),
+        );
+    }
+    Ok(name.to_string())
+}
+
 impl Config {
     pub fn from_env() -> Result<Self, String> {
         let raw_bind =
@@ -146,27 +201,9 @@ impl Config {
                     if name.is_empty() {
                         continue;
                     }
-                    let bytes = name.as_bytes();
-                    let well_formed = (1..=80).contains(&bytes.len())
-                        && (bytes[0].is_ascii_uppercase() || bytes[0] == b'_')
-                        && bytes
-                            .iter()
-                            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_');
-                    let reserved = name.starts_with("CASTELLAN_")
-                        || name.starts_with("LD_")
-                        || name.starts_with("DYLD_")
-                        || name.starts_with("RUST")
-                        || name.starts_with("CARGO")
-                        || name.starts_with("AWS_")
-                        || name.starts_with("GITHUB_")
-                        || [
-                            "PATH", "HOME", "USER", "LOGNAME", "SHELL", "HOSTNAME", "TMPDIR",
-                            "PWD", "TERM", "LANG", "LC_ALL",
-                        ]
-                        .contains(&name);
-                    if !well_formed || reserved {
+                    if let Err(reason) = validate_token_env_name(name) {
                         return Err(format!(
-                            "CASTELLAN_TOKEN_ENVS contains an invalid or reserved variable name: {name}"
+                            "CASTELLAN_TOKEN_ENVS contains an invalid or reserved variable name: {name}: {reason}"
                         ));
                     }
                     if !out.iter().any(|existing| existing == name) {
@@ -200,6 +237,45 @@ impl Config {
             sync_enabled: false,
             allowed_token_envs: Vec::new(),
             bootstrap_admin: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_token_env_name;
+
+    #[test]
+    fn token_env_names_are_trimmed_and_validated() {
+        assert_eq!(
+            validate_token_env_name(" HA_HOME_TOKEN ").unwrap(),
+            "HA_HOME_TOKEN"
+        );
+        assert!(validate_token_env_name("ha_token").is_err());
+        assert!(validate_token_env_name("").is_err());
+        assert!(validate_token_env_name("1_TOKEN").is_err());
+        assert!(validate_token_env_name(&"A".repeat(81)).is_err());
+    }
+
+    #[test]
+    fn reserved_names_are_rejected_everywhere() {
+        for name in [
+            "PATH",
+            "HOME",
+            "SSH_AUTH_SOCK",
+            "GNUPGHOME",
+            "RUST_LOG",
+            "CARGO_HOME",
+            "CASTELLAN_DB",
+            "LD_PRELOAD",
+            "DYLD_FOO",
+            "AWS_SECRET_ACCESS_KEY",
+            "GITHUB_TOKEN",
+        ] {
+            assert!(
+                validate_token_env_name(name).is_err(),
+                "{name} must be reserved"
+            );
         }
     }
 }

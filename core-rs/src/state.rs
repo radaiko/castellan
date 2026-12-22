@@ -85,6 +85,17 @@ impl AppState {
         )
     }
 
+    /// Drop a site's lock entry once no sync holds or waits on it, so deleted
+    /// sites do not accumulate in the map.
+    pub fn remove_site_sync_lock(&self, site_id: &str) {
+        let mut map = self.site_locks.lock().expect("site lock map poisoned");
+        if let Some(lock) = map.get(site_id) {
+            if Arc::strong_count(lock) == 1 {
+                map.remove(site_id);
+            }
+        }
+    }
+
     /// Reserve a password-hashing slot without queueing: when saturated the
     /// request is rejected with HTTP 429 + `Retry-After` instead of piling up
     /// expensive Argon2 jobs.

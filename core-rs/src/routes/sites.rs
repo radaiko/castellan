@@ -13,31 +13,6 @@ use crate::models::{SiteView, SITE_COLUMNS};
 use crate::state::AppState;
 use crate::sync;
 
-const RESERVED_ENV_PREFIXES: [&str; 7] = [
-    "CASTELLAN_",
-    "LD_",
-    "DYLD_",
-    "RUST",
-    "CARGO",
-    "AWS_",
-    "GITHUB_",
-];
-const RESERVED_ENV_NAMES: [&str; 13] = [
-    "PATH",
-    "HOME",
-    "USER",
-    "LOGNAME",
-    "SHELL",
-    "HOSTNAME",
-    "TMPDIR",
-    "PWD",
-    "TERM",
-    "LANG",
-    "LC_ALL",
-    "SSH_AUTH_SOCK",
-    "GNUPGHOME",
-];
-
 fn validate_site_name(raw: &str) -> Result<String, AppError> {
     let name = raw.trim();
     if name.is_empty() || name.chars().count() > 80 || name.chars().any(|c| c.is_control()) {
@@ -53,27 +28,13 @@ fn validate_site_name(raw: &str) -> Result<String, AppError> {
 /// allowlist (`CASTELLAN_TOKEN_ENVS`) so a site can never be pointed at
 /// unrelated process secrets even with an attacker-controlled destination.
 pub fn validate_token_env(raw: &str, allowed: &[String]) -> Result<String, AppError> {
-    let name = raw.trim();
-    let bytes = name.as_bytes();
-    let well_formed = (1..=80).contains(&bytes.len())
-        && (bytes[0].is_ascii_uppercase() || bytes[0] == b'_')
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_');
-    let reserved = RESERVED_ENV_PREFIXES.iter().any(|p| name.starts_with(p))
-        || RESERVED_ENV_NAMES.contains(&name);
-    if !well_formed || reserved {
-        return Err(AppError::Unprocessable(
-            "token_env must be an environment variable name (A-Z, 0-9, _) that is not a reserved Castellan or system variable"
-                .to_string(),
-        ));
-    }
-    if !allowed.iter().any(|a| a == name) {
+    let name = crate::config::validate_token_env_name(raw).map_err(AppError::Unprocessable)?;
+    if !allowed.iter().any(|a| a == &name) {
         return Err(AppError::Unprocessable(
             "token_env must be listed in the operator allowlist CASTELLAN_TOKEN_ENVS".to_string(),
         ));
     }
-    Ok(name.to_string())
+    Ok(name)
 }
 
 fn validate_url(raw: &str) -> Result<String, AppError> {
@@ -103,6 +64,9 @@ pub async fn create_site(
     let name = validate_site_name(&req.name)?;
     let url = validate_url(&req.url)?;
     let token_env = validate_token_env(&req.token_env, &state.config.allowed_token_envs)?;
+    // Reserve a sync slot before writing anything so a saturated sync queue
+    // returns 429 without leaving a persisted site behind.
+    let slot = state.try_sync_slot()?;
     let id = uuid::Uuid::new_v4().to_string();
     let now = auth::now_iso();
 
@@ -135,7 +99,7 @@ pub async fn create_site(
         .await?;
     tx.commit().await?;
 
-    let site = sync::sync_site(&state, &id).await?;
+    let site = sync::sync_site_with_slot(&state, &id, slot).await?;
     Ok((StatusCode::CREATED, Json(site)))
 }
 
@@ -235,6 +199,7 @@ pub async fn delete_site(
     if result.rows_affected() == 0 {
         return Err(AppError::NotFound("site not found".to_string()));
     }
+    state.remove_site_sync_lock(&id);
     Ok(StatusCode::NO_CONTENT)
 }
 

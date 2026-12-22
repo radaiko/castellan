@@ -41,6 +41,8 @@ struct MockHa {
     invalid_area_id: bool,
     /// Artificial delay before answering, to exercise sync races.
     delay_ms: u64,
+    /// Optional signal fired when a delayed request has been received.
+    notify: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl MockHa {
@@ -54,6 +56,7 @@ impl MockHa {
             malformed_registry: false,
             invalid_area_id: false,
             delay_ms: 0,
+            notify: None,
         }
     }
 }
@@ -105,16 +108,20 @@ async fn handle_ws(mut socket: WebSocket, mock: Arc<Mutex<MockHa>>) {
             }
             Some(cmd) if authed => {
                 let id = value.get("id").and_then(Value::as_u64).unwrap_or(0);
-                let (deny, malformed, invalid_area, delay_ms) = {
+                let (deny, malformed, invalid_area, delay_ms, notify) = {
                     let m = mock.lock().unwrap();
                     (
                         m.deny_error_code.clone(),
                         m.malformed_registry,
                         m.invalid_area_id,
                         m.delay_ms,
+                        m.notify.clone(),
                     )
                 };
                 if delay_ms > 0 {
+                    if let Some(n) = notify {
+                        n.notify_one();
+                    }
                     tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
                 }
                 if let Some(code) = deny {
@@ -180,7 +187,7 @@ async fn config_handler(
     State(mock): State<Arc<Mutex<MockHa>>>,
     headers: HeaderMap,
 ) -> Response<Body> {
-    let (fail, redirect, ok, delay_ms) = {
+    let (fail, redirect, ok, delay_ms, notify) = {
         let mut m = mock.lock().unwrap();
         m.hits.push("/api/config".to_string());
         (
@@ -188,9 +195,13 @@ async fn config_handler(
             m.redirect_to.clone(),
             authorized(&headers, &m.token),
             m.delay_ms,
+            m.notify.clone(),
         )
     };
     if delay_ms > 0 {
+        if let Some(n) = notify {
+            n.notify_one();
+        }
         tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
     }
     if let Some(location) = redirect {
@@ -304,6 +315,14 @@ struct Harness {
     app: Router,
     pool: SqlitePool,
     _dir: TempDir,
+}
+
+// std::env is process-global; tests that read/set variables must not overlap.
+// An async mutex keeps the guard usable across await points.
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn env_guard() -> tokio::sync::MutexGuard<'static, ()> {
+    ENV_LOCK.lock().await
 }
 
 const ALLOWED_TOKEN_ENVS: [&str; 11] = [
@@ -456,6 +475,7 @@ async fn sites_require_auth_and_admin() {
 
 #[tokio::test]
 async fn create_site_syncs_inventory_and_readback() {
+    let _env = env_guard().await;
     std::env::set_var("TEST_HA_TOKEN_A", HA_TOKEN);
     let mock = start_mock(None).await;
     let h = harness().await;
@@ -624,6 +644,7 @@ fn entities_json_has_attributes(entities: &[Value]) -> bool {
 
 #[tokio::test]
 async fn sync_failure_is_recorded_and_recovers() {
+    let _env = env_guard().await;
     std::env::set_var("TEST_HA_TOKEN_B", HA_TOKEN);
     let mock = start_mock(None).await;
     let h = harness().await;
@@ -753,6 +774,7 @@ async fn sync_failure_is_recorded_and_recovers() {
 
 #[tokio::test]
 async fn validation_and_conflicts() {
+    let _env = env_guard().await;
     let h = harness().await;
     let admin = bootstrap_admin(&h).await;
 
@@ -829,6 +851,7 @@ async fn validation_and_conflicts() {
 
 #[tokio::test]
 async fn redirects_are_not_followed_and_token_is_not_forwarded() {
+    let _env = env_guard().await;
     // Target server that must never receive a request (especially not the token).
     let target_hits = Arc::new(AtomicUsize::new(0));
     let hits_for_handler = target_hits.clone();
@@ -873,6 +896,7 @@ async fn redirects_are_not_followed_and_token_is_not_forwarded() {
 
 #[tokio::test]
 async fn deleting_site_removes_inventory_rows() {
+    let _env = env_guard().await;
     // Covered in sync_failure_is_recorded_and_recovers; keep a standalone check
     // that a second site's inventory is untouched when another is deleted.
     std::env::set_var("TEST_HA_TOKEN_D", HA_TOKEN);
@@ -937,6 +961,7 @@ async fn token_env_must_be_in_operator_allowlist() {
 
 #[tokio::test]
 async fn untrusted_ws_error_code_is_not_reflected() {
+    let _env = env_guard().await;
     std::env::set_var("TEST_HA_TOKEN_E", HA_TOKEN);
     let mock = start_mock(None).await;
     mock.mock.lock().unwrap().deny_error_code =
@@ -962,6 +987,7 @@ async fn untrusted_ws_error_code_is_not_reflected() {
 
 #[tokio::test]
 async fn malformed_or_invalid_registry_keeps_previous_snapshot() {
+    let _env = env_guard().await;
     std::env::set_var("TEST_HA_TOKEN_F", HA_TOKEN);
     let mock = start_mock(None).await;
     let h = harness().await;
@@ -1046,6 +1072,7 @@ async fn malformed_or_invalid_registry_keeps_previous_snapshot() {
 
 #[tokio::test]
 async fn stale_sync_after_config_patch_is_discarded() {
+    let _env = env_guard().await;
     std::env::set_var("TEST_HA_TOKEN_RACE", HA_TOKEN);
     let old_mock = start_mock(None).await;
     let new_mock = start_mock(None).await;
@@ -1064,6 +1091,8 @@ async fn stale_sync_after_config_patch_is_discarded() {
     let id = site["id"].as_str().unwrap().to_string();
 
     old_mock.mock.lock().unwrap().delay_ms = 600;
+    let in_flight = Arc::new(tokio::sync::Notify::new());
+    old_mock.mock.lock().unwrap().notify = Some(in_flight.clone());
     let app = h.app.clone();
     let cookie = admin.clone();
     let site_id = id.clone();
@@ -1077,7 +1106,8 @@ async fn stale_sync_after_config_patch_is_discarded() {
         )
         .await
     });
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    // Wait until the old sync's request is in flight before patching.
+    in_flight.notified().await;
 
     // Point the site at a new destination while the old sync is in flight.
     let (status, _, patched) = call(
@@ -1140,24 +1170,33 @@ async fn stale_sync_after_config_patch_is_discarded() {
 
 #[tokio::test]
 async fn saturated_sync_returns_429() {
+    let _env = env_guard().await;
     std::env::set_var("TEST_HA_TOKEN_SLOW", HA_TOKEN);
     let mock = start_mock(None).await;
     let h = harness().await;
     let admin = bootstrap_admin(&h).await;
-    let (status, _, site) = call(
-        &h.app,
-        Method::POST,
-        "/api/v1/sites",
-        Some(&admin),
-        Some(json!({ "name": "Slow", "url": mock.base_url(), "token_env": "TEST_HA_TOKEN_SLOW" })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{site}");
-    let id = site["id"].as_str().unwrap().to_string();
-    mock.mock.lock().unwrap().delay_ms = 300;
+    let mut ids = Vec::new();
+    for n in 0..5 {
+        let (status, _, site) = call(
+            &h.app,
+            Method::POST,
+            "/api/v1/sites",
+            Some(&admin),
+            Some(json!({
+                "name": format!("Slow {n}"),
+                "url": mock.base_url(),
+                "token_env": "TEST_HA_TOKEN_SLOW"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{site}");
+        ids.push(site["id"].as_str().unwrap().to_string());
+    }
+    mock.mock.lock().unwrap().delay_ms = 1000;
+    let base_hits = mock.hits("/api/config");
 
     let mut tasks = Vec::new();
-    for _ in 0..6 {
+    for id in ids.iter().take(4) {
         let app = h.app.clone();
         let cookie = admin.clone();
         let path = format!("/api/v1/sites/{id}/sync");
@@ -1166,19 +1205,55 @@ async fn saturated_sync_returns_429() {
             (status, body)
         }));
     }
-    let mut statuses = Vec::new();
-    for task in tasks {
-        statuses.push(task.await.unwrap());
+    // Wait until all four global sync slots are occupied (the mock records
+    // each request before its artificial delay).
+    for _ in 0..200 {
+        if mock.hits("/api/config") >= base_hits + 4 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    let codes: Vec<StatusCode> = statuses.iter().map(|(s, _)| *s).collect();
-    assert!(
-        codes.contains(&StatusCode::TOO_MANY_REQUESTS),
-        "expected at least one 429, got {codes:?}"
+    assert_eq!(mock.hits("/api/config"), base_hits + 4);
+
+    // A sync for a fifth site is rejected without waiting.
+    let (status, _, body) = call(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/sites/{}/sync", ids[4]),
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(
+        body["error"]["message"],
+        "too many requests; try again later"
     );
-    assert!(
-        codes
-            .iter()
-            .all(|s| *s == StatusCode::OK || *s == StatusCode::TOO_MANY_REQUESTS),
-        "unexpected status codes: {codes:?}"
+
+    // Creating a new site is rejected before anything is persisted.
+    let (status, _, body) = call(
+        &h.app,
+        Method::POST,
+        "/api/v1/sites",
+        Some(&admin),
+        Some(json!({
+            "name": "Rejected",
+            "url": mock.base_url(),
+            "token_env": "TEST_HA_TOKEN_SLOW"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(
+        body["error"]["message"],
+        "too many requests; try again later"
     );
+    let (status, _, list) = call(&h.app, Method::GET, "/api/v1/sites", Some(&admin), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list["sites"].as_array().unwrap().len(), 5);
+
+    for task in tasks {
+        let (status, body) = task.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
 }
