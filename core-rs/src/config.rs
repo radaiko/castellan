@@ -56,8 +56,10 @@ impl Config {
             })?,
             Err(_) => 168,
         };
-        if ttl_hours < 1 {
-            return Err("CASTELLAN_SESSION_TTL_HOURS must be >= 1".to_string());
+        if !(1..=720).contains(&ttl_hours) {
+            return Err(
+                "CASTELLAN_SESSION_TTL_HOURS must be between 1 and 720 (30 days)".to_string(),
+            );
         }
 
         let cookie_secure = match std::env::var("CASTELLAN_COOKIE_SECURE") {
@@ -68,9 +70,33 @@ impl Config {
         let username = std::env::var("CASTELLAN_ADMIN_USERNAME")
             .ok()
             .filter(|s| !s.trim().is_empty());
-        let password = std::env::var("CASTELLAN_ADMIN_PASSWORD")
+        let password_file = std::env::var("CASTELLAN_ADMIN_PASSWORD_FILE")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let password_env = std::env::var("CASTELLAN_ADMIN_PASSWORD")
             .ok()
             .filter(|s| !s.is_empty());
+        if password_env.is_some() && password_file.is_some() {
+            return Err(
+                "set either CASTELLAN_ADMIN_PASSWORD or CASTELLAN_ADMIN_PASSWORD_FILE, not both"
+                    .to_string(),
+            );
+        }
+        let password = match (password_env, password_file) {
+            (Some(p), _) => Some(p),
+            // Read a one-line secret from a mounted file (e.g. /run/secrets/...),
+            // so the password never appears in the container environment.
+            (None, Some(path)) => {
+                let raw = std::fs::read_to_string(path.trim())
+                    .map_err(|err| format!("cannot read CASTELLAN_ADMIN_PASSWORD_FILE: {err}"))?;
+                let secret = raw.trim_end_matches(['\r', '\n']).to_string();
+                if secret.is_empty() {
+                    return Err("CASTELLAN_ADMIN_PASSWORD_FILE is empty".to_string());
+                }
+                Some(secret)
+            }
+            (None, None) => None,
+        };
         let bootstrap_admin = match (username, password) {
             (Some(u), Some(p)) => Some((u, p)),
             (Some(_), None) => {

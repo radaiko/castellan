@@ -1,10 +1,20 @@
 # Castellan Core container deployment (source-available, All Rights Reserved).
-# Provide bootstrap credentials via environment or an --env-file; they are only
-# used while the users table is empty and are never stored in plaintext.
 #
+# The port is published on localhost only: run a TLS reverse proxy in front of
+# it (HSTS, request-rate limiting) and never expose 8080 directly.
+#
+# Bootstrap credentials are consumed once at first start: the server removes
+# them from its process environment and zeroizes/drops the password after use.
+# Preferred: provide the admin password as a secret file, not in the environment.
+#
+#   mkdir -p -m 700 secrets
+#   printf '%s\n' 'choose-a-long-admin-password' > secrets/castellan_admin_password
+#   chmod 644 secrets/castellan_admin_password  # dir is 0700; container uid 10001 must be able to read it
 #   export CASTELLAN_ADMIN_USERNAME=owner
-#   read -rs CASTELLAN_ADMIN_PASSWORD && export CASTELLAN_ADMIN_PASSWORD
-#   docker compose up -d --build   # or: podman-compose / podman build + podman run
+#   podman compose up -d --build     # or docker compose, or podman build + podman run
+#
+# (For plain-HTTP development on localhost only, override the cookie flag with
+#  CASTELLAN_COOKIE_SECURE=false; default is true with __Host- cookie names.)
 
 services:
   castellan:
@@ -13,17 +23,17 @@ services:
       dockerfile: Dockerfile
     image: castellan-core:dev
     restart: unless-stopped
+    user: "10001:10001"
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     environment:
       CASTELLAN_BIND: "0.0.0.0:8080"
       CASTELLAN_DB: "/data/castellan.db"
-      # Local plain-HTTP demo only. Cookies are Secure by default; set this to
-      # "true" (or remove it) when serving behind TLS.
-      CASTELLAN_COOKIE_SECURE: "false"
       CASTELLAN_ADMIN_USERNAME: "${CASTELLAN_ADMIN_USERNAME:?set CASTELLAN_ADMIN_USERNAME}"
-      CASTELLAN_ADMIN_PASSWORD: "${CASTELLAN_ADMIN_PASSWORD:?set CASTELLAN_ADMIN_PASSWORD}"
+      CASTELLAN_ADMIN_PASSWORD_FILE: "/run/secrets/castellan_admin_password"
       RUST_LOG: "info"
+    secrets:
+      - castellan_admin_password
     volumes:
       - castellan-data:/data
     healthcheck:
@@ -40,6 +50,13 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    pids_limit: 100
+    mem_limit: 256m
+    cpus: 1.0
+
+secrets:
+  castellan_admin_password:
+    file: ./secrets/castellan_admin_password
 
 volumes:
-  castellan-data:
+  castellan-data: {}

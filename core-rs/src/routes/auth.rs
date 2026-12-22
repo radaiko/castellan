@@ -65,6 +65,9 @@ pub async fn login(
     .fetch_optional(&state.pool)
     .await?;
 
+    // Bound concurrent Argon2 work: reject overload with 429 rather than
+    // queueing expensive hashes behind the blocking pool.
+    let _slot = state.try_hash_slot()?;
     let record = match row {
         Some(row) => UserRecord::from_row(&row)?,
         None => {
@@ -151,6 +154,7 @@ pub async fn change_own_password(
         .fetch_one(&state.pool)
         .await?;
     let hash: String = row.try_get("password_hash")?;
+    let _slot = state.try_hash_slot()?;
     if !auth::verify_password(req.current_password, hash).await {
         state.login_throttle.record_failure(&throttle_key);
         return Err(AppError::Unauthorized(

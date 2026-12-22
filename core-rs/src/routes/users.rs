@@ -139,6 +139,7 @@ pub async fn create_user(
         Some(name) => Some(auth::validate_display_name(name)?),
         None => None,
     };
+    let _slot = state.try_hash_slot()?;
     let hash = auth::hash_password(req.password).await?;
     let id = uuid::Uuid::new_v4().to_string();
     let now = auth::now_iso();
@@ -184,7 +185,21 @@ pub async fn update_user(
     Path(id): Path<String>,
     Json(req): Json<UpdateUserRequest>,
 ) -> Result<Json<UserView>, AppError> {
-    let existing = get_user_or_404(&state, &id).await?;
+    // Serialise the read-check-write sequence: BEGIN IMMEDIATE takes SQLite's
+    // write lock up front, so a concurrent admin cannot deactivate or demote
+    // the user between our read and our write (no lost update, and the
+    // last-active-admin check below sees committed state).
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {USER_COLUMNS} FROM users WHERE id = ?"
+    )))
+    .bind(&id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let existing = match row {
+        Some(row) => UserView::from_row(&row)?,
+        None => return Err(AppError::NotFound("user not found".to_string())),
+    };
     let display_name = match &req.display_name {
         Some(name) => Some(auth::validate_display_name(name)?),
         None => existing.display_name.clone(),
@@ -198,41 +213,50 @@ pub async fn update_user(
         ));
     }
 
-    // The last-active-admin guard is evaluated inside the same UPDATE, so two
-    // concurrent demotions/deactivations cannot race past it (they serialise
-    // on the SQLite writer and the second sees the first's committed state).
+    // Last-active-admin guard, evaluated under the IMMEDIATE write lock.
+    if existing.is_admin && existing.is_active && !(is_admin && is_active) {
+        let others: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM users WHERE is_admin = 1 AND is_active = 1 AND id != ?",
+        )
+        .bind(&id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if others == 0 {
+            return Err(AppError::Conflict(
+                "cannot remove the last active admin".to_string(),
+            ));
+        }
+    }
+
     let now = auth::now_iso();
-    let result = sqlx::query(
-        "UPDATE users SET display_name = ?, is_admin = ?, is_active = ?, updated_at = ? \
-         WHERE id = ? \
-           AND (NOT (is_admin = 1 AND is_active = 1) \
-                OR (? = 1 AND ? = 1) \
-                OR EXISTS (SELECT 1 FROM users u2 WHERE u2.is_admin = 1 AND u2.is_active = 1 AND u2.id != users.id))",
+    sqlx::query(
+        "UPDATE users SET display_name = ?, is_admin = ?, is_active = ?, updated_at = ? WHERE id = ?",
     )
     .bind(&display_name)
     .bind(is_admin as i64)
     .bind(is_active as i64)
     .bind(&now)
     .bind(&id)
-    .bind(is_admin as i64)
-    .bind(is_active as i64)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await?;
 
-    if result.rows_affected() == 0 {
-        if get_user_or_404(&state, &id).await.is_err() {
-            return Err(AppError::NotFound("user not found".to_string()));
-        }
-        return Err(AppError::Conflict(
-            "cannot remove the last active admin".to_string(),
-        ));
-    }
-
     if !is_active {
-        auth::delete_user_sessions_except(&state.pool, &id, None).await?;
+        sqlx::query("DELETE FROM sessions WHERE user_id = ?")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
     }
 
-    Ok(Json(get_user_or_404(&state, &id).await?))
+    let updated_row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {USER_COLUMNS} FROM users WHERE id = ?"
+    )))
+    .bind(&id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let updated = UserView::from_row(&updated_row)?;
+    tx.commit().await?;
+
+    Ok(Json(updated))
 }
 
 pub async fn delete_user(
@@ -279,6 +303,7 @@ pub async fn admin_set_password(
 ) -> Result<StatusCode, AppError> {
     get_user_or_404(&state, &id).await?;
     auth::validate_password(&req.password)?;
+    let _slot = state.try_hash_slot()?;
     let hash = auth::hash_password(req.password).await?;
     sqlx::query("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
         .bind(&hash)

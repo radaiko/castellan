@@ -20,6 +20,18 @@ use crate::models::{UserView, USER_COLUMNS_ALIASED};
 use crate::state::AppState;
 
 pub const SESSION_COOKIE: &str = "castellan_session";
+/// `__Host-` prefixed name used whenever the cookie carries `Secure`. Browsers
+/// only accept `__Host-` cookies with `Secure; Path=/` and no `Domain`, so a
+/// compromised sibling subdomain cannot set or shadow the session cookie.
+pub const HOST_SESSION_COOKIE: &str = "__Host-castellan_session";
+
+pub fn session_cookie_name(secure: bool) -> &'static str {
+    if secure {
+        HOST_SESSION_COOKIE
+    } else {
+        SESSION_COOKIE
+    }
+}
 
 pub fn now_iso() -> String {
     OffsetDateTime::now_utc()
@@ -142,6 +154,16 @@ pub async fn create_session(
         .bind(now_unix)
         .execute(pool)
         .await;
+    // Cap session rows per user: keep the 19 most recent before inserting the
+    // new one (20 total), so repeated logins cannot accumulate stale sessions.
+    let _ = sqlx::query(
+        "DELETE FROM sessions WHERE user_id = ? AND id NOT IN \
+         (SELECT id FROM sessions WHERE user_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 19)",
+    )
+    .bind(user_id)
+    .bind(user_id)
+    .execute(pool)
+    .await;
 
     let token = generate_session_token();
     let token_hash = sha256_hex(&token);
@@ -218,14 +240,18 @@ pub async fn delete_user_sessions_except(
 // --- cookies --------------------------------------------------------------
 
 pub fn read_session_token(headers: &HeaderMap) -> Option<String> {
-    for value in headers.get_all(COOKIE) {
-        let Ok(raw) = value.to_str() else { continue };
-        for part in raw.split(';') {
-            if let Some((name, val)) = part.trim().split_once('=') {
-                if name.trim() == SESSION_COOKIE {
-                    let token = val.trim();
-                    if !token.is_empty() {
-                        return Some(token.to_string());
+    // Accept either cookie name: `__Host-` when Secure is on, the plain name
+    // for local plain-HTTP development.
+    for wanted in [HOST_SESSION_COOKIE, SESSION_COOKIE] {
+        for value in headers.get_all(COOKIE) {
+            let Ok(raw) = value.to_str() else { continue };
+            for part in raw.split(';') {
+                if let Some((name, val)) = part.trim().split_once('=') {
+                    if name.trim() == wanted {
+                        let token = val.trim();
+                        if !token.is_empty() {
+                            return Some(token.to_string());
+                        }
                     }
                 }
             }
@@ -236,15 +262,17 @@ pub fn read_session_token(headers: &HeaderMap) -> Option<String> {
 
 pub fn session_cookie_header(token: &str, max_age_secs: i64, secure: bool) -> String {
     let secure_attr = if secure { "; Secure" } else { "" };
+    let name = session_cookie_name(secure);
     format!(
-        "{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age_secs}{secure_attr}"
+        "{name}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age_secs}{secure_attr}"
     )
 }
 
 pub fn clear_session_cookie_header(secure: bool) -> String {
     let secure_attr = if secure { "; Secure" } else { "" };
+    let name = session_cookie_name(secure);
     format!(
-        "{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT{secure_attr}"
+        "{name}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT{secure_attr}"
     )
 }
 

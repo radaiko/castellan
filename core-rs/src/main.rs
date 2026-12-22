@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use castellan_core::{auth, config::Config, db, routes, state::AppState};
 use sqlx::SqlitePool;
+use zeroize::Zeroize;
 
 fn main() -> ExitCode {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -44,7 +45,13 @@ async fn run() -> Result<(), String> {
 }
 
 async fn serve() -> Result<(), String> {
-    let config = Config::from_env()?;
+    let mut config = Config::from_env()?;
+    // The bootstrap secret is consumed once: scrub it from the process
+    // environment and keep it out of the long-lived AppState config.
+    std::env::remove_var("CASTELLAN_ADMIN_USERNAME");
+    std::env::remove_var("CASTELLAN_ADMIN_PASSWORD");
+    std::env::remove_var("CASTELLAN_ADMIN_PASSWORD_FILE");
+    let bootstrap_admin = config.bootstrap_admin.take();
     let pool = db::connect(&config.db_path).await.map_err(|err| {
         format!(
             "failed to open database {}: {err}",
@@ -52,10 +59,11 @@ async fn serve() -> Result<(), String> {
         )
     })?;
 
-    if let Some((username, password)) = config.bootstrap_admin.clone() {
+    if let Some((username, mut password)) = bootstrap_admin {
         let created = auth::bootstrap_admin(&pool, &username, &password)
             .await
             .map_err(|err| format!("admin bootstrap failed: {}", err.message()))?;
+        password.zeroize();
         if !created {
             tracing::info!("admin bootstrap skipped: users already exist");
         }

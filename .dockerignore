@@ -2,6 +2,16 @@
 .venv
 __pycache__
 .pytest_cache
+.env
+.env.*
+**/.env
+*.env
+**/*.env
+secrets
+secrets/
+*.pem
+*.key
+*.crt
 core
 web
 core-rs/target

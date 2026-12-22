@@ -4,10 +4,15 @@
 use std::sync::Arc;
 
 use sqlx::SqlitePool;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::auth;
 use crate::config::Config;
+use crate::error::AppError;
 use crate::throttle::LoginThrottle;
+
+/// Maximum number of Argon2 operations allowed to run concurrently.
+const MAX_CONCURRENT_HASHES: usize = 8;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -17,17 +22,43 @@ pub struct AppState {
     /// username does not exist. Never matches any real password.
     pub dummy_hash: Arc<String>,
     pub login_throttle: Arc<LoginThrottle>,
+    /// Bounds concurrent Argon2 operations so unauthenticated login traffic
+    /// cannot exhaust CPU/memory or the blocking thread pool.
+    pub argon2_slots: Arc<Semaphore>,
 }
 
 impl AppState {
     pub fn new(pool: SqlitePool, config: Config) -> Self {
+        // Fail closed: a broken dummy hash would break timing equalisation for
+        // unknown usernames, so refuse to start instead of silently degrading.
         let dummy_hash = auth::hash_password_blocking("castellan-dummy-password-timing-equalizer")
-            .unwrap_or_default();
+            .expect("Argon2 dummy hash generation must succeed");
+        assert!(
+            !auth::verify_password_blocking("not the dummy password", &dummy_hash)
+                && dummy_hash.starts_with("$argon2id$"),
+            "dummy hash must be a valid Argon2id hash"
+        );
+        let parallelism = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2);
+        let slots = parallelism.clamp(1, MAX_CONCURRENT_HASHES);
         Self {
             pool,
             config: Arc::new(config),
             dummy_hash: Arc::new(dummy_hash),
             login_throttle: Arc::new(LoginThrottle::new()),
+            argon2_slots: Arc::new(Semaphore::new(slots)),
         }
+    }
+
+    /// Reserve a password-hashing slot without queueing: when saturated the
+    /// request is rejected with HTTP 429 + `Retry-After` instead of piling up
+    /// expensive Argon2 jobs.
+    pub fn try_hash_slot(&self) -> Result<OwnedSemaphorePermit, AppError> {
+        Arc::clone(&self.argon2_slots)
+            .try_acquire_owned()
+            .map_err(|_| AppError::TooManyRequests {
+                retry_after_secs: 1,
+            })
     }
 }

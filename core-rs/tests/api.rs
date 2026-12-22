@@ -85,11 +85,13 @@ fn set_cookie(headers: &HeaderMap) -> String {
 }
 
 fn session_token(headers: &HeaderMap) -> String {
-    set_cookie(headers)
+    let pair = set_cookie(headers)
         .split(';')
         .next()
         .expect("cookie pair")
-        .strip_prefix("castellan_session=")
+        .to_string();
+    pair.strip_prefix("__Host-castellan_session=")
+        .or_else(|| pair.strip_prefix("castellan_session="))
         .expect("session cookie name")
         .to_string()
 }
@@ -176,12 +178,15 @@ fn assert_no_secrets(body: &Value, secret: &str) {
 // --- tests ----------------------------------------------------------------
 
 #[tokio::test]
-async fn healthz_reports_version() {
+async fn healthz_ok_without_version_disclosure() {
     let h = harness().await;
     let (status, _, body) = call(&h.app, Method::GET, "/healthz", None, None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["ok"], json!(true));
-    assert_eq!(body["version"], json!(castellan_core::VERSION));
+    assert!(
+        body.get("version").is_none(),
+        "healthz must not disclose the version: {body}"
+    );
 }
 
 #[tokio::test]
@@ -231,6 +236,10 @@ async fn bootstrap_login_cookie_flags_and_me() {
     .await;
     assert_eq!(status, StatusCode::OK);
     let cookie = set_cookie(&headers);
+    assert!(
+        cookie.starts_with("__Host-castellan_session="),
+        "__Host- cookie name required: {cookie}"
+    );
     assert!(cookie.contains("HttpOnly"), "cookie: {cookie}");
     assert!(cookie.contains("SameSite=Strict"), "cookie: {cookie}");
     assert!(cookie.contains("Secure"), "cookie: {cookie}");
@@ -312,16 +321,77 @@ async fn admin_endpoints_require_auth_and_admin_role() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(me["is_admin"], json!(false));
     for (method, path, body) in [
-        (Method::GET, "/api/v1/users", None),
+        (Method::GET, "/api/v1/users".to_string(), None),
         (
             Method::POST,
-            "/api/v1/users",
+            "/api/v1/users".to_string(),
             Some(json!({"username":"mallory","password":"a long password"})),
         ),
-        (Method::GET, "/api/v1/groups", None),
-        (Method::POST, "/api/v1/groups", Some(json!({"name":"ops"}))),
+        (Method::GET, "/api/v1/groups".to_string(), None),
+        (
+            Method::POST,
+            "/api/v1/groups".to_string(),
+            Some(json!({"name":"ops"})),
+        ),
     ] {
-        let (status, _, body) = call(&h.app, method.clone(), path, Some(&alice), body).await;
+        let (status, _, body) = call(&h.app, method.clone(), &path, Some(&alice), body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {body}");
+        assert_eq!(body["error"]["code"], json!("forbidden"));
+    }
+
+    // Every per-resource admin route is guarded too, not just the collections.
+    let (status, _, created) = call(
+        &h.app,
+        Method::POST,
+        "/api/v1/users",
+        Some(&admin),
+        Some(json!({"username": "victim", "password": USER_PASSWORD})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let victim_id = created["id"].as_str().unwrap().to_string();
+    let (status, _, group) = call(
+        &h.app,
+        Method::POST,
+        "/api/v1/groups",
+        Some(&admin),
+        Some(json!({"name": "ops-team"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let group_id = group["id"].as_str().unwrap().to_string();
+    let user_path = format!("/api/v1/users/{victim_id}");
+    let user_password_path = format!("/api/v1/users/{victim_id}/password");
+    let user_groups_path = format!("/api/v1/users/{victim_id}/groups");
+    let group_path = format!("/api/v1/groups/{group_id}");
+    let members_path = format!("/api/v1/groups/{group_id}/members");
+    let member_path = format!("/api/v1/groups/{group_id}/members/{victim_id}");
+    for (method, path, body) in [
+        (Method::GET, user_path.clone(), None),
+        (
+            Method::PATCH,
+            user_path.clone(),
+            Some(json!({"display_name": "x"})),
+        ),
+        (Method::DELETE, user_path.clone(), None),
+        (
+            Method::POST,
+            user_password_path,
+            Some(json!({"password": "another long password"})),
+        ),
+        (Method::GET, user_groups_path, None),
+        (Method::GET, group_path.clone(), None),
+        (
+            Method::PATCH,
+            group_path.clone(),
+            Some(json!({"description": "x"})),
+        ),
+        (Method::DELETE, group_path.clone(), None),
+        (Method::GET, members_path, None),
+        (Method::PUT, member_path.clone(), None),
+        (Method::DELETE, member_path, None),
+    ] {
+        let (status, _, body) = call(&h.app, method.clone(), &path, Some(&alice), body).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {body}");
         assert_eq!(body["error"]["code"], json!("forbidden"));
     }
@@ -1215,4 +1285,94 @@ async fn concurrent_admin_demotions_cannot_remove_all_admins() {
             .await
             .unwrap();
     assert_eq!(active_admins, 1);
+}
+
+#[tokio::test]
+async fn concurrent_display_name_update_does_not_resurrect_deactivated_user() {
+    let h = harness().await;
+    let admin = admin_cookie(&h).await;
+    let bob_id = create_user(&h, &admin, "bob", USER_PASSWORD, false).await;
+    let bob_path = format!("/api/v1/users/{bob_id}");
+
+    // Race a deactivation against a display-name rename. With the serialised
+    // transaction both must land: the user ends up inactive AND renamed.
+    let (rename, deactivate) = tokio::join!(
+        call(
+            &h.app,
+            Method::PATCH,
+            &bob_path,
+            Some(&admin),
+            Some(json!({ "display_name": "Renamed Bob" })),
+        ),
+        call(
+            &h.app,
+            Method::PATCH,
+            &bob_path,
+            Some(&admin),
+            Some(json!({ "is_active": false })),
+        ),
+    );
+    assert_eq!(rename.0, StatusCode::OK, "{:?}", rename.2);
+    assert_eq!(deactivate.0, StatusCode::OK, "{:?}", deactivate.2);
+
+    let (_, _, readback) = call(&h.app, Method::GET, &bob_path, Some(&admin), None).await;
+    assert_eq!(readback["is_active"], json!(false));
+    assert_eq!(readback["display_name"], json!("Renamed Bob"));
+}
+
+#[tokio::test]
+async fn cross_origin_mutations_are_rejected() {
+    let h = harness().await;
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/auth/login")
+        .header(header::HOST, "castellan.example")
+        .header(header::ORIGIN, "https://evil.example")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "username": ADMIN_USER, "password": ADMIN_PASSWORD }).to_string(),
+        ))
+        .expect("request");
+    let response = h.app.clone().oneshot(request).await.expect("response");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    // Same-origin request is allowed through to normal handling (401 unauth).
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/auth/login")
+        .header(header::HOST, "castellan.example")
+        .header(header::ORIGIN, "https://castellan.example")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "username": ADMIN_USER, "password": ADMIN_PASSWORD }).to_string(),
+        ))
+        .expect("request");
+    let response = h.app.clone().oneshot(request).await.expect("response");
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn sessions_per_user_are_capped() {
+    let h = harness().await;
+    bootstrap(&h).await;
+    for _ in 0..23 {
+        let _ = login(&h.app, ADMIN_USER, ADMIN_PASSWORD).await;
+    }
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert!(count <= 20, "session rows must be capped, got {count}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn database_file_permissions_are_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("perms.db");
+    let pool = db::connect(&path).await.expect("db connect");
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "db file must be 0600, got {mode:o}");
+    pool.close().await;
 }

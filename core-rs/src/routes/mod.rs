@@ -6,19 +6,53 @@ pub mod users;
 
 use axum::extract::{Request, State};
 use axum::http::header::{self, HeaderValue};
+use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 
+use crate::error::AppError;
 use crate::state::AppState;
 
-/// Applied to every response: API data must never be cached by intermediaries,
-/// and the usual browser hardening headers are set even though this is a JSON
-/// API.
-async fn security_headers(req: Request, next: Next) -> Response {
-    let mut response = next.run(req).await;
+/// Defense-in-depth CSRF check for state-changing methods: a request carrying
+/// an `Origin` (or `Sec-Fetch-Site: cross-site`) that does not match the host
+/// it was sent to is rejected before it reaches a handler. Requests without an
+/// `Origin` header (curl, same-origin navigations) are allowed; browsers always
+/// send `Origin` on cross-origin POST/PUT/PATCH/DELETE.
+fn origin_allowed(req: &Request) -> bool {
+    if matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
+        return true;
+    }
+    if let Some(site) = req.headers().get("sec-fetch-site") {
+        if let Ok(site) = site.to_str() {
+            if site.eq_ignore_ascii_case("cross-site") {
+                return false;
+            }
+        }
+    }
+    let Some(origin) = req.headers().get(header::ORIGIN) else {
+        return true;
+    };
+    let Ok(origin) = origin.to_str() else {
+        return false;
+    };
+    let Some((_, authority)) = origin.split_once("://") else {
+        return false;
+    };
+    let authority = authority.trim_end_matches('/');
+    let Some(host) = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+    else {
+        return false;
+    };
+    authority.eq_ignore_ascii_case(host)
+}
+
+fn harden_headers(response: &mut Response) {
     let headers = response.headers_mut();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(
@@ -30,6 +64,23 @@ async fn security_headers(req: Request, next: Next) -> Response {
         HeaderValue::from_static("no-referrer"),
     );
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+}
+
+/// Applied to every response: API data must never be cached by intermediaries,
+/// the usual browser hardening headers are set even though this is a JSON API,
+/// and cross-origin state-changing requests are rejected.
+async fn security_headers(req: Request, next: Next) -> Response {
+    if !origin_allowed(&req) {
+        let mut response = (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "forbidden", "message": "cross-origin request rejected" })),
+        )
+            .into_response();
+        harden_headers(&mut response);
+        return response;
+    }
+    let mut response = next.run(req).await;
+    harden_headers(&mut response);
     response
 }
 
@@ -74,6 +125,12 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-async fn healthz(State(_state): State<AppState>) -> Json<Value> {
-    Json(json!({ "ok": true, "version": crate::VERSION }))
+/// Liveness/readiness: also touches the database so a detached or read-only
+/// volume turns the container unhealthy instead of silently reporting OK.
+/// Deliberately exposes no version/build information.
+async fn healthz(State(state): State<AppState>) -> Result<Json<Value>, AppError> {
+    sqlx::query_scalar::<_, i64>("SELECT 1")
+        .fetch_one(&state.pool)
+        .await?;
+    Ok(Json(json!({ "ok": true })))
 }
