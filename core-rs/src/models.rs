@@ -123,6 +123,27 @@ impl SiteView {
     }
 }
 
+/// Reduced non-admin representation of a site. Deliberately excludes the
+/// connection URL, token environment-variable name, HA version/location,
+/// error text and aggregate inventory counts (counts could reveal devices the
+/// caller has no grant for).
+#[derive(Debug, Clone, Serialize)]
+pub struct SiteSummary {
+    pub id: String,
+    pub name: String,
+    pub ok: bool,
+}
+
+impl From<&SiteView> for SiteSummary {
+    fn from(site: &SiteView) -> Self {
+        Self {
+            id: site.id.clone(),
+            name: site.name.clone(),
+            ok: site.ok,
+        }
+    }
+}
+
 /// Internal sync record (no status). Has no `Debug` to keep it out of logs.
 #[derive(Clone)]
 pub struct SiteRecord {

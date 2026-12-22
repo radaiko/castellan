@@ -237,6 +237,49 @@ pub async fn delete_user_sessions_except(
     Ok(())
 }
 
+/// Delete a user's sessions on an existing connection/transaction, optionally
+/// keeping the caller's own current session.
+pub async fn delete_user_sessions_except_conn(
+    conn: &mut sqlx::SqliteConnection,
+    user_id: &str,
+    keep_token_hash: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    match keep_token_hash {
+        Some(keep) => {
+            sqlx::query("DELETE FROM sessions WHERE user_id = ? AND token_hash != ?")
+                .bind(user_id)
+                .bind(keep)
+                .execute(&mut *conn)
+                .await?;
+        }
+        None => {
+            sqlx::query("DELETE FROM sessions WHERE user_id = ?")
+                .bind(user_id)
+                .execute(&mut *conn)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Revoke every active API token owned by a user. Called transactionally on
+/// password change/reset, deactivation, reactivation and admin role changes so
+/// credentials issued before a security event never survive it.
+pub async fn revoke_user_api_tokens_conn(
+    conn: &mut sqlx::SqliteConnection,
+    user_id: &str,
+) -> Result<u64, sqlx::Error> {
+    let done = sqlx::query(
+        "UPDATE api_tokens SET revoked_at = COALESCE(revoked_at, ?) \
+         WHERE user_id = ? AND revoked_at IS NULL",
+    )
+    .bind(now_iso())
+    .bind(user_id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(done.rows_affected())
+}
+
 // --- cookies --------------------------------------------------------------
 
 pub fn read_session_token(headers: &HeaderMap) -> Option<String> {

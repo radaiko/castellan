@@ -1148,7 +1148,7 @@ async fn stale_sync_after_config_patch_is_discarded() {
     // The in-flight result for the old revision must not mark the site ok.
     assert_eq!(stale["ok"], false, "{stale}");
     assert_eq!(stale["error"], "configuration changed; sync pending");
-    assert_eq!(stale["entity_count"], 3); // last-known data kept, not replaced
+    assert_eq!(stale["entity_count"], 0); // old inventory cleared fail-closed; new sync pending
                                           // The mock at the new URL has not been contacted by the stale sync.
     assert_eq!(new_mock.hits("/api/config"), 0);
 

@@ -244,13 +244,42 @@ async fn insert_areas(
     Ok(())
 }
 
+async fn clear_returning_device_grants(
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    site_id: &str,
+    devices: &[connector::Device],
+) -> Result<(), sqlx::Error> {
+    if devices.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<&str> = devices.iter().map(|d| d.device_id.as_str()).collect();
+    let ids_json = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_string());
+    // A device that was absent and is now back could be a different physical
+    // device reassigned the old HA device_id. Clear its old grants before
+    // marking it present again: an admin must explicitly re-grant it.
+    sqlx::query(
+        "DELETE FROM device_group_access WHERE site_id = ? AND device_id IN ( \
+           SELECT d.device_id FROM devices d \
+           WHERE d.site_id = ? AND d.absent = 1 \
+             AND d.device_id IN (SELECT value FROM json_each(?)) \
+         )",
+    )
+    .bind(site_id)
+    .bind(site_id)
+    .bind(ids_json)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 async fn insert_devices(
     tx: &mut sqlx::Transaction<'_, Sqlite>,
     site_id: &str,
     devices: &[connector::Device],
 ) -> Result<(), sqlx::Error> {
-    // Upsert (not INSERT OR REPLACE) so device_group_access grants survive a
-    // resync; rows only disappear, and grants cascade, when a device is gone.
+    // Upsert (not INSERT OR REPLACE) so grants of devices that stay present
+    // survive a resync. Grants of a returning absent device were cleared by
+    // clear_returning_device_grants before this call.
     for chunk in devices.chunks(INSERT_CHUNK) {
         let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
             "INSERT INTO devices (site_id, device_id, name, manufacturer, model, area_id) ",
@@ -266,24 +295,29 @@ async fn insert_devices(
         qb.push(
             " ON CONFLICT(site_id, device_id) DO UPDATE SET \
              name = excluded.name, manufacturer = excluded.manufacturer, \
-             model = excluded.model, area_id = excluded.area_id",
+             model = excluded.model, area_id = excluded.area_id, \
+             absent = 0, absent_at = NULL",
         );
         qb.build().execute(&mut **tx).await?;
     }
     Ok(())
 }
 
-async fn delete_missing_devices(
+async fn mark_missing_devices_absent(
     tx: &mut sqlx::Transaction<'_, Sqlite>,
     site_id: &str,
     devices: &[connector::Device],
 ) -> Result<(), sqlx::Error> {
     let ids: Vec<&str> = devices.iter().map(|d| d.device_id.as_str()).collect();
     let ids_json = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_string());
+    // Retain the row (and its grants) fail-closed instead of deleting. Even
+    // an empty/transient registry marks every device absent; the grants are
+    // never used while absent and are cleared when the device returns.
     sqlx::query(
-        "DELETE FROM devices WHERE site_id = ? \
-         AND device_id NOT IN (SELECT value FROM json_each(?))",
+        "UPDATE devices SET absent = 1, absent_at = coalesce(absent_at, ?) \
+         WHERE site_id = ? AND device_id NOT IN (SELECT value FROM json_each(?))",
     )
+    .bind(auth::now_iso())
     .bind(site_id)
     .bind(ids_json)
     .execute(&mut **tx)
@@ -355,8 +389,9 @@ async fn replace_inventory(
 
     insert_floors(&mut tx, site_id, &inventory.floors).await?;
     insert_areas(&mut tx, site_id, &inventory.areas).await?;
+    clear_returning_device_grants(&mut tx, site_id, &inventory.devices).await?;
     insert_devices(&mut tx, site_id, &inventory.devices).await?;
-    delete_missing_devices(&mut tx, site_id, &inventory.devices).await?;
+    mark_missing_devices_absent(&mut tx, site_id, &inventory.devices).await?;
     insert_entities(&mut tx, site_id, &inventory.entities).await?;
 
     let unavailable = inventory

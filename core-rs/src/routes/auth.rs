@@ -163,14 +163,19 @@ pub async fn change_own_password(
     }
     state.login_throttle.record_success(&throttle_key);
     let new_hash = auth::hash_password(req.new_password).await?;
+    // Changing the password invalidates all other sessions and every API
+    // token, atomically with the password update. The caller's own session
+    // stays valid; API tokens are never exempt from this security event.
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
         .bind(&new_hash)
         .bind(auth::now_iso())
         .bind(&current.user.id)
-        .execute(&state.pool)
+        .execute(&mut *tx)
         .await?;
-    // Sign out other sessions; the caller's own session stays valid.
-    auth::delete_user_sessions_except(&state.pool, &current.user.id, Some(&current.token_hash))
+    auth::delete_user_sessions_except_conn(&mut tx, &current.user.id, Some(&current.token_hash))
         .await?;
+    auth::revoke_user_api_tokens_conn(&mut tx, &current.user.id).await?;
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }

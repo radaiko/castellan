@@ -82,6 +82,7 @@ pub async fn list_groups(
         ));
     }
 
+    let mut tx = state.pool.begin().await?;
     let (total, rows) = match &needle {
         Some(needle) => {
             let total: i64 = sqlx::query_scalar(
@@ -90,7 +91,7 @@ pub async fn list_groups(
             )
             .bind(needle)
             .bind(needle)
-            .fetch_one(&state.pool)
+            .fetch_one(&mut *tx)
             .await?;
             let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "{GROUP_SELECT} WHERE instr(lower(g.name), ?) > 0 \
@@ -101,24 +102,25 @@ pub async fn list_groups(
             .bind(needle)
             .bind(limit)
             .bind(offset)
-            .fetch_all(&state.pool)
+            .fetch_all(&mut *tx)
             .await?;
             (total, rows)
         }
         None => {
             let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM groups")
-                .fetch_one(&state.pool)
+                .fetch_one(&mut *tx)
                 .await?;
             let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "{GROUP_SELECT} ORDER BY g.name LIMIT ? OFFSET ?"
             )))
             .bind(limit)
             .bind(offset)
-            .fetch_all(&state.pool)
+            .fetch_all(&mut *tx)
             .await?;
             (total, rows)
         }
     };
+    tx.commit().await?;
 
     let groups = rows
         .iter()
@@ -238,29 +240,52 @@ pub async fn delete_group(
 #[derive(Serialize)]
 pub struct MemberList {
     pub total: i64,
+    pub limit: i64,
+    pub offset: i64,
     pub members: Vec<UserView>,
+}
+
+#[derive(Deserialize)]
+pub struct MemberListParams {
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
 }
 
 pub async fn list_members(
     State(state): State<AppState>,
     _admin: AdminUser,
     Path(id): Path<String>,
+    Query(params): Query<MemberListParams>,
 ) -> Result<Json<MemberList>, AppError> {
     get_group_or_404(&state, &id).await?;
+    let (limit, offset) = crate::visibility::validate_page(params.limit, params.offset)?;
+    let mut tx = state.pool.begin().await?;
+    let total: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM group_members gm WHERE gm.group_id = ?")
+            .bind(&id)
+            .fetch_one(&mut *tx)
+            .await?;
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {USER_COLUMNS_ALIASED} FROM users u \
          JOIN group_members gm ON gm.user_id = u.id \
-         WHERE gm.group_id = ? ORDER BY u.username"
+         WHERE gm.group_id = ? ORDER BY u.username LIMIT ? OFFSET ?"
     )))
     .bind(&id)
-    .fetch_all(&state.pool)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(&mut *tx)
     .await?;
+    tx.commit().await?;
     let members = rows
         .iter()
         .map(UserView::from_row)
         .collect::<Result<Vec<_>, _>>()?;
-    let total = members.len() as i64;
-    Ok(Json(MemberList { total, members }))
+    Ok(Json(MemberList {
+        total,
+        limit,
+        offset,
+        members,
+    }))
 }
 
 async fn ensure_group_exists(state: &AppState, id: &str) -> Result<(), AppError> {

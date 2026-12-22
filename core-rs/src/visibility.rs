@@ -2,8 +2,9 @@
 //!
 //! Fail closed: admins see everything. A non-admin user sees a device only
 //! when a group they belong to has a `device_group_access` row for that
-//! site+device. Entities without a device_id are admin-only. Sites are visible
-//! only when they contain at least one visible device.
+//! site+device and the device is currently present (not marked absent).
+//! Entities without a device_id are admin-only. Sites are visible only when
+//! they contain at least one visible present device.
 //! Source-available, All Rights Reserved (see LICENSE).
 
 use std::collections::HashSet;
@@ -13,8 +14,11 @@ use sqlx::{QueryBuilder, Transaction};
 use sqlx::{Row, Sqlite, SqliteConnection};
 
 use crate::error::AppError;
-use crate::models::{SiteView, UserView, SITE_COLUMNS};
+use crate::models::{SiteSummary, SiteView, UserView, SITE_COLUMNS};
 use crate::state::AppState;
+
+pub const DEFAULT_PAGE_LIMIT: i64 = 100;
+pub const MAX_PAGE_LIMIT: i64 = 500;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DeviceView {
@@ -50,6 +54,16 @@ pub struct EntityPage {
     pub entities: Vec<EntityView>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct AreasPage {
+    pub total_areas: i64,
+    pub total_floors: i64,
+    pub limit: i64,
+    pub offset: i64,
+    pub areas: Vec<serde_json::Value>,
+    pub floors: Vec<serde_json::Value>,
+}
+
 #[derive(Debug, Clone)]
 pub struct EntityFilters {
     pub domain: Option<String>,
@@ -57,6 +71,13 @@ pub struct EntityFilters {
     pub q: Option<String>,
     pub limit: i64,
     pub offset: i64,
+}
+
+/// Validate pagination bounds identically for every list endpoint.
+pub fn validate_page(limit: Option<i64>, offset: Option<i64>) -> Result<(i64, i64), AppError> {
+    let limit = limit.unwrap_or(DEFAULT_PAGE_LIMIT).clamp(1, MAX_PAGE_LIMIT);
+    let offset = offset.unwrap_or(0).max(0);
+    Ok((limit, offset))
 }
 
 /// Validate entity list filters identically for REST and MCP.
@@ -67,8 +88,7 @@ pub fn validate_entity_filters(
     limit: Option<i64>,
     offset: Option<i64>,
 ) -> Result<EntityFilters, AppError> {
-    let limit = limit.unwrap_or(100).clamp(1, 500);
-    let offset = offset.unwrap_or(0).max(0);
+    let (limit, offset) = validate_page(limit, offset)?;
     let domain = domain
         .map(|d| d.trim().to_string())
         .filter(|d| !d.is_empty());
@@ -100,43 +120,25 @@ pub fn validate_entity_filters(
     })
 }
 
-/// Sites the user may see: all for admins, otherwise only sites with at least
-/// one device granted to one of the user's groups.
-pub async fn list_visible_sites(
-    state: &AppState,
-    user: &UserView,
-) -> Result<Vec<SiteView>, AppError> {
-    let admin = user.is_admin as i64;
-    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT {} FROM sites s LEFT JOIN site_status st ON st.site_id = s.id \
-         WHERE ? = 1 OR EXISTS ( \
-           SELECT 1 FROM devices d \
-           JOIN device_group_access dga ON dga.site_id = d.site_id AND dga.device_id = d.device_id \
-           JOIN group_members gm ON gm.group_id = dga.group_id \
-           WHERE d.site_id = s.id AND gm.user_id = ? \
-         ) ORDER BY s.created_at, s.name",
-        SITE_COLUMNS
-    )))
-    .bind(admin)
-    .bind(&user.id)
-    .fetch_all(&state.pool)
-    .await?;
-    let sites = rows
-        .iter()
-        .map(SiteView::from_row)
-        .collect::<Result<Vec<_>, sqlx::Error>>()?;
-    Ok(sites)
+/// Render a site for the caller: admins get the full status/configuration
+/// record; everyone else gets only id/name/ok (no URL, token_env, error,
+/// counts, location or HA metadata).
+pub fn site_json_for_user(site: &SiteView, user: &UserView) -> serde_json::Value {
+    if user.is_admin {
+        serde_json::to_value(site).unwrap_or(serde_json::Value::Null)
+    } else {
+        serde_json::to_value(SiteSummary::from(site)).unwrap_or(serde_json::Value::Null)
+    }
 }
 
-/// True when the site exists and is visible to the user.
-pub async fn site_visible(
-    state: &AppState,
+async fn site_visible_in(
+    conn: &mut SqliteConnection,
     site_id: &str,
     user: &UserView,
 ) -> Result<bool, AppError> {
     let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM sites WHERE id = ?")
         .bind(site_id)
-        .fetch_optional(&state.pool)
+        .fetch_optional(&mut *conn)
         .await?;
     if exists.is_none() {
         return Ok(false);
@@ -146,44 +148,139 @@ pub async fn site_visible(
     }
     let granted: Option<i64> = sqlx::query_scalar(
         "SELECT 1 FROM device_group_access dga \
+         JOIN devices d ON d.site_id = dga.site_id AND d.device_id = dga.device_id \
+           AND d.absent = 0 \
          JOIN group_members gm ON gm.group_id = dga.group_id \
          WHERE dga.site_id = ? AND gm.user_id = ? LIMIT 1",
     )
     .bind(site_id)
     .bind(&user.id)
-    .fetch_optional(&state.pool)
+    .fetch_optional(&mut *conn)
     .await?;
     Ok(granted.is_some())
 }
 
-/// Devices visible to the user for a site, or `None` when the site does not
-/// exist or is not visible (both map to 404 on REST).
-pub async fn list_visible_devices(
+/// True when the site exists and is visible to the user.
+pub async fn site_visible(
     state: &AppState,
     site_id: &str,
     user: &UserView,
-) -> Result<Option<Vec<DeviceView>>, AppError> {
-    if !site_visible(state, site_id, user).await? {
+) -> Result<bool, AppError> {
+    let mut conn = state.pool.acquire().await?;
+    site_visible_in(&mut conn, site_id, user).await
+}
+
+/// Paginated visible sites. Count and rows run in one read transaction so the
+/// page and total describe the same snapshot.
+pub async fn list_visible_sites_page(
+    state: &AppState,
+    user: &UserView,
+    limit: i64,
+    offset: i64,
+) -> Result<(i64, Vec<SiteView>), AppError> {
+    let admin = user.is_admin as i64;
+    let visible = "? = 1 OR EXISTS ( \
+        SELECT 1 FROM devices d \
+        JOIN device_group_access dga ON dga.site_id = d.site_id AND dga.device_id = d.device_id \
+        JOIN group_members gm ON gm.group_id = dga.group_id \
+        WHERE d.site_id = s.id AND d.absent = 0 AND gm.user_id = ?)";
+    let mut tx = state.pool.begin().await?;
+    let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM sites s WHERE {visible}"
+    )))
+    .bind(admin)
+    .bind(&user.id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {SITE_COLUMNS} FROM sites s LEFT JOIN site_status st ON st.site_id = s.id \
+         WHERE {visible} ORDER BY s.created_at, s.name LIMIT ? OFFSET ?"
+    )))
+    .bind(admin)
+    .bind(&user.id)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let sites = rows
+        .iter()
+        .map(SiteView::from_row)
+        .collect::<Result<Vec<_>, sqlx::Error>>()?;
+    Ok((total, sites))
+}
+
+/// Full site view when visible to the user, resolved and authorised in one
+/// SQL statement (no check-then-read race).
+pub async fn get_visible_site(
+    state: &AppState,
+    site_id: &str,
+    user: &UserView,
+) -> Result<Option<SiteView>, AppError> {
+    let admin = user.is_admin as i64;
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {SITE_COLUMNS} FROM sites s LEFT JOIN site_status st ON st.site_id = s.id \
+         WHERE s.id = ? AND (? = 1 OR EXISTS ( \
+           SELECT 1 FROM devices d \
+           JOIN device_group_access dga ON dga.site_id = d.site_id AND dga.device_id = d.device_id \
+           JOIN group_members gm ON gm.group_id = dga.group_id \
+           WHERE d.site_id = s.id AND d.absent = 0 AND gm.user_id = ?))"
+    )))
+    .bind(site_id)
+    .bind(admin)
+    .bind(&user.id)
+    .fetch_optional(&state.pool)
+    .await?;
+    row.as_ref()
+        .map(SiteView::from_row)
+        .transpose()
+        .map_err(Into::into)
+}
+
+/// Devices visible to the user for a site, or `None` when the site does not
+/// exist or is not visible (both map to 404 on REST). Absent devices are
+/// retained in storage but filtered out of inventory.
+pub async fn list_visible_devices_page(
+    state: &AppState,
+    site_id: &str,
+    user: &UserView,
+    limit: i64,
+    offset: i64,
+) -> Result<Option<(i64, Vec<DeviceView>)>, AppError> {
+    let mut tx = state.pool.begin().await?;
+    if !site_visible_in(&mut tx, site_id, user).await? {
+        tx.rollback().await?;
         return Ok(None);
     }
     let admin = user.is_admin as i64;
-    let rows = sqlx::query(
+    let visible = "d.absent = 0 AND (? = 1 OR EXISTS ( \
+        SELECT 1 FROM device_group_access dga \
+        JOIN group_members gm ON gm.group_id = dga.group_id \
+        WHERE dga.site_id = d.site_id AND dga.device_id = d.device_id AND gm.user_id = ?))";
+    let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM devices d WHERE d.site_id = ? AND {visible}"
+    )))
+    .bind(site_id)
+    .bind(admin)
+    .bind(&user.id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT d.device_id AS device_id, d.name AS name, d.manufacturer AS manufacturer, \
          d.model AS model, d.area_id AS area_id, a.name AS area_name, a.floor_id AS floor_id, \
          a.floor_name AS floor_name \
          FROM devices d \
          LEFT JOIN areas a ON a.site_id = d.site_id AND a.area_id = d.area_id \
-         WHERE d.site_id = ? AND (? = 1 OR EXISTS ( \
-           SELECT 1 FROM device_group_access dga \
-           JOIN group_members gm ON gm.group_id = dga.group_id \
-           WHERE dga.site_id = d.site_id AND dga.device_id = d.device_id AND gm.user_id = ? \
-         )) ORDER BY d.device_id",
-    )
+         WHERE d.site_id = ? AND {visible} ORDER BY d.device_id LIMIT ? OFFSET ?"
+    )))
     .bind(site_id)
     .bind(admin)
     .bind(&user.id)
-    .fetch_all(&state.pool)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(&mut *tx)
     .await?;
+    tx.commit().await?;
     let devices = rows
         .iter()
         .map(|row| {
@@ -199,7 +296,7 @@ pub async fn list_visible_devices(
             })
         })
         .collect::<Result<Vec<_>, sqlx::Error>>()?;
-    Ok(Some(devices))
+    Ok(Some((total, devices)))
 }
 
 pub async fn list_visible_entities(
@@ -208,18 +305,25 @@ pub async fn list_visible_entities(
     user: &UserView,
     filters: &EntityFilters,
 ) -> Result<Option<EntityPage>, AppError> {
-    if !site_visible(state, site_id, user).await? {
+    let mut tx = state.pool.begin().await?;
+    if !site_visible_in(&mut tx, site_id, user).await? {
+        tx.rollback().await?;
         return Ok(None);
     }
     let admin = user.is_admin as i64;
-    let visible_clause = "? = 1 OR device_id IN ( \
-        SELECT dga.device_id FROM device_group_access dga \
+    let visible_clause = "? = 1 OR (entities.device_id IS NOT NULL AND EXISTS ( \
+        SELECT 1 FROM device_group_access dga \
+        JOIN devices d ON d.site_id = dga.site_id AND d.device_id = dga.device_id \
+          AND d.absent = 0 \
         JOIN group_members gm ON gm.group_id = dga.group_id \
-        WHERE dga.site_id = ? AND gm.user_id = ?)";
+        WHERE dga.site_id = ? AND dga.device_id = entities.device_id AND gm.user_id = ?))";
     let filter_clause = "AND (? IS NULL OR domain = ?) \
         AND (? IS NULL OR area_id = ?) \
         AND (? IS NULL OR instr(lower(entity_id), ?) > 0 \
-             OR instr(lower(coalesce(friendly_name, '')), ?) > 0)";
+             OR instr(lower(coalesce(friendly_name, '')), ?) > 0) \
+        AND NOT EXISTS (SELECT 1 FROM devices d \
+             WHERE d.site_id = entities.site_id AND d.device_id = entities.device_id \
+               AND d.absent = 1)";
 
     let count_sql = format!(
         "SELECT COUNT(*) FROM entities WHERE site_id = ? AND ({visible_clause}) {filter_clause}"
@@ -236,7 +340,7 @@ pub async fn list_visible_entities(
         .bind(filters.q.as_deref())
         .bind(filters.q.as_deref())
         .bind(filters.q.as_deref())
-        .fetch_one(&state.pool)
+        .fetch_one(&mut *tx)
         .await?;
 
     let rows_sql = format!(
@@ -259,8 +363,9 @@ pub async fn list_visible_entities(
         .bind(filters.q.as_deref())
         .bind(filters.limit)
         .bind(filters.offset)
-        .fetch_all(&state.pool)
+        .fetch_all(&mut *tx)
         .await?;
+    tx.commit().await?;
     let entities = rows
         .iter()
         .map(|row| {
@@ -286,33 +391,48 @@ pub async fn list_visible_entities(
     }))
 }
 
-/// Areas (and floors) visible to the user for a site. Non-admin areas are
-/// those containing at least one visible device; floors are restricted to
-/// floors referenced by visible areas.
-pub async fn list_visible_areas(
+/// Areas (and floors) visible to the user for a site, paginated with a
+/// snapshot-consistent total. Non-admin areas are those containing at least
+/// one visible present device; floors are restricted to floors referenced by
+/// visible areas.
+pub async fn list_visible_areas_page(
     state: &AppState,
     site_id: &str,
     user: &UserView,
-) -> Result<Option<serde_json::Value>, AppError> {
-    if !site_visible(state, site_id, user).await? {
+    limit: i64,
+    offset: i64,
+) -> Result<Option<AreasPage>, AppError> {
+    let mut tx = state.pool.begin().await?;
+    if !site_visible_in(&mut tx, site_id, user).await? {
+        tx.rollback().await?;
         return Ok(None);
     }
     let admin = user.is_admin as i64;
-    let area_rows = sqlx::query(
-        "SELECT a.area_id AS area_id, a.name AS name, a.floor_id AS floor_id, \
-         a.floor_name AS floor_name FROM areas a \
-         WHERE a.site_id = ? AND (? = 1 OR EXISTS ( \
-           SELECT 1 FROM devices d \
-           JOIN device_group_access dga ON dga.site_id = d.site_id AND dga.device_id = d.device_id \
-           JOIN group_members gm ON gm.group_id = dga.group_id \
-           WHERE d.site_id = a.site_id AND d.area_id = a.area_id \
-             AND d.area_id IS NOT NULL AND gm.user_id = ? \
-         )) ORDER BY a.area_id",
-    )
+    let area_visible = "? = 1 OR EXISTS ( \
+        SELECT 1 FROM devices d \
+        JOIN device_group_access dga ON dga.site_id = d.site_id AND dga.device_id = d.device_id \
+        JOIN group_members gm ON gm.group_id = dga.group_id \
+        WHERE d.site_id = a.site_id AND d.area_id = a.area_id \
+          AND d.area_id IS NOT NULL AND d.absent = 0 AND gm.user_id = ?)";
+    let total_areas: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM areas a WHERE a.site_id = ? AND ({area_visible})"
+    )))
     .bind(site_id)
     .bind(admin)
     .bind(&user.id)
-    .fetch_all(&state.pool)
+    .fetch_one(&mut *tx)
+    .await?;
+    let area_rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT a.area_id AS area_id, a.name AS name, a.floor_id AS floor_id, \
+         a.floor_name AS floor_name FROM areas a \
+         WHERE a.site_id = ? AND ({area_visible}) ORDER BY a.area_id LIMIT ? OFFSET ?"
+    )))
+    .bind(site_id)
+    .bind(admin)
+    .bind(&user.id)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(&mut *tx)
     .await?;
     let areas = area_rows
         .iter()
@@ -326,21 +446,31 @@ pub async fn list_visible_areas(
         })
         .collect::<Result<Vec<_>, sqlx::Error>>()?;
 
-    let floor_rows = sqlx::query(
-        "SELECT f.floor_id AS floor_id, f.name AS name FROM floors f \
-         WHERE f.site_id = ? AND (? = 1 OR EXISTS ( \
-           SELECT 1 FROM areas a \
-           JOIN devices d ON d.site_id = a.site_id AND d.area_id = a.area_id \
-           JOIN device_group_access dga ON dga.site_id = d.site_id AND dga.device_id = d.device_id \
-           JOIN group_members gm ON gm.group_id = dga.group_id \
-           WHERE a.site_id = f.site_id AND a.floor_id = f.floor_id \
-             AND gm.user_id = ? \
-         )) ORDER BY f.floor_id",
-    )
+    let floor_visible = "? = 1 OR EXISTS ( \
+        SELECT 1 FROM areas a \
+        JOIN devices d ON d.site_id = a.site_id AND d.area_id = a.area_id \
+        JOIN device_group_access dga ON dga.site_id = d.site_id AND dga.device_id = d.device_id \
+        JOIN group_members gm ON gm.group_id = dga.group_id \
+        WHERE a.site_id = f.site_id AND a.floor_id = f.floor_id \
+          AND d.absent = 0 AND gm.user_id = ?)";
+    let total_floors: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM floors f WHERE f.site_id = ? AND ({floor_visible})"
+    )))
     .bind(site_id)
     .bind(admin)
     .bind(&user.id)
-    .fetch_all(&state.pool)
+    .fetch_one(&mut *tx)
+    .await?;
+    let floor_rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT f.floor_id AS floor_id, f.name AS name FROM floors f \
+         WHERE f.site_id = ? AND ({floor_visible}) ORDER BY f.floor_id LIMIT ? OFFSET ?"
+    )))
+    .bind(site_id)
+    .bind(admin)
+    .bind(&user.id)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(&mut *tx)
     .await?;
     let floors = floor_rows
         .iter()
@@ -351,10 +481,16 @@ pub async fn list_visible_areas(
             }))
         })
         .collect::<Result<Vec<_>, sqlx::Error>>()?;
+    tx.commit().await?;
 
-    Ok(Some(
-        serde_json::json!({ "areas": areas, "floors": floors }),
-    ))
+    Ok(Some(AreasPage {
+        total_areas,
+        total_floors,
+        limit,
+        offset,
+        areas,
+        floors,
+    }))
 }
 
 /// Deduplicate and validate group ids inside an open transaction. Unknown
@@ -387,18 +523,18 @@ pub async fn validate_group_ids(
     Ok(ids)
 }
 
-async fn device_exists(
+async fn device_absent(
     conn: &mut SqliteConnection,
     site_id: &str,
     device_id: &str,
-) -> Result<bool, AppError> {
-    let found: Option<i64> =
-        sqlx::query_scalar("SELECT 1 FROM devices WHERE site_id = ? AND device_id = ?")
+) -> Result<Option<bool>, AppError> {
+    let row: Option<i64> =
+        sqlx::query_scalar("SELECT absent FROM devices WHERE site_id = ? AND device_id = ?")
             .bind(site_id)
             .bind(device_id)
             .fetch_optional(&mut *conn)
             .await?;
-    Ok(found.is_some())
+    Ok(row.map(|absent| absent != 0))
 }
 
 pub async fn list_device_groups(
@@ -407,7 +543,10 @@ pub async fn list_device_groups(
     device_id: &str,
 ) -> Result<Option<Vec<String>>, AppError> {
     let mut conn = state.pool.acquire().await?;
-    if !device_exists(&mut conn, site_id, device_id).await? {
+    if device_absent(&mut conn, site_id, device_id)
+        .await?
+        .is_none()
+    {
         return Ok(None);
     }
     let ids: Vec<String> = sqlx::query_scalar(
@@ -449,7 +588,10 @@ async fn replace_device_groups_tx(
 }
 
 /// Atomically replace a device's group grants. `None` means the site/device
-/// does not exist (404). Returns the persisted group ids after read-back.
+/// does not exist (404). Absent devices keep their old grants but may only be
+/// cleared, never granted: a device that returns must be explicitly re-granted
+/// by an admin because HA device IDs may be reassigned. Returns the persisted
+/// group ids after read-back.
 pub async fn set_device_groups(
     state: &AppState,
     site_id: &str,
@@ -457,9 +599,17 @@ pub async fn set_device_groups(
     raw_group_ids: &[String],
 ) -> Result<Option<Vec<String>>, AppError> {
     let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
-    if !device_exists(&mut tx, site_id, device_id).await? {
+    let Some(absent) = device_absent(&mut tx, site_id, device_id).await? else {
         tx.rollback().await?;
         return Ok(None);
+    };
+    if absent && !raw_group_ids.is_empty() {
+        tx.rollback().await?;
+        return Err(AppError::Unprocessable(
+            "device is marked absent; its old grants cannot be restored implicitly; \
+             wait for a sync to confirm the device and then re-grant groups explicitly"
+                .to_string(),
+        ));
     }
     let group_ids = validate_group_ids(&mut tx, raw_group_ids).await?;
     replace_device_groups_tx(&mut tx, site_id, device_id, &group_ids).await?;

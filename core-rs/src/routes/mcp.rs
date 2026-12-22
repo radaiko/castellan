@@ -89,6 +89,14 @@ fn optional_string(args: &Value, key: &str) -> Result<Option<String>, String> {
     }
 }
 
+fn optional_bool(args: &Value, key: &str) -> Result<bool, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(v)) => Ok(*v),
+        Some(_) => Err(format!("{key} must be a boolean")),
+    }
+}
+
 fn optional_i64(args: &Value, key: &str) -> Result<Option<i64>, String> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -120,10 +128,13 @@ fn tools_definition() -> Value {
     json!([
         {
             "name": "list_sites",
-            "description": "List Home Assistant sites visible to the token owner (requires read:inventory).",
+            "description": "List Home Assistant sites visible to the token owner (requires read:inventory). Non-admin owners receive a reduced summary without connection or count metadata.",
             "inputSchema": {
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "limit": { "type": "integer" },
+                    "offset": { "type": "integer" }
+                },
                 "additionalProperties": false
             }
         },
@@ -133,7 +144,9 @@ fn tools_definition() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "site_id": { "type": "string" }
+                    "site_id": { "type": "string" },
+                    "limit": { "type": "integer" },
+                    "offset": { "type": "integer" }
                 },
                 "required": ["site_id"],
                 "additionalProperties": false
@@ -162,7 +175,9 @@ fn tools_definition() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "site_id": { "type": "string" }
+                    "site_id": { "type": "string" },
+                    "limit": { "type": "integer" },
+                    "offset": { "type": "integer" }
                 },
                 "required": ["site_id"],
                 "additionalProperties": false
@@ -173,7 +188,10 @@ fn tools_definition() -> Value {
             "description": "List groups (requires write:dashboards and an admin token owner).",
             "inputSchema": {
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "limit": { "type": "integer" },
+                    "offset": { "type": "integer" }
+                },
                 "additionalProperties": false
             }
         },
@@ -182,13 +200,16 @@ fn tools_definition() -> Value {
             "description": "List dashboards visible to the token owner without HTML bodies (requires read:inventory).",
             "inputSchema": {
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "limit": { "type": "integer" },
+                    "offset": { "type": "integer" }
+                },
                 "additionalProperties": false
             }
         },
         {
             "name": "create_dashboard",
-            "description": "Create a sandboxed HTML dashboard (requires write:dashboards and an admin token owner).",
+            "description": "Create a sandboxed HTML dashboard (requires write:dashboards and an admin token owner). Sharing with non-admin groups requires acknowledge_data_disclosure=true from a trusted admin; dashboard HTML can contain copied privileged HA data and is NOT permission-filtered for viewers.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -199,7 +220,8 @@ fn tools_definition() -> Value {
                     "group_ids": {
                         "type": "array",
                         "items": { "type": "string" }
-                    }
+                    },
+                    "acknowledge_data_disclosure": { "type": "boolean" }
                 },
                 "required": ["site_id", "name", "html"],
                 "additionalProperties": false
@@ -207,7 +229,7 @@ fn tools_definition() -> Value {
         },
         {
             "name": "update_dashboard",
-            "description": "Update a dashboard's name, HTML and/or group grants (requires write:dashboards and an admin token owner).",
+            "description": "Update a dashboard's name, HTML and/or group grants (requires write:dashboards and an admin token owner). Adding group grants or changing HTML of a shared dashboard requires acknowledge_data_disclosure=true.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -217,7 +239,8 @@ fn tools_definition() -> Value {
                     "group_ids": {
                         "type": "array",
                         "items": { "type": "string" }
-                    }
+                    },
+                    "acknowledge_data_disclosure": { "type": "boolean" }
                 },
                 "required": ["id"],
                 "additionalProperties": false
@@ -235,20 +258,42 @@ async fn call_tool(
     match name {
         "list_sites" => {
             require_scope(auth, SCOPE_READ_INVENTORY)?;
-            let sites = visibility::list_visible_sites(state, &auth.user)
-                .await
-                .map_err(app_error_message)?;
-            Ok(tool_success(json!({ "sites": sites })))
+            let limit = optional_i64(args, "limit")?;
+            let offset = optional_i64(args, "offset")?;
+            let (limit, offset) =
+                visibility::validate_page(limit, offset).map_err(app_error_message)?;
+            let (total, sites) =
+                visibility::list_visible_sites_page(state, &auth.user, limit, offset)
+                    .await
+                    .map_err(app_error_message)?;
+            let sites: Vec<_> = sites
+                .iter()
+                .map(|site| visibility::site_json_for_user(site, &auth.user))
+                .collect();
+            Ok(tool_success(json!({
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+                "sites": sites,
+            })))
         }
         "list_devices" => {
             require_scope(auth, SCOPE_READ_INVENTORY)?;
             let site_id = required_string(args, "site_id")?;
-            let devices = visibility::list_visible_devices(state, &site_id, &auth.user)
-                .await
-                .map_err(app_error_message)?
-                .ok_or_else(|| "site not found".to_string())?;
+            let limit = optional_i64(args, "limit")?;
+            let offset = optional_i64(args, "offset")?;
+            let (limit, offset) =
+                visibility::validate_page(limit, offset).map_err(app_error_message)?;
+            let (total, devices) =
+                visibility::list_visible_devices_page(state, &site_id, &auth.user, limit, offset)
+                    .await
+                    .map_err(app_error_message)?
+                    .ok_or_else(|| "site not found".to_string())?;
             Ok(tool_success(json!({
                 "site_id": site_id,
+                "total": total,
+                "limit": limit,
+                "offset": offset,
                 "devices": devices,
             })))
         }
@@ -279,16 +324,46 @@ async fn call_tool(
         "list_areas" => {
             require_scope(auth, SCOPE_READ_INVENTORY)?;
             let site_id = required_string(args, "site_id")?;
-            let areas = visibility::list_visible_areas(state, &site_id, &auth.user)
-                .await
-                .map_err(app_error_message)?
-                .ok_or_else(|| "site not found".to_string())?;
-            Ok(tool_success(areas))
+            let limit = optional_i64(args, "limit")?;
+            let offset = optional_i64(args, "offset")?;
+            let (limit, offset) =
+                visibility::validate_page(limit, offset).map_err(app_error_message)?;
+            let page =
+                visibility::list_visible_areas_page(state, &site_id, &auth.user, limit, offset)
+                    .await
+                    .map_err(app_error_message)?
+                    .ok_or_else(|| "site not found".to_string())?;
+            Ok(tool_success(
+                serde_json::to_value(page).unwrap_or(Value::Null),
+            ))
         }
         "list_groups" => {
             require_write_admin(auth)?;
-            let rows = sqlx::query("SELECT id, name, description FROM groups ORDER BY name")
-                .fetch_all(&state.pool)
+            let limit = optional_i64(args, "limit")?;
+            let offset = optional_i64(args, "offset")?;
+            let (limit, offset) =
+                visibility::validate_page(limit, offset).map_err(app_error_message)?;
+            let mut tx = state
+                .pool
+                .begin()
+                .await
+                .map_err(AppError::from)
+                .map_err(app_error_message)?;
+            let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM groups")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(AppError::from)
+                .map_err(app_error_message)?;
+            let rows = sqlx::query(
+                "SELECT id, name, description FROM groups ORDER BY name, id LIMIT ? OFFSET ?",
+            )
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(AppError::from)
+            .map_err(app_error_message)?;
+            tx.commit()
                 .await
                 .map_err(AppError::from)
                 .map_err(app_error_message)?;
@@ -303,14 +378,28 @@ async fn call_tool(
                 })
                 .collect::<Result<Vec<_>, AppError>>()
                 .map_err(app_error_message)?;
-            Ok(tool_success(json!({ "groups": groups })))
+            Ok(tool_success(json!({
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+                "groups": groups,
+            })))
         }
         "list_dashboards" => {
             require_scope(auth, SCOPE_READ_INVENTORY)?;
-            let dashboards = dashboards::list_dashboards(state, &auth.user)
+            let limit = optional_i64(args, "limit")?;
+            let offset = optional_i64(args, "offset")?;
+            let (limit, offset) =
+                visibility::validate_page(limit, offset).map_err(app_error_message)?;
+            let (total, dashboards) = dashboards::list_dashboards(state, &auth.user, limit, offset)
                 .await
                 .map_err(app_error_message)?;
-            Ok(tool_success(json!({ "dashboards": dashboards })))
+            Ok(tool_success(json!({
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+                "dashboards": dashboards,
+            })))
         }
         "create_dashboard" => {
             require_write_admin(auth)?;
@@ -319,6 +408,7 @@ async fn call_tool(
             let html = required_string(args, "html")?;
             let slug = optional_string(args, "slug")?;
             let group_ids = optional_group_ids(args)?;
+            let acknowledge_data_disclosure = optional_bool(args, "acknowledge_data_disclosure")?;
             let view = dashboards::create_dashboard(
                 state,
                 &auth.user.id,
@@ -328,6 +418,7 @@ async fn call_tool(
                     html,
                     slug,
                     group_ids,
+                    acknowledge_data_disclosure,
                 },
             )
             .await
@@ -342,6 +433,7 @@ async fn call_tool(
             let name = optional_string(args, "name")?;
             let html = optional_string(args, "html")?;
             let group_ids = optional_group_ids(args)?;
+            let acknowledge_data_disclosure = optional_bool(args, "acknowledge_data_disclosure")?;
             let view = dashboards::update_dashboard(
                 state,
                 &id,
@@ -350,6 +442,7 @@ async fn call_tool(
                     slug: None,
                     html,
                     group_ids,
+                    acknowledge_data_disclosure,
                 },
             )
             .await

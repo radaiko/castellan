@@ -46,9 +46,27 @@ fn validate_url(raw: &str) -> Result<String, AppError> {
 pub async fn list_sites(
     State(state): State<AppState>,
     current: CurrentUser,
+    Query(params): Query<ListParams>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let sites = visibility::list_visible_sites(&state, &current.user).await?;
-    Ok(Json(serde_json::json!({ "sites": sites })))
+    let (limit, offset) = visibility::validate_page(params.limit, params.offset)?;
+    let (total, sites) =
+        visibility::list_visible_sites_page(&state, &current.user, limit, offset).await?;
+    let sites: Vec<_> = sites
+        .iter()
+        .map(|site| visibility::site_json_for_user(site, &current.user))
+        .collect();
+    Ok(Json(serde_json::json!({
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "sites": sites,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct ListParams {
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -109,14 +127,11 @@ pub async fn get_site(
     State(state): State<AppState>,
     current: CurrentUser,
     Path(id): Path<String>,
-) -> Result<Json<SiteView>, AppError> {
-    if !visibility::site_visible(&state, &id, &current.user).await? {
-        return Err(AppError::NotFound("site not found".to_string()));
-    }
-    sync::load_site(&state, &id)
+) -> Result<Json<serde_json::Value>, AppError> {
+    let site = visibility::get_visible_site(&state, &id, &current.user)
         .await?
-        .map(Json)
-        .ok_or_else(|| AppError::NotFound("site not found".to_string()))
+        .ok_or_else(|| AppError::NotFound("site not found".to_string()))?;
+    Ok(Json(visibility::site_json_for_user(&site, &current.user)))
 }
 
 #[derive(Deserialize)]
@@ -175,10 +190,36 @@ pub async fn update_site(
         Err(err) => return Err(err.into()),
     }
     if connection_changed {
-        // Previous inventory is last-known data for the old destination. Mark
-        // it not current until a sync against the new configuration succeeds.
+        // The old inventory belongs to the previous HA destination/token. A
+        // replacement instance can reuse the same HA device IDs, so keeping
+        // grants or entities would transfer access to different physical
+        // devices. Clear everything transactionally; the revision bump above
+        // also causes any in-flight sync for the old configuration to discard
+        // its result.
+        sqlx::query("DELETE FROM device_group_access WHERE site_id = ?")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM entities WHERE site_id = ?")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM areas WHERE site_id = ?")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM floors WHERE site_id = ?")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM devices WHERE site_id = ?")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query(
-            "UPDATE site_status SET ok = 0, error = 'configuration changed; sync pending' \
+            "UPDATE site_status SET ok = 0, error = 'configuration changed; sync pending', \
+             ha_version = NULL, location_name = NULL, entity_count = 0, \
+             unavailable_count = 0, area_count = 0, floor_count = 0, last_seen_at = NULL \
              WHERE site_id = ?",
         )
         .bind(&id)
@@ -262,27 +303,43 @@ pub async fn list_entities(
     })))
 }
 
+#[derive(Deserialize)]
+pub struct PageParams {
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
 pub async fn list_areas(
     State(state): State<AppState>,
     current: CurrentUser,
     Path(id): Path<String>,
+    Query(params): Query<PageParams>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    visibility::list_visible_areas(&state, &id, &current.user)
+    let (limit, offset) = visibility::validate_page(params.limit, params.offset)?;
+    let page = visibility::list_visible_areas_page(&state, &id, &current.user, limit, offset)
         .await?
-        .map(Json)
-        .ok_or_else(|| AppError::NotFound("site not found".to_string()))
+        .ok_or_else(|| AppError::NotFound("site not found".to_string()))?;
+    Ok(Json(
+        serde_json::to_value(page).unwrap_or(serde_json::Value::Null),
+    ))
 }
 
 pub async fn list_devices(
     State(state): State<AppState>,
     current: CurrentUser,
     Path(id): Path<String>,
+    Query(params): Query<PageParams>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let devices = visibility::list_visible_devices(&state, &id, &current.user)
-        .await?
-        .ok_or_else(|| AppError::NotFound("site not found".to_string()))?;
+    let (limit, offset) = visibility::validate_page(params.limit, params.offset)?;
+    let (total, devices) =
+        visibility::list_visible_devices_page(&state, &id, &current.user, limit, offset)
+            .await?
+            .ok_or_else(|| AppError::NotFound("site not found".to_string()))?;
     Ok(Json(serde_json::json!({
         "site_id": id,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
         "devices": devices,
     })))
 }

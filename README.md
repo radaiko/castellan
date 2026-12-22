@@ -93,51 +93,91 @@ implementation; the Python M0 core above is legacy reference code.
   `GET /api/v1/sites/{id}/areas`, `GET /api/v1/sites/{id}/devices`,
   `GET/PUT /api/v1/sites/{id}/devices/{device_id}/groups`. Creating a site
   syncs it immediately; sync failures are stored in `status.error` while the
-  last-known inventory stays visible.
+  last-known inventory stays visible. Changing a site's `url` or `token_env`
+  clears the old cached inventory/grants transactionally, resets counts and
+  marks status `configuration changed; sync pending` (the revision bump also
+  discards any in-flight sync for the old configuration).
 - **Device inventory and visibility**:
   - The connector also reads `config/device_registry/list`; each cached entity
     stores its `device_id` (nullable). Devices are upserted during the same
-    revision-gated `BEGIN IMMEDIATE` sync transaction so group grants survive
-    resyncs; devices that disappear from HA are deleted (their grants cascade).
+    revision-gated `BEGIN IMMEDIATE` sync transaction. Devices that disappear
+    from a successful registry read are retained with `absent = 1` and hidden
+    from inventory, visibility and all counts; an empty registry marks every
+    device absent (fail closed). Grants of continuously-present devices survive
+    resyncs; grants of an absent device are retained for admin inspection but
+    may only be cleared, never re-added. When the device reappears its old
+    grants are cleared before it becomes present, so a reassigned HA device ID
+    never silently inherits access; an admin must grant it explicitly again.
     Malformed device/entity identifiers fail the sync and keep the old snapshot.
+    Changing a site's connection URL/`token_env` also clears all inventory and
+    device grants so overlapping HA device IDs on a replacement instance cannot
+    transfer access.
   - Visibility is fail closed. Admins see all sites, devices, entities and
     areas. A non-admin sees a device only when they are a member of a group
-    with a `device_group_access(site_id, device_id, group_id)` row for it.
-    Entities with no `device_id` are admin-only. Sites are listed/readable only
-    when they have at least one visible device; invisible or nonexistent sites
-    return 404. Entity and area reads are filtered to visible devices/areas
-    (floors to floors of visible areas).
+    with a `device_group_access(site_id, device_id, group_id)` row for it and
+    the device is present (`absent = 0`). Entities with no `device_id` are
+    admin-only. Sites are listed/readable only when they have at least one
+    visible present device (authorisation is part of the same SQL read, not a
+    check-then-read); invisible or nonexistent sites return 404. Non-admin
+    site list/get responses are reduced to `{id, name, ok}` — no URL,
+    `token_env`, error, HA metadata or aggregate counts, and totals never
+    include ungranted/absent devices. Entity and area reads are filtered to
+    visible devices/areas (floors to floors of visible areas).
   - `PUT /api/v1/sites/{id}/devices/{device_id}/groups` (admin-only) atomically
     replaces a device's grants with `{"group_ids": ["<group-id>", ...]}`:
     site/device/groups must exist, duplicates are removed, at most 100 groups,
-    `[]` clears all grants. `GET` returns the stored `group_ids`. Deleting a
-    group or site cascades grants.
-- **Dashboards** (`/api/v1/dashboards`): admins manage all; non-admins see a
-  dashboard only when a group they belong to is granted it. Create/update/
-  delete/group assignment are admin-only.
-  - `POST /api/v1/dashboards` body `{site_id, name, html, slug?, group_ids?}`:
+    `[]` clears all grants. `GET` returns the stored `group_ids`. An absent
+    device rejects non-empty grants (422) until it is present again. Deleting a
+    group or site cascades grants. All list endpoints accept `limit` (1–500,
+    default 100) and `offset`; counts and rows are read in one transaction for
+    snapshot-consistent pages.
+- **Dashboards** (`/api/v1/dashboards`): admin-only authoring, editing,
+  deletion and group sharing; non-admins see a dashboard only when a group they
+  belong to is granted it. **A dashboard is an arbitrary, admin-authored static
+  HTML document, not a permission-filtered view of HA data.** It can contain
+  copied privileged HA data (including AI-generated content). Dashboard group
+  grants are independent of device grants, and viewing a dashboard returns the
+  whole HTML body regardless of which devices the viewer can see. CSP does not
+  prevent this disclosure. Therefore sharing with any group, or changing the
+  HTML of a dashboard that is already shared, requires
+  `acknowledge_data_disclosure: true` from a trusted admin; nothing is ever
+  auto-shared. Authoring/sharing of dashboards is deliberately restricted to
+  admins until a safe per-viewer data policy exists.
+  - `POST /api/v1/dashboards` body
+    `{site_id, name, html, slug?, group_ids?, acknowledge_data_disclosure?}`:
     site must exist, name 1–80 chars without control characters, slug
     `[a-z0-9-]{1,80}` (unique; defaults to `dash-<first8uuid>`), HTML 1–1,000,000
-    bytes. `GET /api/v1/dashboards` lists metadata (never the HTML body) filtered
-    by visibility; `GET /api/v1/dashboards/{id}` returns metadata (plus
-    `group_ids` for admins); `PATCH` changes `name/slug/html/group_ids` and bumps
-    `revision`; `DELETE` removes it; `PUT /api/v1/dashboards/{id}/groups` replaces
-    grants with `{"group_ids": [...]}`.
+    bytes. `GET /api/v1/dashboards` lists paginated metadata (never the HTML
+    body) filtered by visibility; `GET /api/v1/dashboards/{id}` returns metadata
+    (plus `group_ids` for admins); `PATCH` changes
+    `name/slug/html/group_ids` and bumps `revision`; `DELETE` removes it;
+    `PUT /api/v1/dashboards/{id}/groups` replaces grants with
+    `{"group_ids": [...], "acknowledge_data_disclosure"?: bool}`.
   - `GET /api/v1/dashboards/{id}/html` (auth, 404 if not visible) serves the raw
     stored HTML unmodified with `Content-Type: text/html; charset=utf-8`,
-    `X-Content-Type-Options: nosniff`, `Cache-Control: no-store` and a strict
-    sandboxing CSP:
-    `sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'`.
-    There is deliberately no `allow-same-origin`; the CSP/sandbox is the security
-    boundary for untrusted (including AI-generated) HTML.
+    `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`,
+    `X-Frame-Options: SAMEORIGIN` (only this route overrides the default `DENY`
+    so a same-origin Castellan page can embed it in an iframe) and CSP:
+    `sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'`.
+    There is deliberately no `allow-same-origin`; the sandbox isolates the HTML
+    from Castellan's origin and APIs. `connect-src 'none'` means dashboards are
+    **static** HTML: they cannot fetch Castellan/HA APIs or hold live dynamic
+    data (future live dashboards need an explicit safe data-channel design).
+    The CSP does not restrict what data is already present in the HTML and does
+    not enforce underlying device permissions on viewers.
 - **Scoped API tokens** (admin-only `/api/v1/api-tokens`): tokens are random
   `cst_` + 64 hex characters; only their SHA-256 hash is stored. The plaintext is
   returned exactly once in the `POST` response and never listed or logged.
   `POST` takes `{user_id, name, scopes}`; allowed scopes are `read:inventory` and
   `write:dashboards` (deduplicated, non-empty); `write:dashboards` requires an
-  admin token owner (422 otherwise). `GET` lists metadata only
-  (`id,user_id,name,scopes,created_at,last_used_at,revoked_at`);
+  admin token owner (422 otherwise). `GET` lists paginated metadata only
+  (`limit`, `offset`, `total`, `tokens: [{id,user_id,name,scopes,created_at,last_used_at,revoked_at}]`);
   `DELETE /api/v1/api-tokens/{id}` sets `revoked_at` (204; 404 if unknown).
+  Tokens are revoked transactionally with self-service password change, admin
+  password reset, account deactivation, reactivation and any admin-role
+  promotion/demotion (sessions are also invalidated per policy), so a token
+  cannot survive those security events. Token creation for an inactive owner is
+  rejected by bearer auth, and the reactivation transition revokes such tokens.
   MCP auth uses `Authorization: Bearer <token>`; missing/invalid/revoked tokens
   and inactive owners get 401, and `last_used_at` is updated on successful auth.
 - **MCP endpoint** (`POST /mcp`, JSON-RPC 2.0, stateless streamable HTTP):
@@ -145,15 +185,19 @@ implementation; the Python M0 core above is legacy reference code.
   (202, no body), `ping`, `tools/list` and `tools/call`. Tool errors, scope
   failures and validation failures return `isError: true`; malformed JSON,
   unknown methods and unknown tools return JSON-RPC errors. Tools reuse the same
-  visibility/validation helpers as REST:
+  visibility/redaction/validation helpers as REST:
   - `list_sites`, `list_devices` (`site_id`), `list_entities` (`site_id`,
-    optional `domain/area_id/q/limit/offset`), `list_areas` (`site_id`) —
-    require `read:inventory`.
-  - `list_dashboards` — `read:inventory`; metadata only, visible dashboards.
-  - `list_groups` — `write:dashboards` + admin token owner.
-  - `create_dashboard` (`site_id,name,html`, optional `slug,group_ids`) and
-    `update_dashboard` (`id`, optional `name,html,group_ids`) —
-    `write:dashboards` + admin token owner; same validation as REST.
+    `domain/area_id/q`), `list_areas` (`site_id`) — require `read:inventory`;
+    all accept `limit`/`offset` and return paginated totals. Non-admin
+    `list_sites` uses the same reduced `{id,name,ok}` representation as REST.
+  - `list_dashboards` — `read:inventory`; paginated metadata only, visible
+    dashboards.
+  - `list_groups` — `write:dashboards` + admin token owner; paginated.
+  - `create_dashboard` (`site_id,name,html`, optional
+    `slug,group_ids,acknowledge_data_disclosure`) and `update_dashboard` (`id`,
+    optional `name,html,group_ids,acknowledge_data_disclosure`) —
+    `write:dashboards` + admin token owner; same validation and explicit
+    disclosure acknowledgement as REST.
 - **Connector** (agentless, read-only): GET `/api/config` and `/api/states`
   over REST plus WebSocket registry reads (`config/entity_registry/list`,
   `device_registry/list`, `area_registry/list`, `floor_registry/list`).
@@ -182,25 +226,38 @@ implementation; the Python M0 core above is legacy reference code.
     replacement is a single `BEGIN IMMEDIATE` transaction with batched
     inserts; each site has a revision counter, so an in-flight sync for an old
     configuration is discarded rather than overwriting newer status or
-    inventory. Changing a site's URL or `token_env` marks status pending.
+    inventory. Changing a site's URL or `token_env` clears inventory/grants
+    transactionally and marks status pending.
 - **Config env**: `CASTELLAN_BIND` (default `0.0.0.0:8080`), `CASTELLAN_DB`
   (default `castellan.db`), `CASTELLAN_SESSION_TTL_HOURS` (168, max 720),
   `CASTELLAN_COOKIE_SECURE` (true), `CASTELLAN_SYNC_SECONDS` (60),
   `CASTELLAN_NO_LOOP`, `CASTELLAN_TOKEN_ENVS` (allowlist of site token
-  variable names), `RUST_LOG`, plus the allowlisted site token variables.
+  variable names), `CASTELLAN_ALLOWED_HOSTS` (comma-separated Host allowlist,
+  e.g. `castellan.example,localhost`; defaults to loopback names plus a
+  concrete bind IP; set your proxy hostname explicitly), `RUST_LOG`, plus the
+  allowlisted site token variables.
 - **Not in this slice yet**: fine-grained allow/deny RBAC policy engine, audit
-  log, TOTP/passkeys, OIDC, Postgres, web UI.
+  log, TOTP/passkeys, OIDC, Postgres, live data-bound dashboards, web UI.
 - **Security hardening (post-review)**:
   - Per-username login throttle (10 failures / 15 min → HTTP 429 +
     `Retry-After`; unknown usernames tracked identically; success resets), same
     throttle on self password change, and a global cap on concurrent Argon2
     operations (extra login hashing returns 429 instead of queueing).
-  - Every mutation with a foreign `Origin`/`Sec-Fetch-Site: cross-site` header
-    is rejected (defense-in-depth CSRF check on top of `SameSite=Strict` and
-    JSON-only bodies).
+  - Every request is checked against a Host allowlist and against a foreign
+    `Origin`; cross-site state-changing requests also fail on
+    `Sec-Fetch-Site: cross-site` (CSRF/DNS-rebinding defense in depth on top of
+    `SameSite=Strict` and JSON-only bodies).
   - Security headers on every response (`Cache-Control: no-store`, `nosniff`,
-    `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`); `/healthz` pings
-    SQLite and discloses no version.
+    `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY` except dashboard
+    HTML's same-origin `SAMEORIGIN` + `frame-ancestors 'self'`); `/healthz`
+    pings SQLite and discloses no version.
+  - API tokens are revoked atomically on password change/reset, deactivation,
+    reactivation and admin-role changes; non-admin site responses are redacted
+    to `{id,name,ok}`; totals/pages are scoped and paginated with
+    snapshot-consistent counts; absent devices and connection replacements fail
+    closed rather than cascading or transferring grants; dashboard sharing
+    requires explicit admin disclosure acknowledgement; the JSON body limit
+    (6 × 1,000,000 + 64 KiB) covers JSON-escaped maximum-size HTML.
   - Input length caps, sessions capped at 20 per user and expired ones pruned
     on login, usernames/group names case-insensitively unique with DB-level
     CHECK constraints.
@@ -260,21 +317,21 @@ default OCI image format ignores `HEALTHCHECK`; pass `--format docker` to
 |---|---|---|
 | GET | `/healthz` | liveness (no version disclosure) |
 | GET | `/` | minimal site overview page |
-| GET | `/api/v1/sites` | list visible sites with sync status (filtered for non-admins) |
+| GET | `/api/v1/sites` | paginated visible sites (`limit`/`offset`); non-admins get reduced `{id,name,ok}` |
 | POST | `/api/v1/sites` | add site `{name,url,token_env}` and sync it (admin) |
-| GET | `/api/v1/sites/{id}` | site + status (404 if not visible; admin sees all) |
+| GET | `/api/v1/sites/{id}` | site + status (404 if not visible; admin sees all; non-admins reduced) |
 | POST | `/api/v1/sites/{id}/sync` | re-sync one site (admin) |
-| GET | `/api/v1/sites/{id}/devices` | visible devices with area/floor names |
+| GET | `/api/v1/sites/{id}/devices` | paginated visible present devices with area/floor names |
 | GET | `/api/v1/sites/{id}/devices/{device_id}/groups` | device group grants (admin) |
-| PUT | `/api/v1/sites/{id}/devices/{device_id}/groups` | replace device grants `{group_ids}` (admin) |
-| GET | `/api/v1/sites/{id}/entities` | visible cached entities (`domain`, `q`, `area_id`, `limit`, `offset`) |
-| GET | `/api/v1/sites/{id}/areas` | visible cached areas + floors |
+| PUT | `/api/v1/sites/{id}/devices/{device_id}/groups` | replace device grants `{group_ids}` (admin; absent device only accepts `[]`) |
+| GET | `/api/v1/sites/{id}/entities` | paginated visible cached entities (`domain`, `q`, `area_id`, `limit`, `offset`) |
+| GET | `/api/v1/sites/{id}/areas` | paginated visible cached areas + floors (`limit`, `offset`) |
 | DELETE | `/api/v1/sites/{id}` | remove site and cache (admin; cascades devices/grants) |
-| GET/POST | `/api/v1/dashboards` | list visible metadata / create dashboard (admin) |
+| GET/POST | `/api/v1/dashboards` | paginated visible metadata / create dashboard (admin; group sharing needs ack) |
 | GET/PATCH/DELETE | `/api/v1/dashboards/{id}` | metadata / update+bump revision (admin) / delete (admin) |
-| PUT | `/api/v1/dashboards/{id}/groups` | replace dashboard grants `{group_ids}` (admin) |
-| GET | `/api/v1/dashboards/{id}/html` | raw HTML with sandboxing CSP (404 if not visible) |
-| GET/POST | `/api/v1/api-tokens` | list token metadata / create token (admin; plaintext once) |
+| PUT | `/api/v1/dashboards/{id}/groups` | replace dashboard grants `{group_ids, acknowledge_data_disclosure?}` (admin) |
+| GET | `/api/v1/dashboards/{id}/html` | raw static HTML with sandboxing CSP (404 if not visible; SAMEORIGIN) |
+| GET/POST | `/api/v1/api-tokens` | paginated token metadata / create token (admin; plaintext once) |
 | DELETE | `/api/v1/api-tokens/{id}` | revoke token (admin) |
 | POST | `/mcp` | scoped MCP JSON-RPC endpoint (`Authorization: Bearer <token>`) |
 
@@ -300,11 +357,13 @@ curl -s -b cookies.txt -X PUT \
 curl -s -b cookies.txt "localhost:8080/api/v1/sites/$SITE_ID/devices"
 curl -s -b cookies.txt "localhost:8080/api/v1/sites/$SITE_ID/entities"
 
-# Create a dashboard visible to that group; fetch metadata and sandboxed HTML.
+# Create a dashboard visible to that group (explicit disclosure ack required);
+# fetch metadata and sandboxed HTML.
 curl -s -b cookies.txt -X POST localhost:8080/api/v1/dashboards \
   -H 'content-type: application/json' \
   -d '{"site_id":"'"$SITE_ID"'","name":"Home","slug":"home", \
-       "html":"<h1>Home</h1>","group_ids":["'"$GROUP_ID"'"]}'
+       "html":"<h1>Home</h1>","group_ids":["'"$GROUP_ID"'"], \
+       "acknowledge_data_disclosure":true}'
 curl -s -b cookies.txt "localhost:8080/api/v1/dashboards/$DASH_ID"
 curl -s -i -b cookies.txt "localhost:8080/api/v1/dashboards/$DASH_ID/html"
 
@@ -321,7 +380,7 @@ curl -s -X POST localhost:8080/mcp -H "authorization: Bearer $API_TOKEN" \
   -H 'content-type: application/json' \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_dashboard", \
        "arguments":{"site_id":"'"$SITE_ID"'","name":"AI","html":"<h1>AI</h1>", \
-       "group_ids":["'"$GROUP_ID"'"]}}}'
+       "group_ids":["'"$GROUP_ID"'"],"acknowledge_data_disclosure":true}}}'
 ```
 
 ## Layout

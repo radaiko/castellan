@@ -1,11 +1,15 @@
-//! Sandboxed HTML dashboard routes. Admin-only mutations; reads are
-//! authenticated and filtered by group grants. Stored HTML is served as-is
-//! under a strict sandboxing CSP (the security boundary).
+//! Sandboxed HTML dashboard routes. Admin-only authoring/mutations; reads are
+//! authenticated and filtered by group grants. Stored HTML is arbitrary
+//! (possibly AI-generated) content: the sandbox CSP isolates it from Castellan,
+//! but does NOT permission-filter the data copied into it for viewers.
+//! Sharing or changing HTML of a shared dashboard therefore requires an
+//! explicit disclosure acknowledgement from a trusted admin.
 //! Source-available, All Rights Reserved (see LICENSE).
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::header::{
     HeaderValue, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS,
+    X_FRAME_OPTIONS,
 };
 use axum::http::StatusCode;
 use axum::response::Response;
@@ -16,8 +20,9 @@ use crate::auth::{AdminUser, CurrentUser};
 use crate::dashboards::{self, CreateDashboardInput, DashboardView, UpdateDashboardInput};
 use crate::error::AppError;
 use crate::state::AppState;
+use crate::visibility;
 
-pub const DASHBOARD_CSP: &str = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'";
+pub const DASHBOARD_CSP: &str = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
 
 #[derive(Deserialize)]
 pub struct CreateDashboardRequest {
@@ -26,6 +31,8 @@ pub struct CreateDashboardRequest {
     pub html: String,
     pub slug: Option<String>,
     pub group_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub acknowledge_data_disclosure: bool,
 }
 
 pub async fn create_dashboard(
@@ -42,19 +49,30 @@ pub async fn create_dashboard(
             html: req.html,
             slug: req.slug,
             group_ids: req.group_ids,
+            acknowledge_data_disclosure: req.acknowledge_data_disclosure,
         },
     )
     .await?;
     Ok((StatusCode::CREATED, Json(view)))
 }
 
+#[derive(Deserialize)]
+pub struct ListParams {
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
 pub async fn list_dashboards(
     State(state): State<AppState>,
     current: CurrentUser,
+    Query(params): Query<ListParams>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let list = dashboards::list_dashboards(&state, &current.user).await?;
+    let (limit, offset) = visibility::validate_page(params.limit, params.offset)?;
+    let (total, list) = dashboards::list_dashboards(&state, &current.user, limit, offset).await?;
     Ok(Json(serde_json::json!({
-        "total": list.len(),
+        "total": total,
+        "limit": limit,
+        "offset": offset,
         "dashboards": list,
     })))
 }
@@ -76,6 +94,8 @@ pub struct UpdateDashboardRequest {
     pub slug: Option<String>,
     pub html: Option<String>,
     pub group_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub acknowledge_data_disclosure: bool,
 }
 
 pub async fn update_dashboard(
@@ -92,6 +112,7 @@ pub async fn update_dashboard(
             slug: req.slug,
             html: req.html,
             group_ids: req.group_ids,
+            acknowledge_data_disclosure: req.acknowledge_data_disclosure,
         },
     )
     .await?;
@@ -113,6 +134,8 @@ pub async fn delete_dashboard(
 #[derive(Deserialize)]
 pub struct DashboardGroupsRequest {
     pub group_ids: Vec<String>,
+    #[serde(default)]
+    pub acknowledge_data_disclosure: bool,
 }
 
 pub async fn put_dashboard_groups(
@@ -121,7 +144,7 @@ pub async fn put_dashboard_groups(
     Path(id): Path<String>,
     Json(req): Json<DashboardGroupsRequest>,
 ) -> Result<Json<DashboardView>, AppError> {
-    dashboards::set_dashboard_groups(&state, &id, &req.group_ids)
+    dashboards::set_dashboard_groups(&state, &id, &req.group_ids, req.acknowledge_data_disclosure)
         .await?
         .map(Json)
         .ok_or_else(|| AppError::NotFound("dashboard not found".to_string()))
@@ -147,5 +170,8 @@ pub async fn get_dashboard_html(
     );
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    // Same-origin framing is required so the Castellan PWA can render the
+    // sandboxed HTML in an iframe; other responses keep X-Frame-Options: DENY.
+    headers.insert(X_FRAME_OPTIONS, HeaderValue::from_static("SAMEORIGIN"));
     Ok(response)
 }

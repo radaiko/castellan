@@ -11,7 +11,14 @@ use crate::models::UserView;
 use crate::state::AppState;
 
 pub const MAX_HTML_BYTES: usize = 1_000_000;
+/// Worst case JSON encoding expands a valid 1 MB HTML fragment to roughly six
+/// bytes per byte (`\u00XX` escapes). The HTTP body limit is aligned to this
+/// so every valid dashboard payload is actually accepted.
+pub const MAX_JSON_BODY_BYTES: usize = 6 * MAX_HTML_BYTES + 64 * 1024;
 pub const MAX_GROUPS: usize = 100;
+
+const ACK_HINT: &str = "non-admin dashboard sharing requires acknowledge_data_disclosure=true \
+    from a trusted admin confirming the HTML contains no data those groups may not see";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DashboardView {
@@ -34,6 +41,7 @@ pub struct CreateDashboardInput {
     pub html: String,
     pub slug: Option<String>,
     pub group_ids: Option<Vec<String>>,
+    pub acknowledge_data_disclosure: bool,
 }
 
 pub struct UpdateDashboardInput {
@@ -41,6 +49,7 @@ pub struct UpdateDashboardInput {
     pub slug: Option<String>,
     pub html: Option<String>,
     pub group_ids: Option<Vec<String>>,
+    pub acknowledge_data_disclosure: bool,
 }
 
 fn validate_name(raw: &str) -> Result<String, AppError> {
@@ -130,31 +139,54 @@ async fn group_ids_for(
 pub async fn list_dashboards(
     state: &AppState,
     user: &UserView,
-) -> Result<Vec<DashboardView>, AppError> {
-    let rows = if user.is_admin {
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT {DASHBOARD_COLUMNS} FROM dashboards ORDER BY created_at, id"
+    limit: i64,
+    offset: i64,
+) -> Result<(i64, Vec<DashboardView>), AppError> {
+    let mut tx = state.pool.begin().await?;
+    let (total, rows) = if user.is_admin {
+        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dashboards")
+            .fetch_one(&mut *tx)
+            .await?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {DASHBOARD_COLUMNS} FROM dashboards ORDER BY created_at, id LIMIT ? OFFSET ?"
         )))
-        .fetch_all(&state.pool)
-        .await?
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&mut *tx)
+        .await?;
+        (total, rows)
     } else {
-        sqlx::query(sqlx::AssertSqlSafe(format!(
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM dashboards d WHERE EXISTS ( \
+               SELECT 1 FROM dashboard_group_access dga \
+               JOIN group_members gm ON gm.group_id = dga.group_id \
+               WHERE dga.dashboard_id = d.id AND gm.user_id = ? \
+             )",
+        )
+        .bind(&user.id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {DASHBOARD_COLUMNS} FROM dashboards d \
              WHERE EXISTS ( \
                SELECT 1 FROM dashboard_group_access dga \
                JOIN group_members gm ON gm.group_id = dga.group_id \
                WHERE dga.dashboard_id = d.id AND gm.user_id = ? \
-             ) ORDER BY created_at, id"
+             ) ORDER BY created_at, id LIMIT ? OFFSET ?"
         )))
         .bind(&user.id)
-        .fetch_all(&state.pool)
-        .await?
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&mut *tx)
+        .await?;
+        (total, rows)
     };
+    tx.commit().await?;
     let dashboards = rows
         .iter()
         .map(dashboard_from_row)
         .collect::<Result<Vec<_>, sqlx::Error>>()?;
-    Ok(dashboards)
+    Ok((total, dashboards))
 }
 
 /// Dashboard metadata when visible to the user, otherwise `None` (404).
@@ -261,6 +293,9 @@ pub async fn create_dashboard(
 
     let group_ids = input.group_ids.unwrap_or_default();
     validate_raw_group_ids(&group_ids)?;
+    if !group_ids.is_empty() && !input.acknowledge_data_disclosure {
+        return Err(AppError::Unprocessable(ACK_HINT.to_string()));
+    }
 
     let id = uuid::Uuid::new_v4().to_string();
     let slug = provided_slug.unwrap_or_else(|| format!("dash-{}", &id[..8]));
@@ -382,6 +417,25 @@ pub async fn update_dashboard(
         None => None,
     };
 
+    // Fail closed on disclosure: changing the HTML of a dashboard that is (or
+    // remains) shared with non-admin groups, or adding group grants, requires
+    // an explicit trusted-admin acknowledgement each time.
+    let existing_groups: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM dashboard_group_access WHERE dashboard_id = ?")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+    let resulting_shared = match &validated_groups {
+        Some(ids) => !ids.is_empty(),
+        None => existing_groups > 0,
+    };
+    let adding_groups = validated_groups.as_ref().is_some_and(|ids| !ids.is_empty());
+    let changing_html_on_shared = resulting_shared && input.html.is_some();
+    if (adding_groups || changing_html_on_shared) && !input.acknowledge_data_disclosure {
+        tx.rollback().await?;
+        return Err(AppError::Unprocessable(ACK_HINT.to_string()));
+    }
+
     let result = sqlx::query(
         "UPDATE dashboards SET name = ?, slug = ?, html = ?, updated_at = ?, \
          revision = revision + 1 WHERE id = ?",
@@ -439,6 +493,7 @@ pub async fn set_dashboard_groups(
     state: &AppState,
     id: &str,
     raw_group_ids: &[String],
+    acknowledge_data_disclosure: bool,
 ) -> Result<Option<DashboardView>, AppError> {
     let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
     let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM dashboards WHERE id = ?")
@@ -456,6 +511,10 @@ pub async fn set_dashboard_groups(
             return Err(err);
         }
     };
+    if !group_ids.is_empty() && !acknowledge_data_disclosure {
+        tx.rollback().await?;
+        return Err(AppError::Unprocessable(ACK_HINT.to_string()));
+    }
     sqlx::query("DELETE FROM dashboard_group_access WHERE dashboard_id = ?")
         .bind(id)
         .execute(&mut *tx)

@@ -30,6 +30,8 @@ const ENV_NAME: &str = "TEST_FEATURE_HA_TOKEN";
 struct MockHa {
     token: String,
     invalid_device: bool,
+    /// 0 = all three devices, 1 = dev2 removed, 2 = empty registry.
+    device_mode: u8,
 }
 
 fn text_response(message: Value) -> Message {
@@ -78,7 +80,10 @@ async fn handle_ws(mut socket: WebSocket, mock: Arc<Mutex<MockHa>>) {
             }
             Some(cmd) if authed => {
                 let id = value.get("id").and_then(Value::as_u64).unwrap_or(0);
-                let invalid_device = mock.lock().unwrap().invalid_device;
+                let (invalid_device, device_mode) = {
+                    let m = mock.lock().unwrap();
+                    (m.invalid_device, m.device_mode)
+                };
                 let result = match cmd {
                     "config/entity_registry/list" => json!([
                         { "entity_id": "light.hallway", "device_id": "dev1" },
@@ -89,13 +94,21 @@ async fn handle_ws(mut socket: WebSocket, mock: Arc<Mutex<MockHa>>) {
                     "config/device_registry/list" if invalid_device => json!([
                         { "id": "", "name": "Broken" }
                     ]),
-                    "config/device_registry/list" => json!([
-                        { "id": "dev1", "name": "Hall Lamp", "name_by_user": "Hall Lamp Custom",
-                          "manufacturer": "Acme", "model": "L1", "area_id": "hall" },
-                        { "id": "dev2", "name": "Kitchen Sensor",
-                          "manufacturer": "Beta", "model": "S2", "area_id": "kitchen" },
-                        { "id": "dev3", "name": "Garage Cam" }
-                    ]),
+                    "config/device_registry/list" => match device_mode {
+                        1 => json!([
+                            { "id": "dev1", "name": "Hall Lamp", "name_by_user": "Hall Lamp Custom",
+                              "manufacturer": "Acme", "model": "L1", "area_id": "hall" },
+                            { "id": "dev3", "name": "Garage Cam" }
+                        ]),
+                        2 => json!([]),
+                        _ => json!([
+                            { "id": "dev1", "name": "Hall Lamp", "name_by_user": "Hall Lamp Custom",
+                              "manufacturer": "Acme", "model": "L1", "area_id": "hall" },
+                            { "id": "dev2", "name": "Kitchen Sensor",
+                              "manufacturer": "Beta", "model": "S2", "area_id": "kitchen" },
+                            { "id": "dev3", "name": "Garage Cam" }
+                        ]),
+                    },
                     "config/area_registry/list" => json!([
                         { "area_id": "kitchen", "name": "Kitchen", "floor_id": "ground" },
                         { "area_id": "hall", "name": "Hall", "floor_id": "ground" }
@@ -193,6 +206,7 @@ async fn start_mock() -> MockServer {
     let mock = Arc::new(Mutex::new(MockHa {
         token: HA_TOKEN.to_string(),
         invalid_device: false,
+        device_mode: 0,
     }));
     let app = Router::new()
         .route("/api/config", get(config_handler))
@@ -947,6 +961,29 @@ async fn dashboards_crud_visibility_and_csp() {
     let w = setup_world().await;
     let html = "<html><body><script>alert('x')</script><h1>Hi</h1></body></html>";
 
+    // Sharing dashboard HTML with a group discloses arbitrary (potentially
+    // privileged) copied data, so it requires an explicit admin ack.
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::POST,
+        "/api/v1/dashboards",
+        Some(&w.admin_cookie),
+        Some(json!({
+            "site_id": w.site1,
+            "name": "Unacknowledged Share",
+            "html": html,
+            "group_ids": [w.group_a.clone()]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let saved: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dashboards WHERE name = ?")
+        .bind("Unacknowledged Share")
+        .fetch_one(&w.h.pool)
+        .await
+        .unwrap();
+    assert_eq!(saved, 0);
+
     // Create with derived unique slug + group grant.
     let (status, _, dash) = call(
         &w.h.app,
@@ -957,7 +994,8 @@ async fn dashboards_crud_visibility_and_csp() {
             "site_id": w.site1,
             "name": "  Home Board  ",
             "html": html,
-            "group_ids": [w.group_a.clone()]
+            "group_ids": [w.group_a.clone()],
+            "acknowledge_data_disclosure": true
         })),
     )
     .await;
@@ -1014,7 +1052,7 @@ async fn dashboards_crud_visibility_and_csp() {
         json!({ "site_id": w.site1, "name": "ok", "html": "<p>x</p>", "slug": "Bad Slug" }),
         json!({ "site_id": w.site1, "name": "ok", "html": "<p>x</p>", "slug": "UPPER" }),
         json!({ "site_id": "no-such-site", "name": "ok", "html": "<p>x</p>" }),
-        json!({ "site_id": w.site1, "name": "ok", "html": "<p>x</p>", "group_ids": ["no-such-group"] }),
+        json!({ "site_id": w.site1, "name": "ok", "html": "<p>x</p>", "group_ids": ["no-such-group"], "acknowledge_data_disclosure": true }),
     ] {
         let (status, _, body) = call(
             &w.h.app,
@@ -1089,13 +1127,18 @@ async fn dashboards_crud_visibility_and_csp() {
     );
     assert_eq!(
         headers.get("content-security-policy").unwrap(),
-        "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'"
+        "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
     );
     assert_eq!(
         headers.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
         "nosniff"
     );
     assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
+    assert_eq!(
+        headers.get(header::X_FRAME_OPTIONS).unwrap(),
+        "SAMEORIGIN",
+        "dashboard HTML must be frameable by the same-origin Castellan PWA"
+    );
     let csp = headers
         .get("content-security-policy")
         .unwrap()
@@ -1167,7 +1210,8 @@ async fn dashboards_crud_visibility_and_csp() {
         Some(&w.admin_cookie),
         Some(json!({
             "name": "Home Board v2",
-            "html": "<h1>Updated</h1><style>body{color:red}</style>"
+            "html": "<h1>Updated</h1><style>body{color:red}</style>",
+            "acknowledge_data_disclosure": true
         })),
     )
     .await;
@@ -1185,13 +1229,58 @@ async fn dashboards_crud_visibility_and_csp() {
         "<h1>Updated</h1><style>body{color:red}</style>"
     );
 
+    // Changing HTML of an already-shared dashboard also needs explicit ack.
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::PATCH,
+        &format!("/api/v1/dashboards/{dash_id}"),
+        Some(&w.admin_cookie),
+        Some(json!({ "html": "<p>unacknowledged change</p>" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (_, _, unchanged) = call_raw_cookie(
+        &w.h.app,
+        &format!("/api/v1/dashboards/{dash_id}/html"),
+        &w.admin_cookie,
+    )
+    .await;
+    assert_eq!(
+        String::from_utf8(unchanged).unwrap(),
+        "<h1>Updated</h1><style>body{color:red}</style>"
+    );
+
+    // Replacing grants with a non-empty set needs explicit ack; old grants
+    // remain intact after rejection.
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::PUT,
+        &format!("/api/v1/dashboards/{dash_id}/groups"),
+        Some(&w.admin_cookie),
+        Some(json!({ "group_ids": [w.group_b.clone()] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (_, _, unchanged_detail) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/dashboards/{dash_id}"),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(unchanged_detail["group_ids"], json!([w.group_a.clone()]));
+
     // Replace grants via PUT /groups; read back both API and visibility.
     let (status, _, regrant) = call(
         &w.h.app,
         Method::PUT,
         &format!("/api/v1/dashboards/{dash_id}/groups"),
         Some(&w.admin_cookie),
-        Some(json!({ "group_ids": [w.group_b.clone(), w.group_b.clone()] })),
+        Some(json!({
+            "group_ids": [w.group_b.clone(), w.group_b.clone()],
+            "acknowledge_data_disclosure": true
+        })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{regrant}");
@@ -1701,7 +1790,8 @@ async fn api_tokens_and_mcp_enforcement() {
             "site_id": w.site1,
             "name": "Shared Board",
             "html": "<p>shared</p>",
-            "group_ids": [w.group_a.clone()]
+            "group_ids": [w.group_a.clone()],
+            "acknowledge_data_disclosure": true
         })),
     )
     .await;
@@ -1718,6 +1808,21 @@ async fn api_tokens_and_mcp_enforcement() {
     let bob_dash = tool_text(&mcp_tool(&w.h.app, &bob_token, "list_dashboards", json!({})).await);
     assert_eq!(bob_dash["dashboards"].as_array().unwrap().len(), 0);
 
+    // Sharing via MCP without explicit admin ack is rejected.
+    let unacked = mcp_tool(
+        &w.h.app,
+        &admin_write_token,
+        "create_dashboard",
+        json!({
+            "site_id": w.site1,
+            "name": "MCP Unacked",
+            "html": "<h1>secret</h1>",
+            "group_ids": [w.group_a.clone()]
+        }),
+    )
+    .await;
+    assert_eq!(unacked["isError"], true);
+
     // create_dashboard via MCP persists and is visible only as assigned.
     let created_tool = tool_text(
         &mcp_tool(
@@ -1729,7 +1834,8 @@ async fn api_tokens_and_mcp_enforcement() {
                 "name": "MCP Board",
                 "html": "<h1>AI</h1>",
                 "slug": "mcp-board",
-                "group_ids": [w.group_a.clone()]
+                "group_ids": [w.group_a.clone()],
+                "acknowledge_data_disclosure": true
             }),
         )
         .await,
@@ -1787,6 +1893,16 @@ async fn api_tokens_and_mcp_enforcement() {
     .await;
     assert_eq!(invalid["isError"], true);
 
+    // Updating shared HTML via MCP without explicit ack is rejected.
+    let unacked = mcp_tool(
+        &w.h.app,
+        &admin_write_token,
+        "update_dashboard",
+        json!({ "id": mcp_dash_id, "html": "<h1>unacked</h1>" }),
+    )
+    .await;
+    assert_eq!(unacked["isError"], true);
+
     // update_dashboard via MCP changes name/html/grants, bumps revision, and
     // moves visibility from group A to group B.
     let updated_tool = tool_text(
@@ -1798,7 +1914,8 @@ async fn api_tokens_and_mcp_enforcement() {
                 "id": mcp_dash_id,
                 "name": "MCP Board v2",
                 "html": "<h1>AI v2</h1>",
-                "group_ids": [w.group_b.clone()]
+                "group_ids": [w.group_b.clone()],
+                "acknowledge_data_disclosure": true
             }),
         )
         .await,
@@ -1949,4 +2066,927 @@ async fn api_tokens_and_mcp_enforcement() {
         let (status, _, _) = call(&w.h.app, method.clone(), &path, Some(&w.bob_cookie), body).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
     }
+}
+
+// --- security regressions --------------------------------------------------
+
+async fn token_is_revoked(pool: &SqlitePool, token_id: &str) -> bool {
+    let revoked: Option<String> =
+        sqlx::query_scalar("SELECT revoked_at FROM api_tokens WHERE id = ?")
+            .bind(token_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    revoked.is_some()
+}
+
+async fn ping_with_bearer(app: &Router, token: &str) -> StatusCode {
+    let (status, _, _) = call_bearer(
+        app,
+        Some(token),
+        &json!({"jsonrpc":"2.0","id":1,"method":"ping"}).to_string(),
+    )
+    .await;
+    status
+}
+
+fn object_keys(value: &Value) -> Vec<String> {
+    let mut keys: Vec<String> = value.as_object().expect("object").keys().cloned().collect();
+    keys.sort();
+    keys
+}
+
+#[tokio::test]
+async fn api_tokens_revoked_on_password_and_role_changes() {
+    let _env = ENV_LOCK.lock().await;
+    std::env::set_var(ENV_NAME, HA_TOKEN);
+    let w = setup_world().await;
+
+    // Self-service password change: caller's session stays valid, every API
+    // token for that user is revoked.
+    let (status, alice_created) =
+        create_token(&w.h, &w.admin_cookie, &w.alice_id, &["read:inventory"]).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let alice_tid = alice_created["id"].as_str().unwrap().to_string();
+    let alice_tok = alice_created["token"].as_str().unwrap().to_string();
+    assert_eq!(ping_with_bearer(&w.h.app, &alice_tok).await, StatusCode::OK);
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::POST,
+        "/api/v1/auth/password",
+        Some(&w.alice_cookie),
+        Some(json!({
+            "current_password": USER_PASSWORD,
+            "new_password": "brand new passphrase 999"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert!(token_is_revoked(&w.h.pool, &alice_tid).await);
+    assert_eq!(
+        ping_with_bearer(&w.h.app, &alice_tok).await,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::GET,
+        "/api/v1/auth/me",
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Admin password reset revokes tokens and all of the target's sessions.
+    let (status, bob_created) =
+        create_token(&w.h, &w.admin_cookie, &w.bob_id, &["read:inventory"]).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let bob_tid = bob_created["id"].as_str().unwrap().to_string();
+    let bob_tok = bob_created["token"].as_str().unwrap().to_string();
+    assert_eq!(ping_with_bearer(&w.h.app, &bob_tok).await, StatusCode::OK);
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::POST,
+        &format!("/api/v1/users/{}/password", w.bob_id),
+        Some(&w.admin_cookie),
+        Some(json!({ "password": "reset passphrase for bob 99" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(token_is_revoked(&w.h.pool, &bob_tid).await);
+    assert_eq!(
+        ping_with_bearer(&w.h.app, &bob_tok).await,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::GET,
+        "/api/v1/auth/me",
+        Some(&w.bob_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Deactivation and reactivation both revoke: a token issued before
+    // deactivation cannot revive, and even a token created while inactive is
+    // revoked by the reactivation transition.
+    let (status, bob_after_reset) =
+        create_token(&w.h, &w.admin_cookie, &w.bob_id, &["read:inventory"]).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let bob_tid2 = bob_after_reset["id"].as_str().unwrap().to_string();
+    let bob_tok2 = bob_after_reset["token"].as_str().unwrap().to_string();
+    assert_eq!(ping_with_bearer(&w.h.app, &bob_tok2).await, StatusCode::OK);
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::PATCH,
+        &format!("/api/v1/users/{}", w.bob_id),
+        Some(&w.admin_cookie),
+        Some(json!({ "is_active": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(token_is_revoked(&w.h.pool, &bob_tid2).await);
+    assert_eq!(
+        ping_with_bearer(&w.h.app, &bob_tok2).await,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, inactive_created) =
+        create_token(&w.h, &w.admin_cookie, &w.bob_id, &["read:inventory"]).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let inactive_tid = inactive_created["id"].as_str().unwrap().to_string();
+    let inactive_tok = inactive_created["token"].as_str().unwrap().to_string();
+    assert_eq!(
+        ping_with_bearer(&w.h.app, &inactive_tok).await,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::PATCH,
+        &format!("/api/v1/users/{}", w.bob_id),
+        Some(&w.admin_cookie),
+        Some(json!({ "is_active": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(token_is_revoked(&w.h.pool, &inactive_tid).await);
+    assert_eq!(
+        ping_with_bearer(&w.h.app, &inactive_tok).await,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Admin demotion revokes a privileged token owned by the demoted admin.
+    let (status, _, created_admin) = call(
+        &w.h.app,
+        Method::POST,
+        "/api/v1/users",
+        Some(&w.admin_cookie),
+        Some(json!({
+            "username": "secondadmin",
+            "password": USER_PASSWORD,
+            "is_admin": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created_admin}");
+    let second_admin_id = created_admin["id"].as_str().unwrap().to_string();
+    let (status, admin_created) = create_token(
+        &w.h,
+        &w.admin_cookie,
+        &second_admin_id,
+        &["read:inventory", "write:dashboards"],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let admin_tid = admin_created["id"].as_str().unwrap().to_string();
+    let admin_tok = admin_created["token"].as_str().unwrap().to_string();
+    assert_eq!(ping_with_bearer(&w.h.app, &admin_tok).await, StatusCode::OK);
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::PATCH,
+        &format!("/api/v1/users/{second_admin_id}"),
+        Some(&w.admin_cookie),
+        Some(json!({ "is_admin": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(token_is_revoked(&w.h.pool, &admin_tid).await);
+    assert_eq!(
+        ping_with_bearer(&w.h.app, &admin_tok).await,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn site_summary_redaction_and_snapshot_pagination() {
+    let _env = ENV_LOCK.lock().await;
+    std::env::set_var(ENV_NAME, HA_TOKEN);
+    let w = setup_world().await;
+
+    // Admin retains full configuration/status metadata.
+    let (status, _, admin_sites) = call(
+        &w.h.app,
+        Method::GET,
+        "/api/v1/sites",
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(admin_sites["total"], 2);
+    assert_eq!(admin_sites["limit"], 100);
+    assert_eq!(admin_sites["offset"], 0);
+    assert_eq!(admin_sites["sites"].as_array().unwrap().len(), 2);
+    let admin_site = &admin_sites["sites"][0];
+    assert!(admin_site["url"].is_string());
+    assert_eq!(admin_site["token_env"], ENV_NAME);
+    assert_eq!(admin_site["entity_count"], 4);
+    assert!(admin_site.get("error").is_some());
+
+    // Alice sees only site1 (dev1 grant) with a reduced representation.
+    let (status, _, alice_sites) = call(
+        &w.h.app,
+        Method::GET,
+        "/api/v1/sites",
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(alice_sites["total"], 1);
+    assert_eq!(alice_sites["sites"].as_array().unwrap().len(), 1);
+    assert_eq!(alice_sites["sites"][0]["id"], w.site1.as_str());
+    assert_eq!(
+        object_keys(&alice_sites["sites"][0]),
+        vec!["id".to_string(), "name".to_string(), "ok".to_string()]
+    );
+    let alice_text = alice_sites.to_string();
+    for forbidden in [
+        "token_env",
+        "url",
+        "error",
+        "entity_count",
+        "unavailable_count",
+        "area_count",
+        "floor_count",
+        "ha_version",
+        "location_name",
+        "last_seen_at",
+    ] {
+        assert!(
+            !alice_text.contains(forbidden),
+            "leaked {forbidden}: {alice_text}"
+        );
+    }
+    let (status, _, alice_detail) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}", w.site1),
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        object_keys(&alice_detail),
+        vec!["id".to_string(), "name".to_string(), "ok".to_string()]
+    );
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}", w.site2),
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, eve_sites) = call(
+        &w.h.app,
+        Method::GET,
+        "/api/v1/sites",
+        Some(&w.eve_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(eve_sites["total"], 0);
+    assert_eq!(eve_sites["sites"].as_array().unwrap().len(), 0);
+
+    // MCP gets the exact same redaction for non-admin tokens.
+    let (status, alice_token_created) =
+        create_token(&w.h, &w.admin_cookie, &w.alice_id, &["read:inventory"]).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let alice_token = alice_token_created["token"].as_str().unwrap().to_string();
+    let mcp_sites = tool_text(&mcp_tool(&w.h.app, &alice_token, "list_sites", json!({})).await);
+    assert_eq!(mcp_sites["total"], 1);
+    assert_eq!(
+        object_keys(&mcp_sites["sites"][0]),
+        vec!["id".to_string(), "name".to_string(), "ok".to_string()]
+    );
+    assert_eq!(mcp_sites["sites"][0]["id"], w.site1.as_str());
+
+    // Site listing pagination (admin) and per-page total consistency.
+    let (_, _, page1) = call(
+        &w.h.app,
+        Method::GET,
+        "/api/v1/sites?limit=1&offset=0",
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(page1["total"], 2);
+    assert_eq!(page1["limit"], 1);
+    assert_eq!(page1["sites"].as_array().unwrap().len(), 1);
+    let (_, _, page2) = call(
+        &w.h.app,
+        Method::GET,
+        "/api/v1/sites?limit=1&offset=1",
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(page2["total"], 2);
+    assert_eq!(page2["sites"].as_array().unwrap().len(), 1);
+    assert_ne!(page1["sites"][0]["id"], page2["sites"][0]["id"]);
+    let (_, _, page3) = call(
+        &w.h.app,
+        Method::GET,
+        "/api/v1/sites?limit=1&offset=2",
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(page3["total"], 2);
+    assert_eq!(page3["sites"].as_array().unwrap().len(), 0);
+
+    // Device counts never include ungranted/absent devices.
+    let (_, _, admin_devs) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/devices?limit=2&offset=0", w.site1),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(admin_devs["total"], 3);
+    assert_eq!(admin_devs["devices"].as_array().unwrap().len(), 2);
+    let (_, _, admin_devs2) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/devices?limit=2&offset=2", w.site1),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(admin_devs2["total"], 3);
+    assert_eq!(admin_devs2["devices"].as_array().unwrap().len(), 1);
+    let (_, _, alice_devs) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/devices", w.site1),
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(alice_devs["total"], 1);
+    assert_eq!(alice_devs["devices"].as_array().unwrap().len(), 1);
+    let (_, _, bob_devs) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/devices", w.site1),
+        Some(&w.bob_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(bob_devs["total"], 1);
+    assert_eq!(bob_devs["devices"][0]["device_id"], "dev2");
+
+    // Entity/area totals are scoped to the caller's visible devices.
+    let (_, _, admin_entities) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/entities?limit=1&offset=0", w.site1),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(admin_entities["total"], 4);
+    assert_eq!(admin_entities["entities"].as_array().unwrap().len(), 1);
+    let (_, _, alice_entities) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/entities", w.site1),
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(alice_entities["total"], 1);
+    assert_eq!(alice_entities["entities"][0]["entity_id"], "light.hallway");
+    let (_, _, alice_areas) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/areas", w.site1),
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(alice_areas["total_areas"], 1);
+    assert_eq!(alice_areas["total_floors"], 1);
+
+    // Groups and members are paginated too.
+    let _ = create_group(&w.h, &w.admin_cookie, "Group C").await;
+    let _ = create_group(&w.h, &w.admin_cookie, "Group D").await;
+    let (_, _, groups1) = call(
+        &w.h.app,
+        Method::GET,
+        "/api/v1/groups?limit=2&offset=0",
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(groups1["total"], 4);
+    assert_eq!(groups1["groups"].as_array().unwrap().len(), 2);
+    let (_, _, groups2) = call(
+        &w.h.app,
+        Method::GET,
+        "/api/v1/groups?limit=2&offset=2",
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(groups2["total"], 4);
+    assert_eq!(groups2["groups"].as_array().unwrap().len(), 2);
+    for g in groups1["groups"].as_array().unwrap() {
+        assert!(!groups2["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["id"] == g["id"]));
+    }
+    add_member(&w.h, &w.admin_cookie, &w.group_a, &w.bob_id).await;
+    let (_, _, members1) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/groups/{}/members?limit=1&offset=0", w.group_a),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(members1["total"], 2);
+    assert_eq!(members1["members"].as_array().unwrap().len(), 1);
+    let (_, _, members2) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/groups/{}/members?limit=1&offset=1", w.group_a),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(members2["total"], 2);
+    assert_eq!(members2["members"].as_array().unwrap().len(), 1);
+    assert_ne!(members1["members"][0]["id"], members2["members"][0]["id"]);
+
+    // API token listing is paginated and clamped.
+    for i in 0..3 {
+        let (status, _) =
+            create_token(&w.h, &w.admin_cookie, &w.admin_id, &["read:inventory"]).await;
+        assert_eq!(status, StatusCode::CREATED, "token {i}");
+    }
+    let (_, _, tokens1) = call(
+        &w.h.app,
+        Method::GET,
+        "/api/v1/api-tokens?limit=2&offset=0",
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    // alice's token from above + three new admin tokens = 4 total.
+    assert_eq!(tokens1["total"], 4);
+    assert_eq!(tokens1["tokens"].as_array().unwrap().len(), 2);
+    let (_, _, tokens2) = call(
+        &w.h.app,
+        Method::GET,
+        "/api/v1/api-tokens?limit=2&offset=3",
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(tokens2["total"], 4);
+    assert_eq!(tokens2["tokens"].as_array().unwrap().len(), 1);
+    let (_, _, clamped) = call(
+        &w.h.app,
+        Method::GET,
+        "/api/v1/api-tokens?limit=1000&offset=-5",
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(clamped["limit"], 500);
+    assert_eq!(clamped["offset"], 0);
+    assert_eq!(clamped["total"], 4);
+}
+
+#[tokio::test]
+async fn absent_devices_fail_closed_and_return_without_implicit_grants() {
+    let _env = ENV_LOCK.lock().await;
+    std::env::set_var(ENV_NAME, HA_TOKEN);
+    let w = setup_world().await;
+
+    // dev2 disappears: row and grants are retained (admin can inspect), but it
+    // is filtered from inventory and all non-admin visibility/counts.
+    w.mock.mock.lock().unwrap().device_mode = 1;
+    let (status, _, synced) = call(
+        &w.h.app,
+        Method::POST,
+        &format!("/api/v1/sites/{}/sync", w.site1),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{synced}");
+    assert_eq!(synced["ok"], true);
+    let (status, _, devs) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/devices", w.site1),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(devs["total"], 2);
+    assert!(devs["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|d| d["device_id"] != "dev2"));
+    let (status, _, groups) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/devices/dev2/groups", w.site1),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(groups["group_ids"], json!([w.group_b.clone()]));
+    let (status, _, entities) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/entities", w.site1),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(entities["total"], 3, "absent device entities filtered");
+    let (_, _, bob_sites) = call(
+        &w.h.app,
+        Method::GET,
+        "/api/v1/sites",
+        Some(&w.bob_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(bob_sites["total"], 0, "old grant must not imply visibility");
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}", w.site1),
+        Some(&w.bob_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, _, alice_devs) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/devices", w.site1),
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(alice_devs["total"], 1);
+    assert_eq!(alice_devs["devices"][0]["device_id"], "dev1");
+
+    // Absent device grants cannot be re-added implicitly while absent.
+    let (status, _) = set_device_groups(
+        &w.h,
+        &w.admin_cookie,
+        &w.site1,
+        "dev2",
+        &[&w.group_b, &w.group_a],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (_, _, still) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/devices/dev2/groups", w.site1),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(still["group_ids"], json!([w.group_b.clone()]));
+
+    // dev2 returns: old grant is cleared before it becomes present, while
+    // dev1's grant survives because dev1 was continuously present.
+    w.mock.mock.lock().unwrap().device_mode = 0;
+    let (status, _, synced) = call(
+        &w.h.app,
+        Method::POST,
+        &format!("/api/v1/sites/{}/sync", w.site1),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(synced["ok"], true);
+    let (_, _, returning_groups) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/devices/dev2/groups", w.site1),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(returning_groups["group_ids"], json!([]));
+    let (_, _, stable_groups) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/devices/dev1/groups", w.site1),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(stable_groups["group_ids"], json!([w.group_a.clone()]));
+    let (_, _, bob_sites) = call(
+        &w.h.app,
+        Method::GET,
+        "/api/v1/sites",
+        Some(&w.bob_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(
+        bob_sites["total"], 0,
+        "returned device needs explicit re-grant"
+    );
+    let (_, _, alice_devs) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/devices", w.site1),
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(alice_devs["total"], 1);
+
+    // Explicit re-grant restores access.
+    let (status, body) =
+        set_device_groups(&w.h, &w.admin_cookie, &w.site1, "dev2", &[&w.group_b]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, _, bob_sites) = call(
+        &w.h.app,
+        Method::GET,
+        "/api/v1/sites",
+        Some(&w.bob_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(bob_sites["total"], 1);
+
+    // Empty device registry marks every device absent (fail closed), keeps
+    // grants for admin inspection, and hides all non-admin sites.
+    w.mock.mock.lock().unwrap().device_mode = 2;
+    let (status, _, synced) = call(
+        &w.h.app,
+        Method::POST,
+        &format!("/api/v1/sites/{}/sync", w.site1),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{synced}");
+    let (_, _, empty_devs) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/devices", w.site1),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(empty_devs["total"], 0);
+    for user in [&w.alice_cookie, &w.bob_cookie] {
+        let (_, _, sites) = call(&w.h.app, Method::GET, "/api/v1/sites", Some(user), None).await;
+        assert_eq!(sites["total"], 0);
+        let (status, _, _) = call(
+            &w.h.app,
+            Method::GET,
+            &format!("/api/v1/sites/{}", w.site1),
+            Some(user),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+    let (_, _, held_groups) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/devices/dev1/groups", w.site1),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(held_groups["group_ids"], json!([w.group_a.clone()]));
+
+    // All devices return after being absent: every old grant is cleared.
+    w.mock.mock.lock().unwrap().device_mode = 0;
+    let (status, _, synced) = call(
+        &w.h.app,
+        Method::POST,
+        &format!("/api/v1/sites/{}/sync", w.site1),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{synced}");
+    let (_, _, all_devs) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/devices", w.site1),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(all_devs["total"], 3);
+    for id in ["dev1", "dev2"] {
+        let (_, _, groups) = call(
+            &w.h.app,
+            Method::GET,
+            &format!("/api/v1/sites/{}/devices/{id}/groups", w.site1),
+            Some(&w.admin_cookie),
+            None,
+        )
+        .await;
+        assert_eq!(groups["group_ids"], json!([]), "{id} retained stale grant");
+    }
+    for user in [&w.alice_cookie, &w.bob_cookie] {
+        let (_, _, sites) = call(&w.h.app, Method::GET, "/api/v1/sites", Some(user), None).await;
+        assert_eq!(sites["total"], 0);
+    }
+}
+
+#[tokio::test]
+async fn connection_replacement_clears_inventory_and_grants() {
+    let _env = ENV_LOCK.lock().await;
+    std::env::set_var(ENV_NAME, HA_TOKEN);
+    let w = setup_world().await;
+
+    // Point site1 at a different HA instance (same device IDs could be
+    // reassigned to different physical devices there).
+    let new_mock = start_mock().await;
+    let (status, _, changed) = call(
+        &w.h.app,
+        Method::PATCH,
+        &format!("/api/v1/sites/{}", w.site1),
+        Some(&w.admin_cookie),
+        Some(json!({ "url": new_mock.base_url() })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    assert_eq!(changed["ok"], false);
+    assert_eq!(changed["error"], "configuration changed; sync pending");
+    assert_eq!(changed["entity_count"], 0);
+    assert_eq!(changed["area_count"], 0);
+    assert_eq!(changed["floor_count"], 0);
+    for table in [
+        "devices",
+        "entities",
+        "areas",
+        "floors",
+        "device_group_access",
+    ] {
+        let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM {table} WHERE site_id = ?"
+        )))
+        .bind(&w.site1)
+        .fetch_one(&w.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(count, 0, "{table} not cleared");
+    }
+    let (_, _, alice_sites) = call(
+        &w.h.app,
+        Method::GET,
+        "/api/v1/sites",
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(alice_sites["total"], 0);
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}", w.site1),
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, _, devs) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/devices", w.site1),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(devs["total"], 0);
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/devices/dev1/groups", w.site1),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // New instance exposes overlapping device IDs; inventory repopulates but
+    // old grants are not carried over, so non-admins stay denied.
+    let (status, _, synced) = call(
+        &w.h.app,
+        Method::POST,
+        &format!("/api/v1/sites/{}/sync", w.site1),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{synced}");
+    assert_eq!(synced["ok"], true);
+    let (_, _, devs) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/devices", w.site1),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(devs["total"], 3);
+    for id in ["dev1", "dev2"] {
+        let (status, _, groups) = call(
+            &w.h.app,
+            Method::GET,
+            &format!("/api/v1/sites/{}/devices/{id}/groups", w.site1),
+            Some(&w.admin_cookie),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(groups["group_ids"], json!([]));
+    }
+    for user in [&w.alice_cookie, &w.bob_cookie] {
+        let (_, _, sites) = call(&w.h.app, Method::GET, "/api/v1/sites", Some(user), None).await;
+        assert_eq!(sites["total"], 0);
+    }
+
+    // Only an explicit new admin grant restores alice's access.
+    let (status, body) =
+        set_device_groups(&w.h, &w.admin_cookie, &w.site1, "dev1", &[&w.group_a]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, _, alice_sites) = call(
+        &w.h.app,
+        Method::GET,
+        "/api/v1/sites",
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(alice_sites["total"], 1);
+}
+
+#[tokio::test]
+async fn escaped_json_with_one_megabyte_html_is_accepted() {
+    let _env = ENV_LOCK.lock().await;
+    std::env::set_var(ENV_NAME, HA_TOKEN);
+    let w = setup_world().await;
+
+    // Valid 1,000,000-byte HTML made of control chars expands ~6x when JSON
+    // encoded, exceeding the old 4 MiB limit while remaining valid input.
+    let html = "\u{0001}".repeat(1_000_000);
+    let payload = json!({
+        "site_id": w.site1,
+        "name": "Max Escaped HTML",
+        "html": html,
+        "group_ids": []
+    });
+    let encoded = payload.to_string();
+    assert!(
+        encoded.len() > 4 * 1024 * 1024,
+        "test payload not large enough"
+    );
+    let (status, _, dash) = call(
+        &w.h.app,
+        Method::POST,
+        "/api/v1/dashboards",
+        Some(&w.admin_cookie),
+        Some(payload),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{dash}");
+    let dash_id = dash["id"].as_str().unwrap();
+    let (status, headers, body) = call_raw_cookie(
+        &w.h.app,
+        &format!("/api/v1/dashboards/{dash_id}/html"),
+        &w.admin_cookie,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers.get(header::CONTENT_TYPE).unwrap(),
+        "text/html; charset=utf-8"
+    );
+    assert_eq!(body.len(), 1_000_000);
+    assert_eq!(body, html.as_bytes());
 }

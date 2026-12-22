@@ -2,7 +2,7 @@
 //! creation and never listed or logged; only the SHA-256 hash is stored.
 //! Source-available, All Rights Reserved (see LICENSE).
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use serde::{Deserialize, Serialize};
@@ -122,21 +122,38 @@ pub async fn create_token(
     ))
 }
 
+#[derive(Deserialize)]
+pub struct ListParams {
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
 pub async fn list_tokens(
     State(state): State<AppState>,
     _admin: AdminUser,
+    Query(params): Query<ListParams>,
 ) -> Result<Json<serde_json::Value>, AppError> {
+    let (limit, offset) = crate::visibility::validate_page(params.limit, params.offset)?;
+    let mut tx = state.pool.begin().await?;
+    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM api_tokens")
+        .fetch_one(&mut *tx)
+        .await?;
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT {TOKEN_COLUMNS} FROM api_tokens ORDER BY created_at, id"
+        "SELECT {TOKEN_COLUMNS} FROM api_tokens ORDER BY created_at, id LIMIT ? OFFSET ?"
     )))
-    .fetch_all(&state.pool)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(&mut *tx)
     .await?;
+    tx.commit().await?;
     let tokens = rows
         .iter()
         .map(TokenMetadata::from_row)
         .collect::<Result<Vec<_>, sqlx::Error>>()?;
     Ok(Json(serde_json::json!({
-        "total": tokens.len(),
+        "total": total,
+        "limit": limit,
+        "offset": offset,
         "tokens": tokens,
     })))
 }

@@ -28,6 +28,12 @@ pub struct Config {
     /// `CASTELLAN_ADMIN_PASSWORD`). Used only while the users table is empty.
     /// The password is never stored in plaintext and never logged.
     pub bootstrap_admin: Option<(String, String)>,
+    /// Host header allowlist used to reject DNS-rebinding requests
+    /// (`CASTELLAN_ALLOWED_HOSTS`, comma-separated host[:port]). Defaults to
+    /// loopback names (plus a concrete bind IP) so a browser cannot reach the
+    /// API through an attacker-controlled hostname; deployments behind a
+    /// proxy must list their public hostname explicitly.
+    pub allowed_hosts: Vec<String>,
 }
 
 /// Custom `Debug` so a `{:?}` of the config can never print the bootstrap
@@ -46,6 +52,7 @@ impl std::fmt::Debug for Config {
                 "bootstrap_admin",
                 &self.bootstrap_admin.as_ref().map(|(user, _)| user.as_str()),
             )
+            .field("allowed_hosts", &self.allowed_hosts)
             .finish()
     }
 }
@@ -103,6 +110,34 @@ pub fn validate_token_env_name(raw: &str) -> Result<String, String> {
         );
     }
     Ok(name.to_string())
+}
+
+pub fn default_allowed_hosts(bind: SocketAddr) -> Vec<String> {
+    let mut hosts = vec![
+        "localhost".to_string(),
+        "127.0.0.1".to_string(),
+        "[::1]".to_string(),
+    ];
+    if !bind.ip().is_unspecified() {
+        let ip = bind.ip().to_string();
+        if !hosts.iter().any(|h| h == &ip) {
+            hosts.push(ip);
+        }
+    }
+    hosts
+}
+
+fn validate_allowed_host(raw: &str) -> Result<String, String> {
+    let host = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty()
+        || host.len() > 255
+        || host
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '/' || c == '@')
+    {
+        return Err("CASTELLAN_ALLOWED_HOSTS entries must be host[:port] names".to_string());
+    }
+    Ok(host)
 }
 
 impl Config {
@@ -215,6 +250,28 @@ impl Config {
             Err(_) => Vec::new(),
         };
 
+        let allowed_hosts = match std::env::var("CASTELLAN_ALLOWED_HOSTS") {
+            Ok(raw) if !raw.trim().is_empty() => {
+                let mut out = Vec::new();
+                for item in raw.split(',') {
+                    let name = item.trim();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let normalized = validate_allowed_host(name)?;
+                    if !out.iter().any(|existing| existing == &normalized) {
+                        out.push(normalized);
+                    }
+                }
+                if out.is_empty() {
+                    default_allowed_hosts(bind)
+                } else {
+                    out
+                }
+            }
+            Ok(_) | Err(_) => default_allowed_hosts(bind),
+        };
+
         Ok(Self {
             bind,
             db_path,
@@ -224,12 +281,14 @@ impl Config {
             sync_enabled,
             allowed_token_envs,
             bootstrap_admin,
+            allowed_hosts,
         })
     }
 
     pub fn for_tests(db_path: impl Into<PathBuf>) -> Self {
+        let bind: SocketAddr = "127.0.0.1:0".parse().expect("valid literal address");
         Self {
-            bind: "127.0.0.1:0".parse().expect("valid literal address"),
+            bind,
             db_path: db_path.into(),
             session_ttl_secs: 3600,
             cookie_secure: true,
@@ -237,13 +296,34 @@ impl Config {
             sync_enabled: false,
             allowed_token_envs: Vec::new(),
             bootstrap_admin: None,
+            allowed_hosts: default_allowed_hosts(bind),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::validate_token_env_name;
+    use super::{default_allowed_hosts, validate_allowed_host, validate_token_env_name};
+
+    #[test]
+    fn allowed_hosts_defaults_and_validation() {
+        let hosts = default_allowed_hosts("127.0.0.1:8080".parse().unwrap());
+        assert!(hosts.iter().any(|h| h == "localhost"));
+        assert!(hosts.iter().any(|h| h == "127.0.0.1"));
+        let hosts = default_allowed_hosts("10.0.0.5:8080".parse().unwrap());
+        assert!(hosts.iter().any(|h| h == "10.0.0.5"));
+        assert_eq!(
+            validate_allowed_host(" Castellan.Example. ").unwrap(),
+            "castellan.example"
+        );
+        assert_eq!(
+            validate_allowed_host("localhost:8080").unwrap(),
+            "localhost:8080"
+        );
+        for bad in ["", "bad/host", "user@host", "has space", "x\ny"] {
+            assert!(validate_allowed_host(bad).is_err(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn token_env_names_are_trimmed_and_validated() {

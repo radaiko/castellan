@@ -20,19 +20,58 @@ use serde_json::{json, Value};
 use crate::error::AppError;
 use crate::state::AppState;
 
-/// Defense-in-depth CSRF check for state-changing methods: a request carrying
-/// an `Origin` (or `Sec-Fetch-Site: cross-site`) that does not match the host
-/// it was sent to is rejected before it reaches a handler. Requests without an
-/// `Origin` header (curl, same-origin navigations) are allowed; browsers always
-/// send `Origin` on cross-origin POST/PUT/PATCH/DELETE.
-fn origin_allowed(req: &Request) -> bool {
-    if matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
-        return true;
+fn split_host_port(raw: &str) -> (String, Option<String>) {
+    let lower = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix('[') {
+        if let Some(idx) = rest.find(']') {
+            let host = format!("[{}]", &rest[..idx]);
+            let port = rest[idx + 1..]
+                .strip_prefix(':')
+                .filter(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+                .map(str::to_string);
+            return (host, port);
+        }
     }
-    if let Some(site) = req.headers().get("sec-fetch-site") {
-        if let Ok(site) = site.to_str() {
-            if site.eq_ignore_ascii_case("cross-site") {
-                return false;
+    if let Some((host, port)) = lower.rsplit_once(':') {
+        if !host.contains(':') && !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) {
+            return (host.to_string(), Some(port.to_string()));
+        }
+    }
+    (lower, None)
+}
+
+/// Validate the Host header against the configured allowlist. Missing Host is
+/// tolerated for HTTP/1.0-style request builders; browsers always send it, so
+/// an attacker-controlled DNS name is rejected before reaching a handler.
+pub fn host_allowed(req: &Request, allowed: &[String]) -> bool {
+    let Some(host) = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+    else {
+        return true;
+    };
+    let (host_name, host_port) = split_host_port(host);
+    allowed.iter().any(|entry| {
+        let (allowed_name, allowed_port) = split_host_port(entry);
+        if host_name != allowed_name {
+            return false;
+        }
+        allowed_port.is_none() || allowed_port == host_port
+    })
+}
+
+/// Defense-in-depth CSRF check: a request carrying an `Origin` that does not
+/// match the host it was sent to is rejected before it reaches a handler.
+/// Requests without `Origin` (curl, same-origin navigations) are allowed;
+/// cross-site state-changing requests are also rejected via `Sec-Fetch-Site`.
+fn origin_allowed(req: &Request) -> bool {
+    if !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
+        if let Some(site) = req.headers().get("sec-fetch-site") {
+            if let Ok(site) = site.to_str() {
+                if site.eq_ignore_ascii_case("cross-site") {
+                    return false;
+                }
             }
         }
     }
@@ -67,17 +106,21 @@ fn harden_headers(response: &mut Response) {
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
-    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    // Several routes (the dashboard HTML iframe) may set a narrower value;
+    // default to DENY everywhere else.
+    if !headers.contains_key(header::X_FRAME_OPTIONS) {
+        headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    }
 }
 
-/// Applied to every response: API data must never be cached by intermediaries,
-/// the usual browser hardening headers are set even though this is a JSON API,
-/// and cross-origin state-changing requests are rejected.
-async fn security_headers(req: Request, next: Next) -> Response {
-    if !origin_allowed(&req) {
+/// Applied to every response: Host/Origin validation against CSRF and DNS
+/// rebinding, API data must never be cached by intermediaries, and the usual
+/// browser hardening headers are set.
+async fn security_headers(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    if !host_allowed(&req, &state.config.allowed_hosts) || !origin_allowed(&req) {
         let mut response = (
             StatusCode::FORBIDDEN,
-            Json(json!({ "error": "forbidden", "message": "cross-origin request rejected" })),
+            Json(json!({ "error": "forbidden", "message": "request host or origin rejected" })),
         )
             .into_response();
         harden_headers(&mut response);
@@ -170,8 +213,13 @@ pub fn router(state: AppState) -> Router {
             axum::routing::delete(api_tokens::revoke_token),
         )
         .route("/mcp", post(mcp::mcp_endpoint))
-        .layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024))
-        .layer(middleware::from_fn(security_headers))
+        .layer(axum::extract::DefaultBodyLimit::max(
+            crate::dashboards::MAX_JSON_BODY_BYTES,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            security_headers,
+        ))
         .with_state(state)
 }
 

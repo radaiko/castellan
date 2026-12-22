@@ -1326,7 +1326,7 @@ async fn cross_origin_mutations_are_rejected() {
     let request = Request::builder()
         .method(Method::POST)
         .uri("/api/v1/auth/login")
-        .header(header::HOST, "castellan.example")
+        .header(header::HOST, "localhost")
         .header(header::ORIGIN, "https://evil.example")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(
@@ -1336,12 +1336,24 @@ async fn cross_origin_mutations_are_rejected() {
     let response = h.app.clone().oneshot(request).await.expect("response");
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
 
+    // DNS-rebinding-style Host not on the allowlist is rejected even when the
+    // Origin matches it.
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v1/sites")
+        .header(header::HOST, "evil.example")
+        .header(header::ORIGIN, "https://evil.example")
+        .body(Body::empty())
+        .expect("request");
+    let response = h.app.clone().oneshot(request).await.expect("response");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
     // Same-origin request is allowed through to normal handling (401 unauth).
     let request = Request::builder()
         .method(Method::POST)
         .uri("/api/v1/auth/login")
-        .header(header::HOST, "castellan.example")
-        .header(header::ORIGIN, "https://castellan.example")
+        .header(header::HOST, "localhost")
+        .header(header::ORIGIN, "http://localhost")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(
             json!({ "username": ADMIN_USER, "password": ADMIN_PASSWORD }).to_string(),

@@ -48,6 +48,7 @@ pub async fn list_users(
         ));
     }
 
+    let mut tx = state.pool.begin().await?;
     let (total, rows) = match &needle {
         Some(needle) => {
             let total: i64 = sqlx::query_scalar(
@@ -56,7 +57,7 @@ pub async fn list_users(
             )
             .bind(needle)
             .bind(needle)
-            .fetch_one(&state.pool)
+            .fetch_one(&mut *tx)
             .await?;
             let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "SELECT {USER_COLUMNS} FROM users WHERE instr(username, ?) > 0 \
@@ -67,24 +68,25 @@ pub async fn list_users(
             .bind(needle)
             .bind(limit)
             .bind(offset)
-            .fetch_all(&state.pool)
+            .fetch_all(&mut *tx)
             .await?;
             (total, rows)
         }
         None => {
             let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
-                .fetch_one(&state.pool)
+                .fetch_one(&mut *tx)
                 .await?;
             let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "SELECT {USER_COLUMNS} FROM users ORDER BY username LIMIT ? OFFSET ?"
             )))
             .bind(limit)
             .bind(offset)
-            .fetch_all(&state.pool)
+            .fetch_all(&mut *tx)
             .await?;
             (total, rows)
         }
     };
+    tx.commit().await?;
 
     let users = rows
         .iter()
@@ -240,11 +242,16 @@ pub async fn update_user(
     .execute(&mut *tx)
     .await?;
 
+    if existing.is_admin != is_admin || existing.is_active != is_active {
+        // Any role or activation transition invalidates prior API tokens,
+        // including deactivation (so tokens cannot be used while inactive and
+        // cannot silently revive if the account is later reactivated),
+        // reactivation itself (fails closed against legacy tokens) and admin
+        // promotion/demotion.
+        auth::revoke_user_api_tokens_conn(&mut tx, &id).await?;
+    }
     if !is_active {
-        sqlx::query("DELETE FROM sessions WHERE user_id = ?")
-            .bind(&id)
-            .execute(&mut *tx)
-            .await?;
+        auth::delete_user_sessions_except_conn(&mut tx, &id, None).await?;
     }
 
     let updated_row = sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -305,18 +312,23 @@ pub async fn admin_set_password(
     auth::validate_password(&req.password)?;
     let _slot = state.try_hash_slot()?;
     let hash = auth::hash_password(req.password).await?;
+    // Password reset, session invalidation and API-token revocation are one
+    // transaction: a token issued before the reset cannot survive it.
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
         .bind(&hash)
         .bind(auth::now_iso())
         .bind(&id)
-        .execute(&state.pool)
+        .execute(&mut *tx)
         .await?;
     let keep = if id == admin.0.user.id {
         Some(admin.0.token_hash.as_str())
     } else {
         None
     };
-    auth::delete_user_sessions_except(&state.pool, &id, keep).await?;
+    auth::delete_user_sessions_except_conn(&mut tx, &id, keep).await?;
+    auth::revoke_user_api_tokens_conn(&mut tx, &id).await?;
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
