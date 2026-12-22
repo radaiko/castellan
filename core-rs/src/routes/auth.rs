@@ -39,12 +39,22 @@ pub async fn login(
     Json(req): Json<LoginRequest>,
 ) -> Result<Response, AppError> {
     let invalid = || AppError::Unauthorized("invalid username or password".to_string());
+    if req.username.len() > 128 || req.username.trim().is_empty() {
+        return Err(invalid());
+    }
     let username = match auth::normalize_username(&req.username) {
         Ok(username) => username,
         Err(_) => return Err(invalid()),
     };
+    if let Some(retry_after_secs) = state.login_throttle.check(&username) {
+        return Err(AppError::TooManyRequests { retry_after_secs });
+    }
+    let fail = || {
+        state.login_throttle.record_failure(&username);
+        invalid()
+    };
     if req.password.is_empty() || req.password.len() > 1024 {
-        return Err(invalid());
+        return Err(fail());
     }
 
     let row = sqlx::query(
@@ -61,16 +71,17 @@ pub async fn login(
             // Burn comparable time for unknown usernames.
             let _ = auth::verify_password(req.password.clone(), state.dummy_hash.as_ref().clone())
                 .await;
-            return Err(invalid());
+            return Err(fail());
         }
     };
 
     let password_ok =
         auth::verify_password(req.password.clone(), record.password_hash.clone()).await;
     if !password_ok || !record.view.is_active {
-        return Err(invalid());
+        return Err(fail());
     }
 
+    state.login_throttle.record_success(&username);
     let (token, expires_at) =
         auth::create_session(&state.pool, &record.view.id, state.config.session_ttl_secs).await?;
     let now = auth::now_iso();
@@ -131,16 +142,22 @@ pub async fn change_own_password(
     Json(req): Json<ChangePasswordRequest>,
 ) -> Result<StatusCode, AppError> {
     auth::validate_password(&req.new_password)?;
+    let throttle_key = format!("password-change:{}", current.user.id);
+    if let Some(retry_after_secs) = state.login_throttle.check(&throttle_key) {
+        return Err(AppError::TooManyRequests { retry_after_secs });
+    }
     let row = sqlx::query("SELECT password_hash FROM users WHERE id = ?")
         .bind(&current.user.id)
         .fetch_one(&state.pool)
         .await?;
     let hash: String = row.try_get("password_hash")?;
     if !auth::verify_password(req.current_password, hash).await {
+        state.login_throttle.record_failure(&throttle_key);
         return Err(AppError::Unauthorized(
             "current password is incorrect".to_string(),
         ));
     }
+    state.login_throttle.record_success(&throttle_key);
     let new_hash = auth::hash_password(req.new_password).await?;
     sqlx::query("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
         .bind(&new_hash)

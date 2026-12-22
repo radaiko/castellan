@@ -42,6 +42,11 @@ pub async fn list_users(
         .q
         .map(|q| q.trim().to_lowercase())
         .filter(|q| !q.is_empty());
+    if needle.as_deref().is_some_and(|q| q.len() > 128) {
+        return Err(AppError::Unprocessable(
+            "q must be at most 128 characters".to_string(),
+        ));
+    }
 
     let (total, rows) = match &needle {
         Some(needle) => {
@@ -53,11 +58,11 @@ pub async fn list_users(
             .bind(needle)
             .fetch_one(&state.pool)
             .await?;
-            let rows = sqlx::query(&format!(
+            let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "SELECT {USER_COLUMNS} FROM users WHERE instr(username, ?) > 0 \
                  OR instr(lower(coalesce(display_name, '')), ?) > 0 \
                  ORDER BY username LIMIT ? OFFSET ?"
-            ))
+            )))
             .bind(needle)
             .bind(needle)
             .bind(limit)
@@ -70,9 +75,9 @@ pub async fn list_users(
             let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
                 .fetch_one(&state.pool)
                 .await?;
-            let rows = sqlx::query(&format!(
+            let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "SELECT {USER_COLUMNS} FROM users ORDER BY username LIMIT ? OFFSET ?"
-            ))
+            )))
             .bind(limit)
             .bind(offset)
             .fetch_all(&state.pool)
@@ -94,10 +99,12 @@ pub async fn list_users(
 }
 
 async fn get_user_or_404(state: &AppState, id: &str) -> Result<UserView, AppError> {
-    let row = sqlx::query(&format!("SELECT {USER_COLUMNS} FROM users WHERE id = ?"))
-        .bind(id)
-        .fetch_optional(&state.pool)
-        .await?;
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {USER_COLUMNS} FROM users WHERE id = ?"
+    )))
+    .bind(id)
+    .fetch_optional(&state.pool)
+    .await?;
     match row {
         Some(row) => Ok(UserView::from_row(&row)?),
         None => Err(AppError::NotFound("user not found".to_string())),
@@ -171,16 +178,6 @@ pub struct UpdateUserRequest {
     pub is_active: Option<bool>,
 }
 
-async fn other_active_admin_exists(state: &AppState, exclude_id: &str) -> Result<bool, AppError> {
-    let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM users WHERE is_admin = 1 AND is_active = 1 AND id != ?",
-    )
-    .bind(exclude_id)
-    .fetch_one(&state.pool)
-    .await?;
-    Ok(count > 0)
-}
-
 pub async fn update_user(
     State(state): State<AppState>,
     admin: AdminUser,
@@ -200,24 +197,36 @@ pub async fn update_user(
             "cannot deactivate your own account".to_string(),
         ));
     }
-    let loses_active_admin = existing.is_admin && existing.is_active && (!is_admin || !is_active);
-    if loses_active_admin && !other_active_admin_exists(&state, &id).await? {
-        return Err(AppError::Conflict(
-            "cannot remove the last active admin".to_string(),
-        ));
-    }
 
+    // The last-active-admin guard is evaluated inside the same UPDATE, so two
+    // concurrent demotions/deactivations cannot race past it (they serialise
+    // on the SQLite writer and the second sees the first's committed state).
     let now = auth::now_iso();
-    sqlx::query(
-        "UPDATE users SET display_name = ?, is_admin = ?, is_active = ?, updated_at = ? WHERE id = ?",
+    let result = sqlx::query(
+        "UPDATE users SET display_name = ?, is_admin = ?, is_active = ?, updated_at = ? \
+         WHERE id = ? \
+           AND (NOT (is_admin = 1 AND is_active = 1) \
+                OR (? = 1 AND ? = 1) \
+                OR EXISTS (SELECT 1 FROM users u2 WHERE u2.is_admin = 1 AND u2.is_active = 1 AND u2.id != users.id))",
     )
     .bind(&display_name)
     .bind(is_admin as i64)
     .bind(is_active as i64)
     .bind(&now)
     .bind(&id)
+    .bind(is_admin as i64)
+    .bind(is_active as i64)
     .execute(&state.pool)
     .await?;
+
+    if result.rows_affected() == 0 {
+        if get_user_or_404(&state, &id).await.is_err() {
+            return Err(AppError::NotFound("user not found".to_string()));
+        }
+        return Err(AppError::Conflict(
+            "cannot remove the last active admin".to_string(),
+        ));
+    }
 
     if !is_active {
         auth::delete_user_sessions_except(&state.pool, &id, None).await?;
@@ -231,21 +240,29 @@ pub async fn delete_user(
     admin: AdminUser,
     Path(id): Path<String>,
 ) -> Result<StatusCode, AppError> {
-    let existing = get_user_or_404(&state, &id).await?;
     if id == admin.0.user.id {
         return Err(AppError::Conflict(
             "cannot delete your own account".to_string(),
         ));
     }
-    if existing.is_admin && existing.is_active && !other_active_admin_exists(&state, &id).await? {
+    // Atomic guard: deleting the last active admin is refused in the statement
+    // itself, not by a separate check-then-delete.
+    let result = sqlx::query(
+        "DELETE FROM users WHERE id = ? \
+           AND (NOT (is_admin = 1 AND is_active = 1) \
+                OR EXISTS (SELECT 1 FROM users u2 WHERE u2.is_admin = 1 AND u2.is_active = 1 AND u2.id != users.id))",
+    )
+    .bind(&id)
+    .execute(&state.pool)
+    .await?;
+    if result.rows_affected() == 0 {
+        if get_user_or_404(&state, &id).await.is_err() {
+            return Err(AppError::NotFound("user not found".to_string()));
+        }
         return Err(AppError::Conflict(
             "cannot remove the last active admin".to_string(),
         ));
     }
-    sqlx::query("DELETE FROM users WHERE id = ?")
-        .bind(&id)
-        .execute(&state.pool)
-        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

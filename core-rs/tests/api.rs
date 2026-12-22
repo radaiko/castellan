@@ -1045,3 +1045,174 @@ async fn expired_session_is_rejected() {
     let (status, _, _) = call(&h.app, Method::GET, "/api/v1/auth/me", Some(&admin), None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn security_headers_present_on_all_responses() {
+    let h = harness().await;
+    for (method, path, body) in [
+        (Method::GET, "/healthz", None),
+        (
+            Method::POST,
+            "/api/v1/auth/login",
+            Some(json!({ "username": ADMIN_USER, "password": ADMIN_PASSWORD })),
+        ),
+        (Method::GET, "/api/v1/users", None),
+    ] {
+        let (_, headers, _) = call(&h.app, method, path, None, body).await;
+        assert_eq!(
+            headers.get(header::CACHE_CONTROL).unwrap(),
+            "no-store",
+            "{path}"
+        );
+        assert_eq!(
+            headers.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+            "nosniff",
+            "{path}"
+        );
+        assert_eq!(
+            headers.get(header::REFERRER_POLICY).unwrap(),
+            "no-referrer",
+            "{path}"
+        );
+        assert_eq!(
+            headers.get(header::X_FRAME_OPTIONS).unwrap(),
+            "DENY",
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn login_throttle_locks_after_ten_failures_and_resets_on_success() {
+    let h = harness().await;
+    bootstrap(&h).await;
+
+    let bad_login = |username: &'static str, password: &'static str| {
+        let app = h.app.clone();
+        async move {
+            call(
+                &app,
+                Method::POST,
+                "/api/v1/auth/login",
+                None,
+                Some(json!({ "username": username, "password": password })),
+            )
+            .await
+        }
+    };
+
+    // Nine failures, then a success resets the counter.
+    for _ in 0..9 {
+        let (status, _, _) = bad_login(ADMIN_USER, "wrong password").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    let _ = login(&h.app, ADMIN_USER, ADMIN_PASSWORD).await;
+
+    // Ten more failures lock the username.
+    for i in 0..10 {
+        let (status, _, body) = bad_login(ADMIN_USER, "wrong password").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "attempt {i}: {body}");
+    }
+    let (status, headers, body) = bad_login(ADMIN_USER, ADMIN_PASSWORD).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body["error"]["code"], json!("too_many_requests"));
+    assert!(headers.get(header::RETRY_AFTER).is_some());
+
+    // Unknown usernames are throttled identically (no account enumeration).
+    for _ in 0..10 {
+        let (status, _, _) = bad_login("ghost", "wrong password").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    let (status, _, _) = bad_login("ghost", "wrong password").await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+
+    // An over-long username is rejected without being tracked.
+    let long_username = "a".repeat(129);
+    let (status, _, _) = call(
+        &h.app,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        Some(json!({ "username": long_username, "password": "whatever long password" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn search_query_length_is_capped() {
+    let h = harness().await;
+    let admin = admin_cookie(&h).await;
+    let long_q = "x".repeat(129);
+    let (status, _, body) = call(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/users?q={long_q}"),
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["error"]["code"], json!("validation_error"));
+    let (status, _, _) = call(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/groups?q={long_q}"),
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn concurrent_admin_demotions_cannot_remove_all_admins() {
+    let h = harness().await;
+    let owner = admin_cookie(&h).await;
+    let (_, _, me) = call(&h.app, Method::GET, "/api/v1/auth/me", Some(&owner), None).await;
+    let owner_id = me["id"].as_str().unwrap().to_string();
+    let second_id = create_user(&h, &owner, "second", USER_PASSWORD, true).await;
+    let second = login(&h.app, "second", USER_PASSWORD).await;
+
+    // Each admin tries to demote the other at the same time.
+    let second_path = format!("/api/v1/users/{second_id}");
+    let owner_path = format!("/api/v1/users/{owner_id}");
+    let (a, b) = tokio::join!(
+        call(
+            &h.app,
+            Method::PATCH,
+            &second_path,
+            Some(&owner),
+            Some(json!({ "is_admin": false })),
+        ),
+        call(
+            &h.app,
+            Method::PATCH,
+            &owner_path,
+            Some(&second),
+            Some(json!({ "is_admin": false })),
+        ),
+    );
+    let statuses = [a.0, b.0];
+    assert_eq!(
+        statuses.iter().filter(|s| **s == StatusCode::OK).count(),
+        1,
+        "exactly one demotion should succeed: {statuses:?}"
+    );
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|s| **s == StatusCode::CONFLICT)
+            .count(),
+        1,
+        "the other demotion must be refused: {statuses:?}"
+    );
+
+    // Read-back: at least one active admin remains.
+    let active_admins: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE is_admin = 1 AND is_active = 1")
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(active_admins, 1);
+}

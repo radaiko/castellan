@@ -8,11 +8,12 @@ use axum::extract::FromRequestParts;
 use axum::http::header::COOKIE;
 use axum::http::request::Parts;
 use axum::http::HeaderMap;
-use chrono::{SecondsFormat, Utc};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
 
 use crate::error::AppError;
 use crate::models::{UserView, USER_COLUMNS_ALIASED};
@@ -21,7 +22,9 @@ use crate::state::AppState;
 pub const SESSION_COOKIE: &str = "castellan_session";
 
 pub fn now_iso() -> String {
-    Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
+    OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .unwrap_or_default()
 }
 
 // --- validation -----------------------------------------------------------
@@ -133,7 +136,7 @@ pub async fn create_session(
     user_id: &str,
     ttl_secs: i64,
 ) -> Result<(String, i64), AppError> {
-    let now_unix = Utc::now().timestamp();
+    let now_unix = OffsetDateTime::now_utc().unix_timestamp();
     // Opportunistic cleanup of expired sessions.
     let _ = sqlx::query("DELETE FROM sessions WHERE expires_at <= ?")
         .bind(now_unix)
@@ -163,13 +166,14 @@ pub async fn user_for_session_token(
     token: &str,
 ) -> Result<Option<UserView>, AppError> {
     let token_hash = sha256_hex(token);
-    let sql = format!(
+    // Only compile-time column constants are interpolated; all values are bound.
+    let sql = sqlx::AssertSqlSafe(format!(
         "SELECT {USER_COLUMNS_ALIASED} FROM sessions s JOIN users u ON u.id = s.user_id \
          WHERE s.token_hash = ? AND s.expires_at > ? AND u.is_active = 1"
-    );
-    let row = sqlx::query(&sql)
+    ));
+    let row = sqlx::query(sql)
         .bind(&token_hash)
-        .bind(Utc::now().timestamp())
+        .bind(OffsetDateTime::now_utc().unix_timestamp())
         .fetch_optional(pool)
         .await?;
     Ok(match row {

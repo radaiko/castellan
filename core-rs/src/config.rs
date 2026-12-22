@@ -4,7 +4,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
     /// Address the HTTP server listens on (`CASTELLAN_BIND`, default `0.0.0.0:8080`).
     pub bind: SocketAddr,
@@ -19,6 +19,23 @@ pub struct Config {
     /// `CASTELLAN_ADMIN_PASSWORD`). Used only while the users table is empty.
     /// The password is never stored in plaintext and never logged.
     pub bootstrap_admin: Option<(String, String)>,
+}
+
+/// Custom `Debug` so a `{:?}` of the config can never print the bootstrap
+/// admin password.
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("bind", &self.bind)
+            .field("db_path", &self.db_path)
+            .field("session_ttl_secs", &self.session_ttl_secs)
+            .field("cookie_secure", &self.cookie_secure)
+            .field(
+                "bootstrap_admin",
+                &self.bootstrap_admin.as_ref().map(|(user, _)| user.as_str()),
+            )
+            .finish()
+    }
 }
 
 impl Config {

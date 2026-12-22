@@ -37,10 +37,13 @@ fn validate_description(raw: &str) -> Result<String, AppError> {
 }
 
 async fn get_group_or_404(state: &AppState, id: &str) -> Result<GroupView, AppError> {
-    let row = sqlx::query(&format!("{GROUP_SELECT} WHERE g.id = ?"))
-        .bind(id)
-        .fetch_optional(&state.pool)
-        .await?;
+    // GROUP_SELECT is a compile-time constant; values are bound.
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "{GROUP_SELECT} WHERE g.id = ?"
+    )))
+    .bind(id)
+    .fetch_optional(&state.pool)
+    .await?;
     match row {
         Some(row) => Ok(GroupView::from_row(&row)?),
         None => Err(AppError::NotFound("group not found".to_string())),
@@ -73,6 +76,11 @@ pub async fn list_groups(
         .q
         .map(|q| q.trim().to_lowercase())
         .filter(|q| !q.is_empty());
+    if needle.as_deref().is_some_and(|q| q.len() > 128) {
+        return Err(AppError::Unprocessable(
+            "q must be at most 128 characters".to_string(),
+        ));
+    }
 
     let (total, rows) = match &needle {
         Some(needle) => {
@@ -84,11 +92,11 @@ pub async fn list_groups(
             .bind(needle)
             .fetch_one(&state.pool)
             .await?;
-            let rows = sqlx::query(&format!(
+            let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "{GROUP_SELECT} WHERE instr(lower(g.name), ?) > 0 \
                  OR instr(lower(coalesce(g.description, '')), ?) > 0 \
                  ORDER BY g.name LIMIT ? OFFSET ?"
-            ))
+            )))
             .bind(needle)
             .bind(needle)
             .bind(limit)
@@ -101,11 +109,13 @@ pub async fn list_groups(
             let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM groups")
                 .fetch_one(&state.pool)
                 .await?;
-            let rows = sqlx::query(&format!("{GROUP_SELECT} ORDER BY g.name LIMIT ? OFFSET ?"))
-                .bind(limit)
-                .bind(offset)
-                .fetch_all(&state.pool)
-                .await?;
+            let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "{GROUP_SELECT} ORDER BY g.name LIMIT ? OFFSET ?"
+            )))
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&state.pool)
+            .await?;
             (total, rows)
         }
     };
@@ -237,11 +247,11 @@ pub async fn list_members(
     Path(id): Path<String>,
 ) -> Result<Json<MemberList>, AppError> {
     get_group_or_404(&state, &id).await?;
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {USER_COLUMNS_ALIASED} FROM users u \
          JOIN group_members gm ON gm.user_id = u.id \
          WHERE gm.group_id = ? ORDER BY u.username"
-    ))
+    )))
     .bind(&id)
     .fetch_all(&state.pool)
     .await?;

@@ -7,6 +7,7 @@ use sqlx::SqlitePool;
 
 use crate::auth;
 use crate::config::Config;
+use crate::throttle::LoginThrottle;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -15,6 +16,7 @@ pub struct AppState {
     /// A throwaway Argon2id hash used to keep login timing comparable when the
     /// username does not exist. Never matches any real password.
     pub dummy_hash: Arc<String>,
+    pub login_throttle: Arc<LoginThrottle>,
 }
 
 impl AppState {
@@ -25,6 +27,7 @@ impl AppState {
             pool,
             config: Arc::new(config),
             dummy_hash: Arc::new(dummy_hash),
+            login_throttle: Arc::new(LoginThrottle::new()),
         }
     }
 }

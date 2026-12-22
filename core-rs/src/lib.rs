@@ -9,5 +9,6 @@ pub mod error;
 pub mod models;
 pub mod routes;
 pub mod state;
+pub mod throttle;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

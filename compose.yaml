@@ -32,6 +32,12 @@ services:
       timeout: 5s
       start_period: 5s
       retries: 3
+    # Hardening: only /data (the SQLite volume) is writable.
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
 

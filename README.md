@@ -88,7 +88,17 @@ still present and untouched.
   (default `castellan.db`), `CASTELLAN_SESSION_TTL_HOURS` (168),
   `CASTELLAN_COOKIE_SECURE` (true), `RUST_LOG`.
 - **Not in this slice yet**: roles with allow/deny grants (RBAC policy engine),
-  TOTP/passkeys, OIDC, audit log, rate limiting, Postgres, web UI.
+  TOTP/passkeys, OIDC, audit log, Postgres, web UI.
+- **Security hardening (post-review)**: per-username login throttle (10 failures
+  / 15 min → HTTP 429 + `Retry-After`; unknown usernames tracked identically,
+  success clears the counter), same throttle on self password change, input
+  length caps, security headers on every response (`Cache-Control: no-store`,
+  `nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`), last-active-
+  admin guards evaluated atomically inside the UPDATE/DELETE statement, bootstrap
+  password redacted from `Debug` output, generic internal DB errors (details only
+  logged server-side), bundled SQLite via `libsqlite3-sys` 0.39 (past
+  CVE-2026-119375), `cargo audit` clean, and a read-only-rootfs /
+  capability-dropped container profile in `compose.yaml`.
 
 ```bash
 cd core-rs
