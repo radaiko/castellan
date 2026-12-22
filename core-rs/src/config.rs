@@ -1,0 +1,135 @@
+//! Process configuration, read from the environment at startup.
+//! Source-available, All Rights Reserved (see LICENSE).
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+#[derive(Clone)]
+pub struct Config {
+    /// Address the HTTP server listens on (`CASTELLAN_BIND`, default `0.0.0.0:8080`).
+    pub bind: SocketAddr,
+    /// SQLite database file (`CASTELLAN_DB`, default `castellan.db`).
+    pub db_path: PathBuf,
+    /// Session lifetime in seconds (`CASTELLAN_SESSION_TTL_HOURS`, default 168 = 7 days).
+    pub session_ttl_secs: i64,
+    /// Add the `Secure` attribute to the session cookie (`CASTELLAN_COOKIE_SECURE`,
+    /// default true; set to `false` only for local plain-HTTP development).
+    pub cookie_secure: bool,
+    /// Optional first-run admin bootstrap (`CASTELLAN_ADMIN_USERNAME` +
+    /// `CASTELLAN_ADMIN_PASSWORD`). Used only while the users table is empty.
+    /// The password is never stored in plaintext and never logged.
+    pub bootstrap_admin: Option<(String, String)>,
+}
+
+/// Custom `Debug` so a `{:?}` of the config can never print the bootstrap
+/// admin password.
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("bind", &self.bind)
+            .field("db_path", &self.db_path)
+            .field("session_ttl_secs", &self.session_ttl_secs)
+            .field("cookie_secure", &self.cookie_secure)
+            .field(
+                "bootstrap_admin",
+                &self.bootstrap_admin.as_ref().map(|(user, _)| user.as_str()),
+            )
+            .finish()
+    }
+}
+
+impl Config {
+    pub fn from_env() -> Result<Self, String> {
+        let raw_bind =
+            std::env::var("CASTELLAN_BIND").unwrap_or_else(|_| "0.0.0.0:8080".to_string());
+        let bind: SocketAddr = raw_bind
+            .parse()
+            .map_err(|_| format!("CASTELLAN_BIND is not a host:port socket address: {raw_bind}"))?;
+
+        let db_path = PathBuf::from(
+            std::env::var("CASTELLAN_DB").unwrap_or_else(|_| "castellan.db".to_string()),
+        );
+
+        let ttl_hours: i64 = match std::env::var("CASTELLAN_SESSION_TTL_HOURS") {
+            Ok(v) => v.trim().parse().map_err(|_| {
+                "CASTELLAN_SESSION_TTL_HOURS must be an integer (hours)".to_string()
+            })?,
+            Err(_) => 168,
+        };
+        if !(1..=720).contains(&ttl_hours) {
+            return Err(
+                "CASTELLAN_SESSION_TTL_HOURS must be between 1 and 720 (30 days)".to_string(),
+            );
+        }
+
+        let cookie_secure = match std::env::var("CASTELLAN_COOKIE_SECURE") {
+            Ok(v) => !matches!(v.trim(), "0" | "false" | "FALSE" | "no" | "NO"),
+            Err(_) => true,
+        };
+
+        let username = std::env::var("CASTELLAN_ADMIN_USERNAME")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let password_file = std::env::var("CASTELLAN_ADMIN_PASSWORD_FILE")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let password_env = std::env::var("CASTELLAN_ADMIN_PASSWORD")
+            .ok()
+            .filter(|s| !s.is_empty());
+        if password_env.is_some() && password_file.is_some() {
+            return Err(
+                "set either CASTELLAN_ADMIN_PASSWORD or CASTELLAN_ADMIN_PASSWORD_FILE, not both"
+                    .to_string(),
+            );
+        }
+        let password = match (password_env, password_file) {
+            (Some(p), _) => Some(p),
+            // Read a one-line secret from a mounted file (e.g. /run/secrets/...),
+            // so the password never appears in the container environment.
+            (None, Some(path)) => {
+                let raw = std::fs::read_to_string(path.trim())
+                    .map_err(|err| format!("cannot read CASTELLAN_ADMIN_PASSWORD_FILE: {err}"))?;
+                let secret = raw.trim_end_matches(['\r', '\n']).to_string();
+                if secret.is_empty() {
+                    return Err("CASTELLAN_ADMIN_PASSWORD_FILE is empty".to_string());
+                }
+                Some(secret)
+            }
+            (None, None) => None,
+        };
+        let bootstrap_admin = match (username, password) {
+            (Some(u), Some(p)) => Some((u, p)),
+            (Some(_), None) => {
+                return Err(
+                    "CASTELLAN_ADMIN_USERNAME is set but CASTELLAN_ADMIN_PASSWORD is missing"
+                        .to_string(),
+                )
+            }
+            (None, Some(_)) => {
+                return Err(
+                    "CASTELLAN_ADMIN_PASSWORD is set but CASTELLAN_ADMIN_USERNAME is missing"
+                        .to_string(),
+                )
+            }
+            (None, None) => None,
+        };
+
+        Ok(Self {
+            bind,
+            db_path,
+            session_ttl_secs: ttl_hours.saturating_mul(3600),
+            cookie_secure,
+            bootstrap_admin,
+        })
+    }
+
+    pub fn for_tests(db_path: impl Into<PathBuf>) -> Self {
+        Self {
+            bind: "127.0.0.1:0".parse().expect("valid literal address"),
+            db_path: db_path.into(),
+            session_ttl_secs: 3600,
+            cookie_secure: true,
+            bootstrap_admin: None,
+        }
+    }
+}
