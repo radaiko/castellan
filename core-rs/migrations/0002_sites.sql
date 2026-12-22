@@ -8,7 +8,10 @@ CREATE TABLE sites (
     -- Name of the environment variable holding the HA token. Never the token.
     token_env TEXT NOT NULL CHECK (length(token_env) BETWEEN 1 AND 80),
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    -- Bumped on every site PATCH so an in-flight sync for an older
+    -- configuration cannot overwrite the status or inventory of the new one.
+    revision INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1)
 );
 
 CREATE TABLE site_status (

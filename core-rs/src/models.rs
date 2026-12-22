@@ -129,6 +129,9 @@ pub struct SiteRecord {
     pub id: String,
     pub url: String,
     pub token_env: String,
+    /// Bumped on every site PATCH; in-flight syncs for older revisions are
+    /// discarded instead of overwriting newer state.
+    pub revision: i64,
 }
 
 /// Column list shared by user queries (no password_hash).

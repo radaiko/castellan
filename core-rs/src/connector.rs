@@ -151,24 +151,19 @@ fn safe_reqwest_error(err: &reqwest::Error) -> &'static str {
 }
 
 fn ws_url(base: &Url) -> Result<String, String> {
+    let mut url = base.clone();
     let scheme = match base.scheme() {
         "https" => "wss",
         "http" => "ws",
         _ => return Err("unsupported URL scheme".to_string()),
     };
-    let host = base.host_str().ok_or("site URL has no host")?;
-    let host = if host.contains(':') {
-        format!("[{host}]")
-    } else {
-        host.to_string()
-    };
-    let mut out = format!("{scheme}://{host}");
-    if let Some(port) = base.port() {
-        out.push_str(&format!(":{port}"));
-    }
-    out.push_str(base.path().trim_end_matches('/'));
-    out.push_str("/api/websocket");
-    Ok(out)
+    url.set_scheme(scheme)
+        .map_err(|_| "unsupported URL scheme".to_string())?;
+    url.set_query(None);
+    url.set_fragment(None);
+    let path = format!("{}/api/websocket", base.path().trim_end_matches('/'));
+    url.set_path(&path);
+    Ok(url.to_string())
 }
 
 async fn registry_calls(base: &Url, token: &str) -> Result<HashMap<String, Vec<Value>>, String> {
@@ -219,19 +214,17 @@ async fn registry_calls(base: &Url, token: &str) -> Result<HashMap<String, Vec<V
             let Some(cmd) = pending.remove(&id) else {
                 continue;
             };
+            if msg.get("type").and_then(Value::as_str) != Some("result") {
+                return Err(format!("invalid Home Assistant response for {cmd}"));
+            }
             if msg.get("success").and_then(Value::as_bool) != Some(true) {
-                let code = msg
-                    .get("error")
-                    .and_then(|e| e.get("code"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("error");
-                return Err(format!("Home Assistant denied {cmd}: {code}"));
+                return Err(format!("Home Assistant denied {cmd}"));
             }
             let list = msg
                 .get("result")
                 .and_then(Value::as_array)
                 .cloned()
-                .unwrap_or_default();
+                .ok_or_else(|| format!("invalid Home Assistant response for {cmd}"))?;
             results.insert(cmd.to_string(), list);
         }
         Ok(results)
@@ -299,59 +292,72 @@ pub async fn fetch_inventory(
         return Err("Home Assistant returned too many entities".to_string());
     }
 
+    const MAX_ENTRIES: usize = 100_000;
     let reg = registry_calls(&base, token).await?;
-    let floors_raw = reg
-        .get("config/floor_registry/list")
-        .cloned()
-        .unwrap_or_default();
-    let areas_raw = reg
-        .get("config/area_registry/list")
-        .cloned()
-        .unwrap_or_default();
-    let devices_raw = reg
-        .get("config/device_registry/list")
-        .cloned()
-        .unwrap_or_default();
-    let entities_raw = reg
-        .get("config/entity_registry/list")
-        .cloned()
-        .unwrap_or_default();
+    let get_reg = |key: &str| -> Result<Vec<Value>, String> {
+        let list = reg
+            .get(key)
+            .cloned()
+            .ok_or_else(|| format!("missing Home Assistant registry response {key}"))?;
+        if list.len() > MAX_ENTRIES {
+            return Err("Home Assistant returned too many registry entries".to_string());
+        }
+        Ok(list)
+    };
+    let floors_raw = get_reg("config/floor_registry/list")?;
+    let areas_raw = get_reg("config/area_registry/list")?;
+    let devices_raw = get_reg("config/device_registry/list")?;
+    let entities_raw = get_reg("config/entity_registry/list")?;
 
-    let floors: Vec<Floor> = floors_raw
-        .iter()
-        .filter_map(|f| {
-            Some(Floor {
-                floor_id: str_field(f, "floor_id")?,
-                name: str_field(f, "name").map(|n| truncate_chars(&n, 255)),
-            })
-        })
-        .collect();
+    let checked_id =
+        |value: Option<String>, what: &str, max: usize| -> Result<Option<String>, String> {
+            match value {
+                None => Ok(None),
+                Some(v) if v.is_empty() || v.chars().count() > max => Err(format!(
+                    "Home Assistant returned an invalid {what} identifier"
+                )),
+                Some(v) => Ok(Some(v)),
+            }
+        };
+
+    let mut floors = Vec::with_capacity(floors_raw.len());
+    for f in &floors_raw {
+        let Some(floor_id) = checked_id(str_field(f, "floor_id"), "floor", 128)? else {
+            continue;
+        };
+        floors.push(Floor {
+            floor_id,
+            name: str_field(f, "name").map(|n| truncate_chars(&n, 255)),
+        });
+    }
     let floor_names: HashMap<&str, Option<String>> = floors
         .iter()
         .map(|f| (f.floor_id.as_str(), f.name.clone()))
         .collect();
 
-    let areas: Vec<Area> = areas_raw
-        .iter()
-        .filter_map(|a| {
-            let area_id = str_field(a, "area_id")?;
-            let floor_id = str_field(a, "floor_id");
-            Some(Area {
-                area_id,
-                name: str_field(a, "name").map(|n| truncate_chars(&n, 255)),
-                floor_name: floor_id
-                    .as_deref()
-                    .and_then(|id| floor_names.get(id).cloned().flatten()),
-                floor_id,
-            })
-        })
-        .collect();
+    let mut areas = Vec::with_capacity(areas_raw.len());
+    for a in &areas_raw {
+        let Some(area_id) = checked_id(str_field(a, "area_id"), "area", 128)? else {
+            continue;
+        };
+        let floor_id = checked_id(str_field(a, "floor_id"), "floor reference", 128)?;
+        areas.push(Area {
+            area_id,
+            name: str_field(a, "name").map(|n| truncate_chars(&n, 255)),
+            floor_name: floor_id
+                .as_deref()
+                .and_then(|id| floor_names.get(id).cloned().flatten()),
+            floor_id,
+        });
+    }
     let area_map: HashMap<&str, &Area> = areas.iter().map(|a| (a.area_id.as_str(), a)).collect();
 
     let mut device_area: HashMap<String, String> = HashMap::new();
     for device in &devices_raw {
         if let (Some(id), Some(area)) = (str_field(device, "id"), str_field(device, "area_id")) {
-            device_area.insert(id, area);
+            if !area.is_empty() && area.chars().count() <= 128 {
+                device_area.insert(id, area);
+            }
         }
     }
     let mut entity_reg: HashMap<String, &Value> = HashMap::new();
@@ -366,8 +372,8 @@ pub async fn fetch_inventory(
         let Some(entity_id) = str_field(state, "entity_id") else {
             continue;
         };
-        if entity_id.len() > 255 {
-            continue;
+        if entity_id.is_empty() || entity_id.chars().count() > 255 {
+            return Err("Home Assistant returned an invalid entity identifier".to_string());
         }
         let entry = entity_reg.get(&entity_id).copied();
         let area_id = entry.and_then(|e| str_field(e, "area_id")).or_else(|| {
@@ -437,5 +443,7 @@ mod tests {
         );
         let base = Url::parse("http://10.0.0.2:8123/").unwrap();
         assert_eq!(ws_url(&base).unwrap(), "ws://10.0.0.2:8123/api/websocket");
+        let base = Url::parse("http://[::1]:8123/ha/").unwrap();
+        assert_eq!(ws_url(&base).unwrap(), "ws://[::1]:8123/ha/api/websocket");
     }
 }

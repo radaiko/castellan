@@ -32,6 +32,30 @@ struct MockHa {
     fail_status: Option<u16>,
     redirect_to: Option<String>,
     hits: Vec<String>,
+    /// If set, every WS registry command is denied with this untrusted error
+    /// code (used to prove it is never reflected into logs/status/API).
+    deny_error_code: Option<String>,
+    /// If set, WS registry results are `null` instead of the registry lists.
+    malformed_registry: bool,
+    /// If set, the area registry contains an over-long area_id.
+    invalid_area_id: bool,
+    /// Artificial delay before answering, to exercise sync races.
+    delay_ms: u64,
+}
+
+impl MockHa {
+    fn new(redirect_to: Option<String>) -> Self {
+        Self {
+            token: HA_TOKEN.to_string(),
+            fail_status: None,
+            redirect_to,
+            hits: Vec::new(),
+            deny_error_code: None,
+            malformed_registry: false,
+            invalid_area_id: false,
+            delay_ms: 0,
+        }
+    }
 }
 
 fn text_response(message: Value) -> Message {
@@ -81,6 +105,38 @@ async fn handle_ws(mut socket: WebSocket, mock: Arc<Mutex<MockHa>>) {
             }
             Some(cmd) if authed => {
                 let id = value.get("id").and_then(Value::as_u64).unwrap_or(0);
+                let (deny, malformed, invalid_area, delay_ms) = {
+                    let m = mock.lock().unwrap();
+                    (
+                        m.deny_error_code.clone(),
+                        m.malformed_registry,
+                        m.invalid_area_id,
+                        m.delay_ms,
+                    )
+                };
+                if delay_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                }
+                if let Some(code) = deny {
+                    let reply = json!({
+                        "id": id,
+                        "type": "result",
+                        "success": false,
+                        "error": { "code": code, "message": code }
+                    });
+                    if socket.send(text_response(reply)).await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                if malformed {
+                    let reply =
+                        json!({ "id": id, "type": "result", "success": true, "result": null });
+                    if socket.send(text_response(reply)).await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
                 let result = match cmd {
                     "config/entity_registry/list" => json!([
                         { "entity_id": "light.kitchen", "area_id": "kitchen" },
@@ -89,6 +145,9 @@ async fn handle_ws(mut socket: WebSocket, mock: Arc<Mutex<MockHa>>) {
                     ]),
                     "config/device_registry/list" => json!([
                         { "id": "dev1", "area_id": "hall" }
+                    ]),
+                    "config/area_registry/list" if invalid_area => json!([
+                        { "area_id": "x".repeat(129), "name": "Bad" }
                     ]),
                     "config/area_registry/list" => json!([
                         { "area_id": "kitchen", "name": "Kitchen", "floor_id": "ground" },
@@ -121,15 +180,19 @@ async fn config_handler(
     State(mock): State<Arc<Mutex<MockHa>>>,
     headers: HeaderMap,
 ) -> Response<Body> {
-    let (fail, redirect, ok) = {
+    let (fail, redirect, ok, delay_ms) = {
         let mut m = mock.lock().unwrap();
         m.hits.push("/api/config".to_string());
         (
             m.fail_status,
             m.redirect_to.clone(),
             authorized(&headers, &m.token),
+            m.delay_ms,
         )
     };
+    if delay_ms > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+    }
     if let Some(location) = redirect {
         return Response::builder()
             .status(StatusCode::FOUND)
@@ -219,12 +282,9 @@ impl MockServer {
 }
 
 async fn start_mock(port_target: Option<u16>) -> MockServer {
-    let mock = Arc::new(Mutex::new(MockHa {
-        token: HA_TOKEN.to_string(),
-        fail_status: None,
-        redirect_to: port_target.map(|p| format!("http://127.0.0.1:{p}/stolen")),
-        hits: Vec::new(),
-    }));
+    let mock = Arc::new(Mutex::new(MockHa::new(
+        port_target.map(|p| format!("http://127.0.0.1:{p}/stolen")),
+    )));
     let app = Router::new()
         .route("/api/config", get(config_handler))
         .route("/api/states", get(states_handler))
@@ -246,9 +306,24 @@ struct Harness {
     _dir: TempDir,
 }
 
+const ALLOWED_TOKEN_ENVS: [&str; 11] = [
+    "TEST_HA_TOKEN_A",
+    "TEST_HA_TOKEN_B",
+    "TEST_HA_TOKEN_WRONG",
+    "TEST_HA_TOKEN_MISSING",
+    "TEST_HA_TOKEN_C",
+    "TEST_HA_TOKEN_D",
+    "TEST_HA_TOKEN_E",
+    "TEST_HA_TOKEN_F",
+    "TEST_HA_TOKEN_SLOW",
+    "TEST_HA_TOKEN_RACE",
+    "TEST_REDIRECT_TOKEN",
+];
+
 async fn harness() -> Harness {
     let dir = tempfile::tempdir().expect("tempdir");
-    let config = Config::for_tests(dir.path().join("castellan-test.db"));
+    let mut config = Config::for_tests(dir.path().join("castellan-test.db"));
+    config.allowed_token_envs = ALLOWED_TOKEN_ENVS.iter().map(|s| s.to_string()).collect();
     let pool = db::connect(&config.db_path).await.expect("db connect");
     let app = routes::router(AppState::new(pool.clone(), config));
     Harness {
@@ -840,4 +915,270 @@ async fn deleting_site_removes_inventory_rows() {
     )
     .await;
     assert_eq!(entities["total"], 3);
+}
+
+#[tokio::test]
+async fn token_env_must_be_in_operator_allowlist() {
+    let h = harness().await;
+    let admin = bootstrap_admin(&h).await;
+    // Well-formed, non-reserved, but not allowlisted: must be refused so a
+    // site cannot be paired with an unrelated process secret (e.g. a DB password).
+    let (status, _, body) = call(
+        &h.app,
+        Method::POST,
+        "/api/v1/sites",
+        Some(&admin),
+        Some(json!({ "name": "Exfil", "url": "http://127.0.0.1:1", "token_env": "DATABASE_PASSWORD" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body.to_string().contains("CASTELLAN_TOKEN_ENVS"));
+}
+
+#[tokio::test]
+async fn untrusted_ws_error_code_is_not_reflected() {
+    std::env::set_var("TEST_HA_TOKEN_E", HA_TOKEN);
+    let mock = start_mock(None).await;
+    mock.mock.lock().unwrap().deny_error_code =
+        Some(format!("unauthorized: SECRETLEAK {HA_TOKEN}"));
+    let h = harness().await;
+    let admin = bootstrap_admin(&h).await;
+    let (status, _, site) = call(
+        &h.app,
+        Method::POST,
+        "/api/v1/sites",
+        Some(&admin),
+        Some(json!({ "name": "Denied", "url": mock.base_url(), "token_env": "TEST_HA_TOKEN_E" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{site}");
+    assert_eq!(site["ok"], false);
+    let error = site["error"].as_str().unwrap();
+    assert!(error.starts_with("Home Assistant denied "), "{error}");
+    let all = site.to_string();
+    assert!(!all.contains("SECRETLEAK"), "{all}");
+    assert!(!all.contains(HA_TOKEN), "{all}");
+}
+
+#[tokio::test]
+async fn malformed_or_invalid_registry_keeps_previous_snapshot() {
+    std::env::set_var("TEST_HA_TOKEN_F", HA_TOKEN);
+    let mock = start_mock(None).await;
+    let h = harness().await;
+    let admin = bootstrap_admin(&h).await;
+    let (status, _, site) = call(
+        &h.app,
+        Method::POST,
+        "/api/v1/sites",
+        Some(&admin),
+        Some(json!({ "name": "Registry", "url": mock.base_url(), "token_env": "TEST_HA_TOKEN_F" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{site}");
+    assert_eq!(site["ok"], true);
+    let id = site["id"].as_str().unwrap().to_string();
+
+    // Malformed WS result (null instead of a list) must fail the sync and
+    // leave the last-known inventory untouched.
+    mock.mock.lock().unwrap().malformed_registry = true;
+    let (status, _, failed) = call(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/sites/{id}/sync"),
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(failed["ok"], false);
+    assert!(
+        failed["error"]
+            .as_str()
+            .unwrap()
+            .contains("invalid Home Assistant response"),
+        "{failed}"
+    );
+    assert_eq!(failed["entity_count"], 3);
+    let (_, _, entities) = call(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{id}/entities"),
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(entities["total"], 3);
+
+    // Over-long registry identifier is rejected before touching the DB.
+    {
+        let mut m = mock.mock.lock().unwrap();
+        m.malformed_registry = false;
+        m.invalid_area_id = true;
+    }
+    let (status, _, failed) = call(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/sites/{id}/sync"),
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(failed["ok"], false);
+    assert!(
+        failed["error"]
+            .as_str()
+            .unwrap()
+            .contains("invalid area identifier"),
+        "{failed}"
+    );
+    assert_eq!(failed["entity_count"], 3);
+    let (_, _, entities) = call(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{id}/entities"),
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(entities["total"], 3);
+}
+
+#[tokio::test]
+async fn stale_sync_after_config_patch_is_discarded() {
+    std::env::set_var("TEST_HA_TOKEN_RACE", HA_TOKEN);
+    let old_mock = start_mock(None).await;
+    let new_mock = start_mock(None).await;
+    let h = harness().await;
+    let admin = bootstrap_admin(&h).await;
+    let (status, _, site) = call(
+        &h.app,
+        Method::POST,
+        "/api/v1/sites",
+        Some(&admin),
+        Some(json!({ "name": "Race", "url": old_mock.base_url(), "token_env": "TEST_HA_TOKEN_RACE" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{site}");
+    assert_eq!(site["ok"], true);
+    let id = site["id"].as_str().unwrap().to_string();
+
+    old_mock.mock.lock().unwrap().delay_ms = 600;
+    let app = h.app.clone();
+    let cookie = admin.clone();
+    let site_id = id.clone();
+    let sync_task = tokio::spawn(async move {
+        call(
+            &app,
+            Method::POST,
+            &format!("/api/v1/sites/{site_id}/sync"),
+            Some(&cookie),
+            None,
+        )
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+    // Point the site at a new destination while the old sync is in flight.
+    let (status, _, patched) = call(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/sites/{id}"),
+        Some(&admin),
+        Some(json!({ "url": new_mock.base_url() })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    assert_eq!(patched["ok"], false);
+    assert_eq!(patched["error"], "configuration changed; sync pending");
+
+    let (status, _, stale) = sync_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    // The in-flight result for the old revision must not mark the site ok.
+    assert_eq!(stale["ok"], false, "{stale}");
+    assert_eq!(stale["error"], "configuration changed; sync pending");
+    assert_eq!(stale["entity_count"], 3); // last-known data kept, not replaced
+                                          // The mock at the new URL has not been contacted by the stale sync.
+    assert_eq!(new_mock.hits("/api/config"), 0);
+
+    // A fresh sync against the new configuration succeeds.
+    let (status, _, fresh) = call(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/sites/{id}/sync"),
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{fresh}");
+    assert_eq!(fresh["ok"], true, "{fresh}");
+    assert!(fresh["error"].is_null());
+    assert_eq!(new_mock.hits("/api/config"), 1);
+    assert_eq!(old_mock.hits("/api/config"), 2);
+
+    // Even a failing stale sync must not overwrite a newer status.
+    let (status, _, _) = call(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/sites/{id}"),
+        Some(&admin),
+        Some(json!({ "name": "Race renamed" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, _, got) = call(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{id}"),
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(got["ok"], true);
+    assert!(got["error"].is_null());
+}
+
+#[tokio::test]
+async fn saturated_sync_returns_429() {
+    std::env::set_var("TEST_HA_TOKEN_SLOW", HA_TOKEN);
+    let mock = start_mock(None).await;
+    let h = harness().await;
+    let admin = bootstrap_admin(&h).await;
+    let (status, _, site) = call(
+        &h.app,
+        Method::POST,
+        "/api/v1/sites",
+        Some(&admin),
+        Some(json!({ "name": "Slow", "url": mock.base_url(), "token_env": "TEST_HA_TOKEN_SLOW" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{site}");
+    let id = site["id"].as_str().unwrap().to_string();
+    mock.mock.lock().unwrap().delay_ms = 300;
+
+    let mut tasks = Vec::new();
+    for _ in 0..6 {
+        let app = h.app.clone();
+        let cookie = admin.clone();
+        let path = format!("/api/v1/sites/{id}/sync");
+        tasks.push(tokio::spawn(async move {
+            let (status, _, body) = call(&app, Method::POST, &path, Some(&cookie), None).await;
+            (status, body)
+        }));
+    }
+    let mut statuses = Vec::new();
+    for task in tasks {
+        statuses.push(task.await.unwrap());
+    }
+    let codes: Vec<StatusCode> = statuses.iter().map(|(s, _)| *s).collect();
+    assert!(
+        codes.contains(&StatusCode::TOO_MANY_REQUESTS),
+        "expected at least one 429, got {codes:?}"
+    );
+    assert!(
+        codes
+            .iter()
+            .all(|s| *s == StatusCode::OK || *s == StatusCode::TOO_MANY_REQUESTS),
+        "unexpected status codes: {codes:?}"
+    );
 }

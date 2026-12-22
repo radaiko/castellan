@@ -100,21 +100,29 @@ implementation; the Python M0 core above is legacy reference code.
   - **Secrets rule**: the DB stores only `token_env` (an env-var *name*). The
     token is read from the process environment at sync time, wrapped in a
     zeroizing buffer and dropped after the sync; it is never stored, logged or
-    returned. Reserved names are refused: `CASTELLAN_*`, `LD_*`, `DYLD_*`,
-    `RUST*`, `CARGO*`, `AWS_*`, `GITHUB_*`, `PATH`, `HOME`, `USER`, etc.
+    returned. `token_env` must also be named in the operator allowlist
+    `CASTELLAN_TOKEN_ENVS` (comma-separated, e.g. `HA_HOME_TOKEN,HA_HOUSE_TOKEN`);
+    without that allowlist no site token variable can be used, so a site can
+    never read unrelated process secrets. Reserved names are always refused:
+    `CASTELLAN_*`, `LD_*`, `DYLD_*`, `RUST*`, `CARGO*`, `AWS_*`, `GITHUB_*`,
+    `PATH`, `HOME`, `USER`, etc.
   - **Outbound hardening**: redirects are disabled (the bearer token is never
     forwarded to a redirect target), requests and WS reads time out (5s
     connect / 15s overall), response/WS bodies are capped at 16 MiB, base URLs
     must be `http(s)` with no embedded credentials/query/fragment, and error
     messages contain only status codes/paths — never headers or tokens.
   - Background sync runs every `CASTELLAN_SYNC_SECONDS` (10–86400, default 60);
-    `CASTELLAN_NO_LOOP=1` disables it. Inventory replacement is a single
-    `BEGIN IMMEDIATE` transaction.
+    `CASTELLAN_NO_LOOP=1` disables it. Syncs are serialized per site and capped
+    at 4 concurrently (saturated manual syncs return 429). Inventory
+    replacement is a single `BEGIN IMMEDIATE` transaction with batched
+    inserts; each site has a revision counter, so an in-flight sync for an old
+    configuration is discarded rather than overwriting newer status or
+    inventory. Changing a site's URL or `token_env` marks status pending.
 - **Config env**: `CASTELLAN_BIND` (default `0.0.0.0:8080`), `CASTELLAN_DB`
   (default `castellan.db`), `CASTELLAN_SESSION_TTL_HOURS` (168, max 720),
   `CASTELLAN_COOKIE_SECURE` (true), `CASTELLAN_SYNC_SECONDS` (60),
-  `CASTELLAN_NO_LOOP`, `RUST_LOG`, plus site token variables (for example
-  `HA_HOME_TOKEN`).
+  `CASTELLAN_NO_LOOP`, `CASTELLAN_TOKEN_ENVS` (allowlist of site token
+  variable names), `RUST_LOG`, plus the allowlisted site token variables.
 - **Not in this slice yet**: roles with allow/deny grants (RBAC policy engine),
   audit log, filtered user-facing views, TOTP/passkeys, OIDC, Postgres, web UI.
 - **Security hardening (post-review)**:

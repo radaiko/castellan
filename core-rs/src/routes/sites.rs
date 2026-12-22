@@ -48,10 +48,11 @@ fn validate_site_name(raw: &str) -> Result<String, AppError> {
     Ok(name.to_string())
 }
 
-/// Only an environment variable *name* is stored. Internal/config/system
-/// variables are refused so a site can never be pointed at Castellan's own
-/// secrets or process plumbing.
-pub fn validate_token_env(raw: &str) -> Result<String, AppError> {
+/// Only an environment variable *name* is stored. A name must be well formed,
+/// not a reserved Castellan/system variable, and present in the operator's
+/// allowlist (`CASTELLAN_TOKEN_ENVS`) so a site can never be pointed at
+/// unrelated process secrets even with an attacker-controlled destination.
+pub fn validate_token_env(raw: &str, allowed: &[String]) -> Result<String, AppError> {
     let name = raw.trim();
     let bytes = name.as_bytes();
     let well_formed = (1..=80).contains(&bytes.len())
@@ -65,6 +66,11 @@ pub fn validate_token_env(raw: &str) -> Result<String, AppError> {
         return Err(AppError::Unprocessable(
             "token_env must be an environment variable name (A-Z, 0-9, _) that is not a reserved Castellan or system variable"
                 .to_string(),
+        ));
+    }
+    if !allowed.iter().any(|a| a == name) {
+        return Err(AppError::Unprocessable(
+            "token_env must be listed in the operator allowlist CASTELLAN_TOKEN_ENVS".to_string(),
         ));
     }
     Ok(name.to_string())
@@ -96,10 +102,14 @@ pub async fn create_site(
 ) -> Result<(StatusCode, Json<SiteView>), AppError> {
     let name = validate_site_name(&req.name)?;
     let url = validate_url(&req.url)?;
-    let token_env = validate_token_env(&req.token_env)?;
+    let token_env = validate_token_env(&req.token_env, &state.config.allowed_token_envs)?;
     let id = uuid::Uuid::new_v4().to_string();
     let now = auth::now_iso();
 
+    // Site and its initial status row are created atomically, so a failure
+    // cannot leave a site without status (the later sync then always has a
+    // status row to update).
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
     let result = sqlx::query(
         "INSERT INTO sites (id, name, url, token_env, created_at, updated_at) \
          VALUES (?, ?, ?, ?, ?, ?)",
@@ -110,7 +120,7 @@ pub async fn create_site(
     .bind(&token_env)
     .bind(&now)
     .bind(&now)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await;
     match result {
         Ok(_) => {}
@@ -121,8 +131,9 @@ pub async fn create_site(
     }
     sqlx::query("INSERT INTO site_status (site_id) VALUES (?)")
         .bind(&id)
-        .execute(&state.pool)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
 
     let site = sync::sync_site(&state, &id).await?;
     Ok((StatusCode::CREATED, Json(site)))
@@ -152,38 +163,60 @@ pub async fn update_site(
     Path(id): Path<String>,
     Json(req): Json<UpdateSiteRequest>,
 ) -> Result<Json<SiteView>, AppError> {
-    let existing = sync::load_site(&state, &id)
+    use sqlx::Row;
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    let row = sqlx::query("SELECT name, url, token_env, revision FROM sites WHERE id = ?")
+        .bind(&id)
+        .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| AppError::NotFound("site not found".to_string()))?;
+    let old_name: String = row.try_get("name")?;
+    let old_url: String = row.try_get("url")?;
+    let old_token_env: String = row.try_get("token_env")?;
     let name = match &req.name {
         Some(raw) => validate_site_name(raw)?,
-        None => existing.name.clone(),
+        None => old_name,
     };
     let url = match &req.url {
         Some(raw) => validate_url(raw)?,
-        None => existing.url.clone(),
+        None => old_url.clone(),
     };
     let token_env = match &req.token_env {
-        Some(raw) => validate_token_env(raw)?,
-        None => existing.token_env.clone(),
+        Some(raw) => validate_token_env(raw, &state.config.allowed_token_envs)?,
+        None => old_token_env.clone(),
     };
+    let connection_changed = url != old_url || token_env != old_token_env;
     let result = sqlx::query(
-        "UPDATE sites SET name = ?, url = ?, token_env = ?, updated_at = ? WHERE id = ?",
+        "UPDATE sites SET name = ?, url = ?, token_env = ?, updated_at = ?, \
+         revision = revision + 1 WHERE id = ?",
     )
     .bind(&name)
     .bind(&url)
     .bind(&token_env)
     .bind(auth::now_iso())
     .bind(&id)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await;
     match result {
-        Ok(_) => {}
+        Ok(done) if done.rows_affected() == 1 => {}
+        Ok(_) => return Err(AppError::NotFound("site not found".to_string())),
         Err(err) if is_unique_violation(&err) => {
             return Err(AppError::Conflict("site name already exists".to_string()));
         }
         Err(err) => return Err(err.into()),
     }
+    if connection_changed {
+        // Previous inventory is last-known data for the old destination. Mark
+        // it not current until a sync against the new configuration succeeds.
+        sqlx::query(
+            "UPDATE site_status SET ok = 0, error = 'configuration changed; sync pending' \
+             WHERE site_id = ?",
+        )
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
     sync::load_site(&state, &id)
         .await?
         .map(Json)

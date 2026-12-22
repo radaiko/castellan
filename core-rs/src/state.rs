@@ -1,6 +1,7 @@
 //! Shared application state.
 //! Source-available, All Rights Reserved (see LICENSE).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use sqlx::SqlitePool;
@@ -13,6 +14,8 @@ use crate::throttle::LoginThrottle;
 
 /// Maximum number of Argon2 operations allowed to run concurrently.
 const MAX_CONCURRENT_HASHES: usize = 8;
+/// Maximum number of site syncs running at once (across all sites).
+const MAX_CONCURRENT_SYNCS: usize = 4;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -27,6 +30,11 @@ pub struct AppState {
     pub argon2_slots: Arc<Semaphore>,
     /// Shared HTTP client for read-only Home Assistant connector calls.
     pub http: reqwest::Client,
+    /// Bounds concurrent syncs so hostile/slow HA endpoints cannot pile up
+    /// memory or hold the SQLite writer indefinitely.
+    pub sync_slots: Arc<Semaphore>,
+    /// Per-site async mutex family: serializes syncs for the same site.
+    site_locks: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 impl AppState {
@@ -52,7 +60,29 @@ impl AppState {
             argon2_slots: Arc::new(Semaphore::new(slots)),
             http: crate::connector::build_client()
                 .expect("HTTP client configuration must be valid"),
+            sync_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_SYNCS)),
+            site_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Reserve a sync slot without queueing; saturated syncs fail fast with
+    /// HTTP 429 instead of piling up.
+    pub fn try_sync_slot(&self) -> Result<OwnedSemaphorePermit, AppError> {
+        Arc::clone(&self.sync_slots)
+            .try_acquire_owned()
+            .map_err(|_| AppError::TooManyRequests {
+                retry_after_secs: 5,
+            })
+    }
+
+    /// Per-site lock that serializes syncs of one site. The entry is kept for
+    /// the process lifetime (bounded by the number of sites ever created).
+    pub fn site_sync_lock(&self, site_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.site_locks.lock().expect("site lock map poisoned");
+        Arc::clone(
+            map.entry(site_id.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
     }
 
     /// Reserve a password-hashing slot without queueing: when saturated the

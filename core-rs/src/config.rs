@@ -19,6 +19,11 @@ pub struct Config {
     pub sync_seconds: u64,
     /// Enable the background sync loop (`CASTELLAN_NO_LOOP=1` disables it).
     pub sync_enabled: bool,
+    /// Operator allowlist of environment variable names that site records may
+    /// reference as `token_env` (`CASTELLAN_TOKEN_ENVS`, comma-separated).
+    /// Empty means no token variable can be used: env vars not on this list
+    /// are never read, so a site cannot exfiltrate unrelated process secrets.
+    pub allowed_token_envs: Vec<String>,
     /// Optional first-run admin bootstrap (`CASTELLAN_ADMIN_USERNAME` +
     /// `CASTELLAN_ADMIN_PASSWORD`). Used only while the users table is empty.
     /// The password is never stored in plaintext and never logged.
@@ -36,6 +41,7 @@ impl std::fmt::Debug for Config {
             .field("cookie_secure", &self.cookie_secure)
             .field("sync_seconds", &self.sync_seconds)
             .field("sync_enabled", &self.sync_enabled)
+            .field("allowed_token_envs", &self.allowed_token_envs)
             .field(
                 "bootstrap_admin",
                 &self.bootstrap_admin.as_ref().map(|(user, _)| user.as_str()),
@@ -132,6 +138,46 @@ impl Config {
             .map(|v| v.trim() != "1")
             .unwrap_or(true);
 
+        let allowed_token_envs = match std::env::var("CASTELLAN_TOKEN_ENVS") {
+            Ok(raw) => {
+                let mut out = Vec::new();
+                for item in raw.split(',') {
+                    let name = item.trim();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let bytes = name.as_bytes();
+                    let well_formed = (1..=80).contains(&bytes.len())
+                        && (bytes[0].is_ascii_uppercase() || bytes[0] == b'_')
+                        && bytes
+                            .iter()
+                            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_');
+                    let reserved = name.starts_with("CASTELLAN_")
+                        || name.starts_with("LD_")
+                        || name.starts_with("DYLD_")
+                        || name.starts_with("RUST")
+                        || name.starts_with("CARGO")
+                        || name.starts_with("AWS_")
+                        || name.starts_with("GITHUB_")
+                        || [
+                            "PATH", "HOME", "USER", "LOGNAME", "SHELL", "HOSTNAME", "TMPDIR",
+                            "PWD", "TERM", "LANG", "LC_ALL",
+                        ]
+                        .contains(&name);
+                    if !well_formed || reserved {
+                        return Err(format!(
+                            "CASTELLAN_TOKEN_ENVS contains an invalid or reserved variable name: {name}"
+                        ));
+                    }
+                    if !out.iter().any(|existing| existing == name) {
+                        out.push(name.to_string());
+                    }
+                }
+                out
+            }
+            Err(_) => Vec::new(),
+        };
+
         Ok(Self {
             bind,
             db_path,
@@ -139,6 +185,7 @@ impl Config {
             cookie_secure,
             sync_seconds,
             sync_enabled,
+            allowed_token_envs,
             bootstrap_admin,
         })
     }
@@ -151,6 +198,7 @@ impl Config {
             cookie_secure: true,
             sync_seconds: 60,
             sync_enabled: false,
+            allowed_token_envs: Vec::new(),
             bootstrap_admin: None,
         }
     }
