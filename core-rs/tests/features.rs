@@ -1127,7 +1127,7 @@ async fn dashboards_crud_visibility_and_csp() {
     );
     assert_eq!(
         headers.get("content-security-policy").unwrap(),
-        "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+        "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; child-src 'none'; object-src 'none'; navigate-to 'none'; frame-ancestors 'self'"
     );
     assert_eq!(
         headers.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
@@ -1145,6 +1145,9 @@ async fn dashboards_crud_visibility_and_csp() {
         .to_str()
         .unwrap();
     assert!(!csp.contains("allow-same-origin"));
+    assert!(!csp.contains("allow-scripts"));
+    assert!(!csp.contains("script-src"));
+    assert!(!csp.contains("unsafe-inline'; script"));
     assert_eq!(String::from_utf8(body).unwrap(), html);
 
     // Bob (group B) and ungrouped eve cannot see either dashboard.
@@ -2191,15 +2194,24 @@ async fn api_tokens_revoked_on_password_and_role_changes() {
         ping_with_bearer(&w.h.app, &bob_tok2).await,
         StatusCode::UNAUTHORIZED
     );
+    // Inactive owners are rejected at token creation (before any insert), so
+    // no inactive-owner token can ever exist.
     let (status, inactive_created) =
         create_token(&w.h, &w.admin_cookie, &w.bob_id, &["read:inventory"]).await;
-    assert_eq!(status, StatusCode::CREATED);
-    let inactive_tid = inactive_created["id"].as_str().unwrap().to_string();
-    let inactive_tok = inactive_created["token"].as_str().unwrap().to_string();
     assert_eq!(
-        ping_with_bearer(&w.h.app, &inactive_tok).await,
-        StatusCode::UNAUTHORIZED
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{inactive_created}"
     );
+    assert!(inactive_created.get("token").is_none());
+    let inactive_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM api_tokens WHERE user_id = ? AND revoked_at IS NULL",
+    )
+    .bind(&w.bob_id)
+    .fetch_one(&w.h.pool)
+    .await
+    .unwrap();
+    assert_eq!(inactive_rows, 0);
     let (status, _, _) = call(
         &w.h.app,
         Method::PATCH,
@@ -2209,9 +2221,10 @@ async fn api_tokens_revoked_on_password_and_role_changes() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert!(token_is_revoked(&w.h.pool, &inactive_tid).await);
+    // Reactivation still revokes any pre-deactivation token.
+    assert!(token_is_revoked(&w.h.pool, &bob_tid2).await);
     assert_eq!(
-        ping_with_bearer(&w.h.app, &inactive_tok).await,
+        ping_with_bearer(&w.h.app, &bob_tok2).await,
         StatusCode::UNAUTHORIZED
     );
 
@@ -2989,4 +3002,654 @@ async fn escaped_json_with_one_megabyte_html_is_accepted() {
     );
     assert_eq!(body.len(), 1_000_000);
     assert_eq!(body, html.as_bytes());
+}
+
+// --- security/integration regressions -------------------------------------
+
+#[tokio::test]
+async fn token_creation_serializes_with_account_changes() {
+    let _env = ENV_LOCK.lock().await;
+    std::env::set_var(ENV_NAME, HA_TOKEN);
+    let w = setup_world().await;
+
+    // Account change (deactivation) holds the BEGIN IMMEDIATE writer lock;
+    // token creation must wait for it and then validate the committed owner
+    // state instead of racing a stale pre-check.
+    let mut tx = w.h.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    sqlx::query("UPDATE users SET is_active = 0 WHERE id = ?")
+        .bind(&w.bob_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+    let app = w.h.app.clone();
+    let cookie = w.admin_cookie.clone();
+    let bob_id = w.bob_id.clone();
+    let handle = tokio::spawn(async move {
+        call(
+            &app,
+            Method::POST,
+            "/api/v1/api-tokens",
+            Some(&cookie),
+            Some(json!({
+                "user_id": bob_id,
+                "name": "race token",
+                "scopes": ["read:inventory"]
+            })),
+        )
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert!(
+        !handle.is_finished(),
+        "token creation must block on the account writer transaction"
+    );
+    tx.commit().await.unwrap();
+    let (status, _, body) = handle.await.unwrap();
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM api_tokens WHERE user_id = ? AND name = 'race token'",
+    )
+    .bind(&w.bob_id)
+    .fetch_one(&w.h.pool)
+    .await
+    .unwrap();
+    assert_eq!(rows, 0, "rejected token must not be inserted");
+
+    // Reactivate for the opposite-ordering check.
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::PATCH,
+        &format!("/api/v1/users/{}", w.bob_id),
+        Some(&w.admin_cookie),
+        Some(json!({ "is_active": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Opposite ordering: a token created while the user is active is
+    // subsequently revoked by deactivation (existing route behavior).
+    let (status, created) =
+        create_token(&w.h, &w.admin_cookie, &w.bob_id, &["read:inventory"]).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let tid = created["id"].as_str().unwrap().to_string();
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::PATCH,
+        &format!("/api/v1/users/{}", w.bob_id),
+        Some(&w.admin_cookie),
+        Some(json!({ "is_active": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(token_is_revoked(&w.h.pool, &tid).await);
+}
+
+#[tokio::test]
+async fn mcp_batch_challenge_and_stalled_body_revocation() {
+    let _env = ENV_LOCK.lock().await;
+    std::env::set_var(ENV_NAME, HA_TOKEN);
+    let w = setup_world().await;
+    let (status, created) =
+        create_token(&w.h, &w.admin_cookie, &w.admin_id, &["read:inventory"]).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let token = created["token"].as_str().unwrap().to_string();
+
+    // 401 challenge header on missing/invalid bearer tokens.
+    for missing in [None, Some("cst_not-a-real-token")] {
+        let (status, headers, _) = call_bearer(&w.h.app, missing, "{}").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            headers.get(header::WWW_AUTHENTICATE).unwrap(),
+            "Bearer realm=\"castellan\""
+        );
+    }
+
+    // JSON-RPC 2025-03-26 batch: responses only for requests; notifications
+    // produce no entry; invalid entries yield Invalid Request objects.
+    let batch = json!([
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "ping"},
+        42
+    ]);
+    let (status, _, bytes) = call_bearer(&w.h.app, Some(&token), &batch.to_string()).await;
+    assert_eq!(status, StatusCode::OK);
+    let responses: Value = serde_json::from_slice(&bytes).unwrap();
+    let responses = responses.as_array().unwrap();
+    assert_eq!(responses.len(), 3, "{responses:?}");
+    assert_eq!(responses[0]["id"], 1);
+    assert_eq!(responses[0]["result"]["protocolVersion"], "2025-03-26");
+    assert_eq!(responses[1]["id"], 2);
+    assert_eq!(responses[2]["id"], Value::Null);
+    assert_eq!(responses[2]["error"]["code"], -32600);
+
+    let only_notification = json!([
+        {"jsonrpc": "2.0", "method": "notifications/initialized"}
+    ]);
+    let (status, _, bytes) =
+        call_bearer(&w.h.app, Some(&token), &only_notification.to_string()).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert!(bytes.is_empty());
+
+    let (status, _, bytes) = call_bearer(&w.h.app, Some(&token), "[]").await;
+    assert_eq!(status, StatusCode::OK);
+    let err: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(err["error"]["code"], -32600);
+
+    // Stalled body: authentication must not run until the full body arrives,
+    // so a token revoked while the client is still sending cannot be used.
+    let (status, stalled_created) =
+        create_token(&w.h, &w.admin_cookie, &w.admin_id, &["read:inventory"]).await;
+    assert_eq!(status, StatusCode::CREATED, "{stalled_created}");
+    let stalled_token = stalled_created["token"].as_str().unwrap().to_string();
+    let stalled_id = stalled_created["id"].as_str().unwrap().to_string();
+    let payload = json!({"jsonrpc":"2.0","id":9,"method":"ping"}).to_string();
+    let (first, second) = payload.split_at(payload.len() / 2);
+    let (body_tx, mut body_rx) =
+        tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(2);
+    body_tx
+        .send(Ok(axum::body::Bytes::from(first.to_string())))
+        .await
+        .unwrap();
+    let stream = futures_util::stream::poll_fn(move |cx| body_rx.poll_recv(cx));
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/mcp")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {stalled_token}"))
+        .body(Body::from_stream(stream))
+        .unwrap();
+    let app = w.h.app.clone();
+    let handle = tokio::spawn(async move { app.clone().oneshot(request).await.unwrap() });
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let last_used: Option<String> =
+        sqlx::query_scalar("SELECT last_used_at FROM api_tokens WHERE id = ?")
+            .bind(&stalled_id)
+            .fetch_one(&w.h.pool)
+            .await
+            .unwrap();
+    assert!(
+        last_used.is_none(),
+        "authentication must not run before the body is fully read"
+    );
+    sqlx::query("UPDATE api_tokens SET revoked_at = ? WHERE id = ?")
+        .bind(auth::now_iso())
+        .bind(&stalled_id)
+        .execute(&w.h.pool)
+        .await
+        .unwrap();
+    body_tx
+        .send(Ok(axum::body::Bytes::from(second.to_string())))
+        .await
+        .unwrap();
+    drop(body_tx);
+    let response = handle.await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        response.headers().get(header::WWW_AUTHENTICATE).unwrap(),
+        "Bearer realm=\"castellan\""
+    );
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(!body.is_empty());
+    let last_used: Option<String> =
+        sqlx::query_scalar("SELECT last_used_at FROM api_tokens WHERE id = ?")
+            .bind(&stalled_id)
+            .fetch_one(&w.h.pool)
+            .await
+            .unwrap();
+    assert!(last_used.is_none());
+}
+
+#[tokio::test]
+async fn mcp_dashboard_write_rechecks_live_token_in_transaction() {
+    let _env = ENV_LOCK.lock().await;
+    std::env::set_var(ENV_NAME, HA_TOKEN);
+    let w = setup_world().await;
+    let dashboards_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dashboards")
+        .fetch_one(&w.h.pool)
+        .await
+        .unwrap();
+
+    // Token valid at request entry but revoked before the locked mutation
+    // transaction starts must fail the in-transaction live check.
+    let (status, created) =
+        create_token(&w.h, &w.admin_cookie, &w.admin_id, &["write:dashboards"]).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let token = created["token"].as_str().unwrap().to_string();
+    let token_id = created["id"].as_str().unwrap().to_string();
+    let token_hash = auth::sha256_hex(&token);
+    sqlx::query("UPDATE api_tokens SET revoked_at = ? WHERE id = ?")
+        .bind(auth::now_iso())
+        .bind(&token_id)
+        .execute(&w.h.pool)
+        .await
+        .unwrap();
+    let state = AppState::new(
+        w.h.pool.clone(),
+        Config::for_tests(w.h._dir.path().join("x.db")),
+    );
+    let write_auth = castellan_core::dashboards::WriteAuth {
+        token_hash: &token_hash,
+        scope: castellan_core::api_tokens::SCOPE_WRITE_DASHBOARDS,
+        require_admin: true,
+    };
+    let err = castellan_core::dashboards::create_dashboard(
+        &state,
+        &w.admin_id,
+        castellan_core::dashboards::CreateDashboardInput {
+            site_id: w.site1.clone(),
+            name: "revoked write".to_string(),
+            html: "<p>revoked</p>".to_string(),
+            slug: None,
+            group_ids: None,
+            acknowledge_data_disclosure: false,
+        },
+        Some(&write_auth),
+    )
+    .await
+    .expect_err("revoked token must not write");
+    assert!(
+        matches!(err, castellan_core::error::AppError::Unauthorized(_)),
+        "{err:?}"
+    );
+
+    // Live owner demotion (even with token row still unrevoked) fails the
+    // admin requirement inside the transaction.
+    let (status, active) =
+        create_token(&w.h, &w.admin_cookie, &w.admin_id, &["write:dashboards"]).await;
+    assert_eq!(status, StatusCode::CREATED, "{active}");
+    let active_hash = auth::sha256_hex(active["token"].as_str().unwrap());
+    sqlx::query("UPDATE users SET is_admin = 0 WHERE id = ?")
+        .bind(&w.admin_id)
+        .execute(&w.h.pool)
+        .await
+        .unwrap();
+    let demoted_auth = castellan_core::dashboards::WriteAuth {
+        token_hash: &active_hash,
+        scope: castellan_core::api_tokens::SCOPE_WRITE_DASHBOARDS,
+        require_admin: true,
+    };
+    let err = castellan_core::dashboards::create_dashboard(
+        &state,
+        &w.admin_id,
+        castellan_core::dashboards::CreateDashboardInput {
+            site_id: w.site1.clone(),
+            name: "demoted write".to_string(),
+            html: "<p>demoted</p>".to_string(),
+            slug: None,
+            group_ids: None,
+            acknowledge_data_disclosure: false,
+        },
+        Some(&demoted_auth),
+    )
+    .await
+    .expect_err("non-admin token owner must not write");
+    assert!(
+        matches!(err, castellan_core::error::AppError::Forbidden(_)),
+        "{err:?}"
+    );
+    sqlx::query("UPDATE users SET is_admin = 1 WHERE id = ?")
+        .bind(&w.admin_id)
+        .execute(&w.h.pool)
+        .await
+        .unwrap();
+
+    // Missing scope fails even for a live admin token.
+    let (status, read_only) =
+        create_token(&w.h, &w.admin_cookie, &w.admin_id, &["read:inventory"]).await;
+    assert_eq!(status, StatusCode::CREATED, "{read_only}");
+    let read_hash = auth::sha256_hex(read_only["token"].as_str().unwrap());
+    let missing_scope = castellan_core::dashboards::WriteAuth {
+        token_hash: &read_hash,
+        scope: castellan_core::api_tokens::SCOPE_WRITE_DASHBOARDS,
+        require_admin: true,
+    };
+    let err = castellan_core::dashboards::create_dashboard(
+        &state,
+        &w.admin_id,
+        castellan_core::dashboards::CreateDashboardInput {
+            site_id: w.site1.clone(),
+            name: "scope write".to_string(),
+            html: "<p>scope</p>".to_string(),
+            slug: None,
+            group_ids: None,
+            acknowledge_data_disclosure: false,
+        },
+        Some(&missing_scope),
+    )
+    .await
+    .expect_err("read-only token must not write");
+    assert!(
+        matches!(err, castellan_core::error::AppError::Forbidden(_)),
+        "{err:?}"
+    );
+
+    let dashboards_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dashboards")
+        .fetch_one(&w.h.pool)
+        .await
+        .unwrap();
+    assert_eq!(dashboards_before, dashboards_after);
+}
+
+#[tokio::test]
+async fn group_membership_expansion_requires_disclosure_acknowledgement() {
+    let _env = ENV_LOCK.lock().await;
+    std::env::set_var(ENV_NAME, HA_TOKEN);
+    let w = setup_world().await;
+    let (zoe_id, _) = create_user(&w.h, &w.admin_cookie, "zoe").await;
+
+    let (status, _, dash) = call(
+        &w.h.app,
+        Method::POST,
+        "/api/v1/dashboards",
+        Some(&w.admin_cookie),
+        Some(json!({
+            "site_id": w.site1,
+            "name": "Group A shared board",
+            "html": "<p>shared secret</p>",
+            "group_ids": [w.group_a.clone()],
+            "acknowledge_data_disclosure": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{dash}");
+
+    // Adding to a group with shared dashboards requires explicit ack.
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::PUT,
+        &format!("/api/v1/groups/{}/members/{zoe_id}", w.group_a),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body.to_string().contains("acknowledge_data_disclosure"));
+    let member_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM group_members WHERE group_id = ? AND user_id = ?")
+            .bind(&w.group_a)
+            .bind(&zoe_id)
+            .fetch_one(&w.h.pool)
+            .await
+            .unwrap();
+    assert_eq!(member_rows, 0);
+
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::PUT,
+        &format!("/api/v1/groups/{}/members/{zoe_id}", w.group_a),
+        Some(&w.admin_cookie),
+        Some(json!({ "acknowledge_data_disclosure": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let member_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM group_members WHERE group_id = ? AND user_id = ?")
+            .bind(&w.group_a)
+            .bind(&zoe_id)
+            .fetch_one(&w.h.pool)
+            .await
+            .unwrap();
+    assert_eq!(member_rows, 1);
+
+    // Removing membership still works without an ack.
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::DELETE,
+        &format!("/api/v1/groups/{}/members/{zoe_id}", w.group_a),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    // Group B has no shared dashboards: ordinary membership management is
+    // unaffected and still works without an ack payload.
+    add_member(&w.h, &w.admin_cookie, &w.group_b, &zoe_id).await;
+    let member_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM group_members WHERE group_id = ? AND user_id = ?")
+            .bind(&w.group_b)
+            .bind(&zoe_id)
+            .fetch_one(&w.h.pool)
+            .await
+            .unwrap();
+    assert_eq!(member_rows, 1);
+}
+
+#[tokio::test]
+async fn areas_and_floors_paginate_independently() {
+    let _env = ENV_LOCK.lock().await;
+    std::env::set_var(ENV_NAME, HA_TOKEN);
+    let w = setup_world().await;
+    for i in 1..=4 {
+        sqlx::query("INSERT INTO floors (site_id, floor_id, name) VALUES (?, ?, ?)")
+            .bind(&w.site1)
+            .bind(format!("floor-{i}"))
+            .bind(format!("Floor {i}"))
+            .execute(&w.h.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO areas (site_id, area_id, name, floor_id, floor_name) VALUES (?, ?, ?, ?, ?)")
+            .bind(&w.site1)
+            .bind(format!("area-{i}"))
+            .bind(format!("Area {i}"))
+            .bind(format!("floor-{i}"))
+            .bind(format!("Floor {i}"))
+            .execute(&w.h.pool)
+            .await
+            .unwrap();
+    }
+    // 6 areas, 5 floors in site1.
+    let (status, _, page) = call(
+        &w.h.app,
+        Method::GET,
+        &format!(
+            "/api/v1/sites/{}/areas?area_limit=2&area_offset=0&floor_limit=1&floor_offset=0",
+            w.site1
+        ),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["total_areas"], 6);
+    assert_eq!(page["total_floors"], 5);
+    assert_eq!(page["areas"].as_array().unwrap().len(), 2);
+    assert_eq!(page["floors"].as_array().unwrap().len(), 1);
+    assert_eq!(page["area_limit"], 2);
+    assert_eq!(page["floor_limit"], 1);
+    assert_eq!(page["limit"], 2);
+    assert_eq!(page["has_more_areas"], true);
+    assert_eq!(page["has_more_floors"], true);
+
+    // Walking each collection with its own offset is complete and duplicate-free.
+    let mut area_ids = Vec::new();
+    let mut offset = 0;
+    loop {
+        let (status, _, page) = call(
+            &w.h.app,
+            Method::GET,
+            &format!(
+                "/api/v1/sites/{}/areas?area_limit=2&area_offset={offset}",
+                w.site1
+            ),
+            Some(&w.admin_cookie),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        for area in page["areas"].as_array().unwrap() {
+            area_ids.push(area["area_id"].as_str().unwrap().to_string());
+        }
+        if page["has_more_areas"] == false {
+            break;
+        }
+        offset += 2;
+    }
+    area_ids.sort();
+    area_ids.dedup();
+    assert_eq!(area_ids.len(), 6, "{area_ids:?}");
+
+    let mut floor_ids = Vec::new();
+    for offset in 0..5 {
+        let (status, _, page) = call(
+            &w.h.app,
+            Method::GET,
+            &format!(
+                "/api/v1/sites/{}/areas?floor_limit=1&floor_offset={offset}",
+                w.site1
+            ),
+            Some(&w.admin_cookie),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["floors"].as_array().unwrap().len(), 1);
+        floor_ids.push(page["floors"][0]["floor_id"].as_str().unwrap().to_string());
+    }
+    floor_ids.sort();
+    floor_ids.dedup();
+    assert_eq!(floor_ids.len(), 5, "{floor_ids:?}");
+
+    // Legacy shared params remain accepted.
+    let (status, _, legacy) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/areas?limit=1&offset=0", w.site1),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{legacy}");
+    assert_eq!(legacy["areas"].as_array().unwrap().len(), 1);
+    assert_eq!(legacy["floors"].as_array().unwrap().len(), 1);
+    assert_eq!(legacy["limit"], 1);
+    assert_eq!(legacy["offset"], 0);
+
+    // MCP list_areas exposes the same independent pagination.
+    let (status, created) =
+        create_token(&w.h, &w.admin_cookie, &w.admin_id, &["read:inventory"]).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let token = created["token"].as_str().unwrap().to_string();
+    let mcp_page = tool_text(
+        &mcp_tool(
+            &w.h.app,
+            &token,
+            "list_areas",
+            json!({
+                "site_id": w.site1,
+                "area_limit": 1,
+                "area_offset": 4,
+                "floor_limit": 2,
+                "floor_offset": 3
+            }),
+        )
+        .await,
+    );
+    assert_eq!(mcp_page["areas"].as_array().unwrap().len(), 1);
+    assert_eq!(mcp_page["floors"].as_array().unwrap().len(), 2);
+    assert_eq!(mcp_page["area_limit"], 1);
+    assert_eq!(mcp_page["area_offset"], 4);
+    assert_eq!(mcp_page["floor_limit"], 2);
+    assert_eq!(mcp_page["floor_offset"], 3);
+    assert_eq!(mcp_page["has_more_floors"], false);
+    assert_eq!(mcp_page["total_areas"], 6);
+    assert_eq!(mcp_page["total_floors"], 5);
+}
+
+#[tokio::test]
+async fn healthcheck_host_allowlist_and_healthz_storage_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::for_tests(dir.path().join("health.db"));
+    config.allowed_hosts = vec!["castellan.example".to_string(), "127.0.0.1".to_string()];
+    let pool = db::connect(&config.db_path).await.unwrap();
+    let app = routes::router(AppState::new(pool.clone(), config.clone()));
+
+    let probe_host = castellan_core::config::healthcheck_host(Some("castellan.example"))
+        .expect("healthcheck host");
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri("/healthz")
+        .header(header::HOST, &probe_host)
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // The old hardcoded "localhost" probe would be rejected in this config.
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri("/healthz")
+        .header(header::HOST, "localhost")
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri("/healthz")
+        .header(header::HOST, "evil.example")
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    // A closed pool / unavailable storage must fail readiness rather than
+    // reporting OK from a constant SELECT 1.
+    pool.close().await;
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri("/healthz")
+        .header(header::HOST, &probe_host)
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+#[tokio::test]
+async fn legacy_python_database_is_rejected_without_modification() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.db");
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&path)
+        .create_if_missing(true);
+    let raw = SqlitePool::connect_with(options).await.unwrap();
+    sqlx::query("CREATE TABLE users (id TEXT PRIMARY KEY, username TEXT)")
+        .execute(&raw)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO users (id, username) VALUES ('legacy-1', 'python-admin')")
+        .execute(&raw)
+        .await
+        .unwrap();
+    raw.close().await;
+
+    let err = db::connect(&path)
+        .await
+        .expect_err("legacy Python DB must be rejected");
+    let message = err.to_string();
+    assert!(
+        message.contains("legacy Python") && message.contains("distinct"),
+        "{message}"
+    );
+
+    // Existing data is preserved and no Rust migration table was created.
+    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&path);
+    let raw = SqlitePool::connect_with(options).await.unwrap();
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+        .fetch_one(&raw)
+        .await
+        .unwrap();
+    assert_eq!(rows, 1);
+    let migration_tables: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='_sqlx_migrations'",
+    )
+    .fetch_one(&raw)
+    .await
+    .unwrap();
+    assert_eq!(migration_tables, 0);
+    raw.close().await;
 }

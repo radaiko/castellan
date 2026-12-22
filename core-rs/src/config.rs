@@ -127,6 +127,22 @@ pub fn default_allowed_hosts(bind: SocketAddr) -> Vec<String> {
     hosts
 }
 
+/// Pick the Host header used by the `healthcheck` subcommand. The Host
+/// allowlist middleware rejects `localhost` when `CASTELLAN_ALLOWED_HOSTS` is
+/// configured for a reverse-proxy hostname, so the probe must present the
+/// first configured allowlist entry (or `localhost` when defaults apply).
+pub fn healthcheck_host(allowed_hosts_env: Option<&str>) -> Result<String, String> {
+    if let Some(raw) = allowed_hosts_env {
+        for item in raw.split(',') {
+            let name = item.trim();
+            if !name.is_empty() {
+                return validate_allowed_host(name);
+            }
+        }
+    }
+    Ok("localhost".to_string())
+}
+
 fn validate_allowed_host(raw: &str) -> Result<String, String> {
     let host = raw.trim().trim_end_matches('.').to_ascii_lowercase();
     if host.is_empty()
@@ -303,7 +319,25 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
-    use super::{default_allowed_hosts, validate_allowed_host, validate_token_env_name};
+    use super::{
+        default_allowed_hosts, healthcheck_host, validate_allowed_host, validate_token_env_name,
+    };
+
+    #[test]
+    fn healthcheck_host_tracks_configured_allowlist() {
+        assert_eq!(healthcheck_host(None).unwrap(), "localhost");
+        assert_eq!(healthcheck_host(Some("")).unwrap(), "localhost");
+        assert_eq!(healthcheck_host(Some(" , ")).unwrap(), "localhost");
+        assert_eq!(
+            healthcheck_host(Some(" Castellan.Example , localhost")).unwrap(),
+            "castellan.example"
+        );
+        assert_eq!(
+            healthcheck_host(Some("castellan.example:8443")).unwrap(),
+            "castellan.example:8443"
+        );
+        assert!(healthcheck_host(Some("bad\r\nhost")).is_err());
+    }
 
     #[test]
     fn allowed_hosts_defaults_and_validation() {

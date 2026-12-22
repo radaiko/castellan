@@ -1,20 +1,32 @@
 # Castellan Core container deployment (source-available, All Rights Reserved).
 #
 # The port is published on localhost only: run a TLS reverse proxy in front of
-# it (HSTS, request-rate limiting) and never expose 8080 directly.
+# it (HSTS, request-rate limiting) and never expose 8080 directly. The proxy
+# must preserve the client's original Host header; Castellan checks Host (not
+# X-Forwarded-Host) against CASTELLAN_ALLOWED_HOSTS.
 #
-# Bootstrap credentials are consumed once at first start: the server removes
-# them from its process environment and zeroizes/drops the password after use.
-# Preferred: provide the admin password as a secret file, not in the environment.
+# Runtime configuration, token allowlist and HA tokens are read from an
+# optional env file (never committed; chmod 600):
 #
 #   mkdir -p -m 700 secrets
-#   printf '%s\n' 'choose-a-long-admin-password' > secrets/castellan_admin_password
-#   chmod 644 secrets/castellan_admin_password  # dir is 0700; container uid 10001 must be able to read it
-#   export CASTELLAN_ADMIN_USERNAME=owner
-#   podman compose up -d --build     # or docker compose, or podman build + podman run
+#   cat > secrets/castellan.env <<'EOF'
+#   CASTELLAN_ALLOWED_HOSTS=castellan.example
+#   CASTELLAN_TOKEN_ENVS=HA_HOME_TOKEN,HA_HOUSE_TOKEN
+#   HA_HOME_TOKEN=...
+#   HA_HOUSE_TOKEN=...
+#   EOF
+#   chmod 600 secrets/castellan.env
+#   podman compose up -d --build     # or docker compose (Compose v2.24+ for optional env_file)
 #
-# (For plain-HTTP development on localhost only, override the cookie flag with
-#  CASTELLAN_COOKIE_SECURE=false; default is true with __Host- cookie names.)
+# Bootstrap the first admin interactively after start (password read from the
+# terminal, never placed in env or files, never logged):
+#
+#   docker compose exec castellan /usr/local/bin/castellan create-admin --username owner
+#
+# The healthcheck uses the first entry in CASTELLAN_ALLOWED_HOSTS as its Host
+# header, so a configured reverse-proxy hostname still health-checks cleanly.
+# For plain-HTTP development on localhost only, set CASTELLAN_COOKIE_SECURE=false
+# and include localhost/127.0.0.1 in CASTELLAN_ALLOWED_HOSTS.
 
 services:
   castellan:
@@ -26,14 +38,16 @@ services:
     user: "10001:10001"
     ports:
       - "127.0.0.1:8080:8080"
+    env_file:
+      # Optional so the stack starts before secrets/castellan.env exists; the
+      # file carries CASTELLAN_ALLOWED_HOSTS, CASTELLAN_TOKEN_ENVS and the
+      # allowlisted HA token variables (names referenced by site token_env).
+      - path: ./secrets/castellan.env
+        required: false
     environment:
       CASTELLAN_BIND: "0.0.0.0:8080"
       CASTELLAN_DB: "/data/castellan.db"
-      CASTELLAN_ADMIN_USERNAME: "${CASTELLAN_ADMIN_USERNAME:?set CASTELLAN_ADMIN_USERNAME}"
-      CASTELLAN_ADMIN_PASSWORD_FILE: "/run/secrets/castellan_admin_password"
       RUST_LOG: "info"
-    secrets:
-      - castellan_admin_password
     volumes:
       - castellan-data:/data
     healthcheck:
@@ -53,10 +67,6 @@ services:
     pids_limit: 100
     mem_limit: 256m
     cpus: 1.0
-
-secrets:
-  castellan_admin_password:
-    file: ./secrets/castellan_admin_password
 
 volumes:
   castellan-data: {}

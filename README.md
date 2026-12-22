@@ -48,7 +48,12 @@ curl -s localhost:8080/api/v1/sites
 curl -s -X POST localhost:8080/api/v1/sites/<site-id>/sync
 ```
 
-Open `http://127.0.0.1:8080/` for the minimal site overview.
+The commands in this quick start run the **legacy Python M0 reference core**.
+There is no product web UI/frontend in this repository: the Rust core serves no
+`/` route (`web/index.html` is a legacy Python-only page), so drive the product
+through its HTTP API, CLI (`castellan create-admin` / `serve`) and MCP endpoint
+instead. The legacy Python core and Rust core use different, incompatible
+schemas: do not point `CASTELLAN_DB` at the Python `castellan.db` (see below).
 
 CLI alternative (same SQLite store):
 
@@ -73,7 +78,13 @@ implementation; the Python M0 core above is legacy reference code.
   demoted (read-check-write in a `BEGIN IMMEDIATE` transaction, so concurrent
   admins cannot race it or overwrite each other's changes).
 - **Groups** (`/api/v1/groups`): CRUD plus `PUT/DELETE /{id}/members/{user_id}`;
-  deleting a user or group cascades membership.
+  deleting a user or group cascades membership. `PUT` on a group that currently
+  has any shared dashboard (`dashboard_group_access` rows) requires
+  `acknowledge_data_disclosure: true` in the JSON body, because adding a member
+  expands access to dashboard HTML that may contain copied privileged data;
+  without it the request is rejected (422) and no membership is written.
+  Removing members and adding to groups without shared dashboards still work
+  with no acknowledgement body.
 - **Auth routes**: `POST /api/v1/auth/login`, `POST /api/v1/auth/logout`,
   `GET /api/v1/auth/me`, `POST /api/v1/auth/password` (self change, revokes
   other sessions). Everything except login/logout/healthz needs a session; all
@@ -90,7 +101,12 @@ implementation; the Python M0 core above is legacy reference code.
   `GET/POST /api/v1/sites`, `GET/PATCH/DELETE /api/v1/sites/{id}`,
   `POST /api/v1/sites/{id}/sync`, `GET /api/v1/sites/{id}/entities`
   (`domain`, `q`, `area_id`, `limit`, `offset`),
-  `GET /api/v1/sites/{id}/areas`, `GET /api/v1/sites/{id}/devices`,
+  `GET /api/v1/sites/{id}/areas` (`area_limit`/`area_offset` and
+  `floor_limit`/`floor_offset` paginate areas and floors independently; legacy
+  `limit`/`offset` remain accepted as shared defaults, and responses carry
+  `area_limit`, `area_offset`, `floor_limit`, `floor_offset`,
+  `has_more_areas`, `has_more_floors` alongside the legacy `limit`/`offset`,
+  which mirror the area page), `GET /api/v1/sites/{id}/devices`,
   `GET/PUT /api/v1/sites/{id}/devices/{device_id}/groups`. Creating a site
   syncs it immediately; sync failures are stored in `status.error` while the
   last-known inventory stays visible. Changing a site's `url` or `token_env`
@@ -137,11 +153,13 @@ implementation; the Python M0 core above is legacy reference code.
   HTML document, not a permission-filtered view of HA data.** It can contain
   copied privileged HA data (including AI-generated content). Dashboard group
   grants are independent of device grants, and viewing a dashboard returns the
-  whole HTML body regardless of which devices the viewer can see. CSP does not
-  prevent this disclosure. Therefore sharing with any group, or changing the
-  HTML of a dashboard that is already shared, requires
-  `acknowledge_data_disclosure: true` from a trusted admin; nothing is ever
-  auto-shared. Authoring/sharing of dashboards is deliberately restricted to
+  whole HTML body regardless of which devices the viewer can see. Therefore
+  sharing with any group, changing the HTML of a dashboard that is already
+  shared, or expanding group membership of a group with shared dashboards (see
+  Groups above) requires `acknowledge_data_disclosure: true` from a trusted
+  admin; nothing is ever auto-shared. Static dashboards remain a possible
+  disclosure vector via content deliberately granted to a group, even without
+  scripts. Authoring/sharing of dashboards is deliberately restricted to
   admins until a safe per-viewer data policy exists.
   - `POST /api/v1/dashboards` body
     `{site_id, name, html, slug?, group_ids?, acknowledge_data_disclosure?}`:
@@ -158,13 +176,18 @@ implementation; the Python M0 core above is legacy reference code.
     `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`,
     `X-Frame-Options: SAMEORIGIN` (only this route overrides the default `DENY`
     so a same-origin Castellan page can embed it in an iframe) and CSP:
-    `sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'`.
-    There is deliberately no `allow-same-origin`; the sandbox isolates the HTML
-    from Castellan's origin and APIs. `connect-src 'none'` means dashboards are
-    **static** HTML: they cannot fetch Castellan/HA APIs or hold live dynamic
-    data (future live dashboards need an explicit safe data-channel design).
-    The CSP does not restrict what data is already present in the HTML and does
-    not enforce underlying device permissions on viewers.
+    `sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; child-src 'none'; object-src 'none'; navigate-to 'none'; frame-ancestors 'self'`.
+    There is deliberately no `allow-same-origin`, and **scripts are disabled
+    entirely** (no `allow-scripts`/`script-src`): even sandboxed scripts could
+    copy data present in the HTML and navigate themselves to an attacker URL to
+    exfiltrate it. The opaque-origin sandbox plus `connect-src 'none'`/form/
+    frame/object/base/navigate blocks means dashboards are **static** HTML:
+    they cannot fetch Castellan/HA APIs, navigate the frame, or hold live
+    dynamic data (future live dashboards need an explicit safe data-channel
+    design). The CSP does not restrict what data is already present in the HTML
+    and does not enforce underlying device permissions on viewers; a viewer of
+    a dashboard sees exactly the static content deliberately granted to their
+    group.
 - **Scoped API tokens** (admin-only `/api/v1/api-tokens`): tokens are random
   `cst_` + 64 hex characters; only their SHA-256 hash is stored. The plaintext is
   returned exactly once in the `POST` response and never listed or logged.
@@ -176,19 +199,37 @@ implementation; the Python M0 core above is legacy reference code.
   Tokens are revoked transactionally with self-service password change, admin
   password reset, account deactivation, reactivation and any admin-role
   promotion/demotion (sessions are also invalidated per policy), so a token
-  cannot survive those security events. Token creation for an inactive owner is
-  rejected by bearer auth, and the reactivation transition revokes such tokens.
-  MCP auth uses `Authorization: Bearer <token>`; missing/invalid/revoked tokens
-  and inactive owners get 401, and `last_used_at` is updated on successful auth.
+  cannot survive those security events. Token creation validates the owner and
+  inserts the token inside the same `BEGIN IMMEDIATE` write transaction used by
+  account changes (including password reset), so it serializes with demotion/
+  deactivation/password-reset: the owner is checked against committed state.
+  Inactive owners are rejected at creation (422, nothing inserted). MCP auth
+  uses `Authorization: Bearer <token>`; missing/invalid/revoked tokens and
+  inactive owners get 401 with `WWW-Authenticate: Bearer realm="castellan"`,
+  and `last_used_at` is updated only after the request body has been read and
+  authentication succeeds.
 - **MCP endpoint** (`POST /mcp`, JSON-RPC 2.0, stateless streamable HTTP):
   supports `initialize` (protocol `2025-03-26`), `notifications/initialized`
-  (202, no body), `ping`, `tools/list` and `tools/call`. Tool errors, scope
-  failures and validation failures return `isError: true`; malformed JSON,
-  unknown methods and unknown tools return JSON-RPC errors. Tools reuse the same
+  (202, no body), `ping`, `tools/list` and `tools/call`, plus JSON-RPC 2.0
+  batches per the 2025-03-26 transport (an array returns an array containing
+  only responses for requests, notifications are omitted, all-notification
+  batches return 202 with no body; invalid entries get `-32600`). Tool errors,
+  scope failures and validation failures return `isError: true`; malformed
+  JSON, unknown methods and unknown tools return JSON-RPC errors. Authentication
+  runs only after the full request body has been read, so a stalled upload
+  cannot hold an authorization that is revoked while it waits; reads are
+  authorized at that post-body live check, and privileged dashboard writes
+  re-check the live token, active owner, admin requirement and scope inside
+  the same `BEGIN IMMEDIATE` transaction as the mutation. Linearization: either
+  the write commits before a concurrent revocation/demotion, or the revocation
+  wins and the write is rejected; a revocation committed before the post-body
+  check rejects the whole request with 401. Tools reuse the same
   visibility/redaction/validation helpers as REST:
   - `list_sites`, `list_devices` (`site_id`), `list_entities` (`site_id`,
-    `domain/area_id/q`), `list_areas` (`site_id`) — require `read:inventory`;
-    all accept `limit`/`offset` and return paginated totals. Non-admin
+    `domain/area_id/q`), `list_areas` (`site_id`, with `area_limit`/
+    `area_offset`/`floor_limit`/`floor_offset` independent pagination plus
+    legacy `limit`/`offset`) — require `read:inventory`; all accept
+    `limit`/`offset` and return paginated totals. Non-admin
     `list_sites` uses the same reduced `{id,name,ok}` representation as REST.
   - `list_dashboards` — `read:inventory`; paginated metadata only, visible
     dashboards.
@@ -236,8 +277,19 @@ implementation; the Python M0 core above is legacy reference code.
   e.g. `castellan.example,localhost`; defaults to loopback names plus a
   concrete bind IP; set your proxy hostname explicitly), `RUST_LOG`, plus the
   allowlisted site token variables.
+- **Database & migrations (Rust vs Python)**: the Rust core uses its own
+  embedded `sqlx` migrations under `core-rs/migrations/`; the legacy Python core
+  (`core/castellan/`) uses a different, incompatible schema. **There is no
+  Python↔Rust migration or compatibility layer, and the Python core is not
+  maintained.** Rust deployments must use a **distinct** `CASTELLAN_DB` path
+  from any Python database. `db::connect` detects any non-empty SQLite file
+  with no Rust `_sqlx_migrations` history and refuses to start with a clear
+  error, leaving the existing data untouched (it never attempts a destructive or
+  half-applied migration). Back up and archive a Python DB separately; do not
+  reuse it as the Rust database.
 - **Not in this slice yet**: fine-grained allow/deny RBAC policy engine, audit
-  log, TOTP/passkeys, OIDC, Postgres, live data-bound dashboards, web UI.
+  log, TOTP/passkeys, OIDC, Postgres, live data-bound dashboards, web UI. The
+  Rust core intentionally has no root/UI route; there is no product frontend.
 - **Security hardening (post-review)**:
   - Per-username login throttle (10 failures / 15 min → HTTP 429 +
     `Retry-After`; unknown usernames tracked identically; success resets), same
@@ -250,14 +302,23 @@ implementation; the Python M0 core above is legacy reference code.
   - Security headers on every response (`Cache-Control: no-store`, `nosniff`,
     `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY` except dashboard
     HTML's same-origin `SAMEORIGIN` + `frame-ancestors 'self'`); `/healthz`
-    pings SQLite and discloses no version.
+    reads real schema tables (`users`, `_sqlx_migrations`) from SQLite rather
+    than `SELECT 1`, so a closed/detached/empty database fails readiness; it
+    performs no write probe (does not prove filesystem writability) and
+    discloses no version or row counts.
   - API tokens are revoked atomically on password change/reset, deactivation,
-    reactivation and admin-role changes; non-admin site responses are redacted
-    to `{id,name,ok}`; totals/pages are scoped and paginated with
-    snapshot-consistent counts; absent devices and connection replacements fail
-    closed rather than cascading or transferring grants; dashboard sharing
-    requires explicit admin disclosure acknowledgement; the JSON body limit
-    (6 × 1,000,000 + 64 KiB) covers JSON-escaped maximum-size HTML.
+    reactivation and admin-role changes; token creation validates owner/admin
+    and inserts in one `BEGIN IMMEDIATE` transaction (inactive owners rejected);
+    MCP authenticates after the body is read and re-checks live token/owner/
+    scope inside dashboard write transactions; non-admin site responses are
+    redacted to `{id,name,ok}`; totals/pages are scoped and paginated with
+    snapshot-consistent counts (areas/floors independently paginated); absent
+    devices and connection replacements fail
+    closed rather than cascading or transferring grants; dashboard sharing and
+    membership expansion of groups with shared dashboards require explicit
+    admin disclosure acknowledgement; dashboard scripts are disabled by CSP;
+    the JSON body limit (6 × 1,000,000 + 64 KiB) covers JSON-escaped
+    maximum-size HTML.
   - Input length caps, sessions capped at 20 per user and expired ones pruned
     on login, usernames/group names case-insensitively unique with DB-level
     CHECK constraints.
@@ -274,11 +335,42 @@ implementation; the Python M0 core above is legacy reference code.
 TLS-terminating reverse proxy on a private network. Publish the port on
 localhost only (`compose.yaml` binds `127.0.0.1:8080`), keep the `Secure` cookie
 default, and add request-rate limiting (per source IP) at the proxy — the
-in-process throttle is per-username and per-instance. The bootstrap secret is
-only for first start: after the first admin exists, remove the secret file.
-The `/data` volume holds password hashes and session hashes; keep it 0700 and
-include it in your backups accordingly. `CASTELLAN_COOKIE_SECURE=false` is for
-localhost development only.
+in-process throttle is per-username and per-instance.
+
+- **Reverse proxy Host header**: Castellan validates the `Host` header it
+  receives against `CASTELLAN_ALLOWED_HOSTS` (it deliberately does not trust
+  `X-Forwarded-Host`), and rejects `Origin` values that do not match that Host.
+  The proxy must **preserve the client's original Host header** (nginx:
+  `proxy_set_header Host $host;`; Caddy and Traefik do this by default) and you
+  must list that public hostname (and port if non-default) in
+  `CASTELLAN_ALLOWED_HOSTS` (e.g. `castellan.example` or
+  `castellan.example:8443`). A proxy that rewrites Host to `127.0.0.1:8080` or
+  `localhost` will be rejected unless that name is also allowlisted; do not
+  allowlist wildcard/attacker names. HTTP health probes and the container
+  `castellan healthcheck` use the first entry in `CASTELLAN_ALLOWED_HOSTS` as
+  their Host header, so a proxy-only allowlist still passes health checks.
+- **Bootstrap lifecycle**: no bootstrap credential is required by
+  `compose.yaml`. Start the stack, then create the first admin interactively
+  with `docker compose exec castellan /usr/local/bin/castellan create-admin
+  --username owner` (password read from the terminal, never placed in env,
+  command line, files or logs). Alternatively the binary still supports
+  one-shot `CASTELLAN_ADMIN_USERNAME` + `CASTELLAN_ADMIN_PASSWORD_FILE`
+  bootstrap (the server scrubs the variables from its environment and
+  zeroizes the password after first start); if you use that path, remove the
+  secret file once the admin exists.
+- **Secrets in Compose**: `compose.yaml` loads runtime config and HA token
+  variables from an optional, git-ignored `secrets/castellan.env` (`chmod 600`;
+  requires Compose v2.24+ for the optional `env_file` form), passing
+  `CASTELLAN_ALLOWED_HOSTS`, `CASTELLAN_TOKEN_ENVS` and the allowlisted token
+  variables (names referenced by site `token_env`) into the container. Never
+  commit this file. For plain-HTTP localhost development only, set
+  `CASTELLAN_COOKIE_SECURE=false` and include localhost in the allowlist.
+- **Storage**: the `/data` volume holds password hashes, session hashes and
+  (if used) cached inventory; keep it 0700 and include it in your backups
+  accordingly. Use a fresh Rust DB path separate from any legacy Python DB;
+  see Database & migrations above. `castellan healthcheck` backs the container
+  health check and fails when SQLite is unreachable or lacks the expected
+  schema.
 
 ```bash
 cd core-rs
@@ -287,7 +379,27 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 ```
 
-Container (podman or Docker; build context is the repo root):
+Compose (Docker Compose v2.24+ or Podman Compose with the optional `env_file`
+form), no credentials in git:
+
+```bash
+mkdir -p -m 700 secrets
+cat > secrets/castellan.env <<'EOF'
+CASTELLAN_ALLOWED_HOSTS=castellan.example
+CASTELLAN_TOKEN_ENVS=HA_HOME_TOKEN,HA_HOUSE_TOKEN
+HA_HOME_TOKEN=...
+HA_HOUSE_TOKEN=...
+EOF
+chmod 600 secrets/castellan.env
+docker compose up -d --build            # or podman compose up -d --build
+docker compose exec castellan /usr/local/bin/castellan create-admin --username owner
+# readback: health check passes, login works, no secret in logs
+docker compose ps
+curl -s -H 'Host: castellan.example' http://127.0.0.1:8080/healthz
+```
+
+For a manual container run with environment bootstrap (secret file mounted
+read-only), the equivalent is:
 
 ```bash
 podman build -t castellan-core:dev -f Dockerfile .
@@ -302,21 +414,19 @@ podman run -d --name castellan -p 127.0.0.1:8080:8080 \
   -v castellan-data:/data castellan-core:dev
 ```
 
-Or `docker compose up -d --build` / `podman compose up -d --build` with the
-secret file in `./secrets/castellan_admin_password` and
-`CASTELLAN_ADMIN_USERNAME` exported (see `compose.yaml`). For plain-HTTP
-localhost development only you may set `CASTELLAN_COOKIE_SECURE=false`. The
-`castellan healthcheck` subcommand backs the container health check and fails
-when SQLite is unreachable. SQLite lives in the `/data` volume. (Podman's
-default OCI image format ignores `HEALTHCHECK`; pass `--format docker` to
-`podman build` if you want it.)
+Remove the bootstrap secret file after the first admin exists. For plain-HTTP
+localhost development only you may set `CASTELLAN_COOKIE_SECURE=false` and
+allowlist `localhost`. The `castellan healthcheck` subcommand backs the
+container health check, sends the first `CASTELLAN_ALLOWED_HOSTS` entry as its
+Host header, and fails when SQLite is unreachable or lacks the expected schema.
+SQLite lives in the `/data` volume. (Podman's default OCI image format ignores
+`HEALTHCHECK`; pass `--format docker` to `podman build` if you want it.)
 
 ## API (Rust core; plus the legacy Python M0 routes for sites)
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/healthz` | liveness (no version disclosure) |
-| GET | `/` | minimal site overview page |
+| GET | `/healthz` | readiness: reads SQLite schema tables (no write probe, no version disclosure) |
 | GET | `/api/v1/sites` | paginated visible sites (`limit`/`offset`); non-admins get reduced `{id,name,ok}` |
 | POST | `/api/v1/sites` | add site `{name,url,token_env}` and sync it (admin) |
 | GET | `/api/v1/sites/{id}` | site + status (404 if not visible; admin sees all; non-admins reduced) |
@@ -325,7 +435,7 @@ default OCI image format ignores `HEALTHCHECK`; pass `--format docker` to
 | GET | `/api/v1/sites/{id}/devices/{device_id}/groups` | device group grants (admin) |
 | PUT | `/api/v1/sites/{id}/devices/{device_id}/groups` | replace device grants `{group_ids}` (admin; absent device only accepts `[]`) |
 | GET | `/api/v1/sites/{id}/entities` | paginated visible cached entities (`domain`, `q`, `area_id`, `limit`, `offset`) |
-| GET | `/api/v1/sites/{id}/areas` | paginated visible cached areas + floors (`limit`, `offset`) |
+| GET | `/api/v1/sites/{id}/areas` | paginated visible areas + floors (independent `area_limit`/`area_offset`, `floor_limit`/`floor_offset`; legacy `limit`/`offset` still accepted) |
 | DELETE | `/api/v1/sites/{id}` | remove site and cache (admin; cascades devices/grants) |
 | GET/POST | `/api/v1/dashboards` | paginated visible metadata / create dashboard (admin; group sharing needs ack) |
 | GET/PATCH/DELETE | `/api/v1/dashboards/{id}` | metadata / update+bump revision (admin) / delete (admin) |
@@ -387,7 +497,8 @@ curl -s -X POST localhost:8080/mcp -H "authorization: Bearer $API_TOKEN" \
 
 ```
 core-rs/          Rust core: auth, users, groups, sites, read-only HA connector, deployment
-core/castellan/   legacy Python M0 reference (not developed further)
+core/castellan/   legacy Python M0 reference (not developed further; incompatible DB schema)
+web/              legacy Python-only minimal page; no Rust/product frontend exists
 PLAN.md           product/architecture plan
 ```
 

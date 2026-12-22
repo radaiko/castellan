@@ -33,6 +33,34 @@ pub async fn connect(path: &Path) -> Result<SqlitePool, BoxError> {
         .connect_with(options)
         .await?;
 
+    // Refuse to run Rust migrations over a non-Rust/legacy database (for
+    // example the Python core's `castellan.db`). Its schema overlaps but is
+    // not migration-compatible; failing here with a clear message preserves
+    // the existing file untouched instead of attempting a destructive or
+    // half-applied migration. Rust deployments must use a distinct DB path.
+    let tables: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master \
+         WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+    )
+    .fetch_one(&pool)
+    .await?;
+    let has_migration_history: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master \
+         WHERE type = 'table' AND name = '_sqlx_migrations'",
+    )
+    .fetch_one(&pool)
+    .await?;
+    if tables > 0 && has_migration_history == 0 {
+        pool.close().await;
+        return Err(format!(
+            "database {} already contains tables but no Rust migration history; \
+             it may be a legacy Python (or foreign) database. Rust Core requires \
+             its own distinct CASTELLAN_DB file; the existing data was left untouched",
+            path.display()
+        )
+        .into());
+    }
+
     sqlx::migrate!("./migrations").run(&pool).await?;
     restrict_db_permissions(path);
     Ok(pool)

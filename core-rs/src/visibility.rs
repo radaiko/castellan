@@ -58,10 +58,42 @@ pub struct EntityPage {
 pub struct AreasPage {
     pub total_areas: i64,
     pub total_floors: i64,
+    /// Legacy shared pagination fields, kept for backwards compatibility and
+    /// equal to the area page values. New clients should use the explicit
+    /// `area_*` / `floor_*` fields below, which are paginated independently.
     pub limit: i64,
     pub offset: i64,
+    pub area_limit: i64,
+    pub area_offset: i64,
+    pub floor_limit: i64,
+    pub floor_offset: i64,
+    pub has_more_areas: bool,
+    pub has_more_floors: bool,
     pub areas: Vec<serde_json::Value>,
     pub floors: Vec<serde_json::Value>,
+}
+
+/// Resolve independent area/floor page bounds. `limit`/`offset` remain the
+/// legacy shared defaults; explicit `area_*`/`floor_*` values override them
+/// per collection so walking one collection never skips the other.
+pub fn validate_area_page_params(
+    limit: Option<i64>,
+    offset: Option<i64>,
+    area_limit: Option<i64>,
+    area_offset: Option<i64>,
+    floor_limit: Option<i64>,
+    floor_offset: Option<i64>,
+) -> Result<(i64, i64, i64, i64), AppError> {
+    let (legacy_limit, legacy_offset) = validate_page(limit, offset)?;
+    let (area_limit, area_offset) = validate_page(
+        Some(area_limit.unwrap_or(legacy_limit)),
+        Some(area_offset.unwrap_or(legacy_offset)),
+    )?;
+    let (floor_limit, floor_offset) = validate_page(
+        Some(floor_limit.unwrap_or(legacy_limit)),
+        Some(floor_offset.unwrap_or(legacy_offset)),
+    )?;
+    Ok((area_limit, area_offset, floor_limit, floor_offset))
 }
 
 #[derive(Debug, Clone)]
@@ -399,8 +431,10 @@ pub async fn list_visible_areas_page(
     state: &AppState,
     site_id: &str,
     user: &UserView,
-    limit: i64,
-    offset: i64,
+    area_limit: i64,
+    area_offset: i64,
+    floor_limit: i64,
+    floor_offset: i64,
 ) -> Result<Option<AreasPage>, AppError> {
     let mut tx = state.pool.begin().await?;
     if !site_visible_in(&mut tx, site_id, user).await? {
@@ -430,8 +464,8 @@ pub async fn list_visible_areas_page(
     .bind(site_id)
     .bind(admin)
     .bind(&user.id)
-    .bind(limit)
-    .bind(offset)
+    .bind(area_limit)
+    .bind(area_offset)
     .fetch_all(&mut *tx)
     .await?;
     let areas = area_rows
@@ -468,8 +502,8 @@ pub async fn list_visible_areas_page(
     .bind(site_id)
     .bind(admin)
     .bind(&user.id)
-    .bind(limit)
-    .bind(offset)
+    .bind(floor_limit)
+    .bind(floor_offset)
     .fetch_all(&mut *tx)
     .await?;
     let floors = floor_rows
@@ -481,13 +515,21 @@ pub async fn list_visible_areas_page(
             }))
         })
         .collect::<Result<Vec<_>, sqlx::Error>>()?;
+    let has_more_areas = area_offset.saturating_add(area_limit) < total_areas;
+    let has_more_floors = floor_offset.saturating_add(floor_limit) < total_floors;
     tx.commit().await?;
 
     Ok(Some(AreasPage {
         total_areas,
         total_floors,
-        limit,
-        offset,
+        limit: area_limit,
+        offset: area_offset,
+        area_limit,
+        area_offset,
+        floor_limit,
+        floor_offset,
+        has_more_areas,
+        has_more_floors,
         areas,
         floors,
     }))

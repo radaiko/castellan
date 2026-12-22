@@ -309,16 +309,44 @@ pub struct PageParams {
     pub offset: Option<i64>,
 }
 
+/// Areas and floors use independent pagination so offset/limit for one
+/// collection never truncates or skips the other.
+#[derive(Deserialize)]
+pub struct AreasParams {
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+    pub area_limit: Option<i64>,
+    pub area_offset: Option<i64>,
+    pub floor_limit: Option<i64>,
+    pub floor_offset: Option<i64>,
+}
+
 pub async fn list_areas(
     State(state): State<AppState>,
     current: CurrentUser,
     Path(id): Path<String>,
-    Query(params): Query<PageParams>,
+    Query(params): Query<AreasParams>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let (limit, offset) = visibility::validate_page(params.limit, params.offset)?;
-    let page = visibility::list_visible_areas_page(&state, &id, &current.user, limit, offset)
-        .await?
-        .ok_or_else(|| AppError::NotFound("site not found".to_string()))?;
+    let (area_limit, area_offset, floor_limit, floor_offset) =
+        visibility::validate_area_page_params(
+            params.limit,
+            params.offset,
+            params.area_limit,
+            params.area_offset,
+            params.floor_limit,
+            params.floor_offset,
+        )?;
+    let page = visibility::list_visible_areas_page(
+        &state,
+        &id,
+        &current.user,
+        area_limit,
+        area_offset,
+        floor_limit,
+        floor_offset,
+    )
+    .await?
+    .ok_or_else(|| AppError::NotFound("site not found".to_string()))?;
     Ok(Json(
         serde_json::to_value(page).unwrap_or(serde_json::Value::Null),
     ))

@@ -7,22 +7,46 @@
 
 use axum::body::Bytes;
 use axum::extract::State;
+use axum::http::header::{HeaderMap, HeaderValue, WWW_AUTHENTICATE};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
 use sqlx::Row;
 
-use crate::api_tokens::{ApiTokenAuth, SCOPE_READ_INVENTORY, SCOPE_WRITE_DASHBOARDS};
-use crate::dashboards::{self, CreateDashboardInput, UpdateDashboardInput};
+use crate::api_tokens::{self, ApiTokenAuth, SCOPE_READ_INVENTORY, SCOPE_WRITE_DASHBOARDS};
+use crate::dashboards::{self, CreateDashboardInput, UpdateDashboardInput, WriteAuth};
 use crate::error::AppError;
 use crate::state::AppState;
 use crate::visibility;
 
 const PROTOCOL_VERSION: &str = "2025-03-26";
 
+enum CallFailure {
+    Tool(String),
+    Auth(AppError),
+}
+
+impl From<String> for CallFailure {
+    fn from(message: String) -> Self {
+        CallFailure::Tool(message)
+    }
+}
+
 fn ok_json(value: Value) -> Response {
     (StatusCode::OK, Json(value)).into_response()
+}
+
+fn mcp_auth_response(err: AppError) -> Response {
+    let status = err.status_and_code().0;
+    let mut response = err.into_response();
+    if status == StatusCode::UNAUTHORIZED {
+        response.headers_mut().insert(
+            WWW_AUTHENTICATE,
+            HeaderValue::from_static("Bearer realm=\"castellan\""),
+        );
+    }
+    response
 }
 
 fn rpc_error(id: Value, code: i64, message: &str) -> Response {
@@ -171,13 +195,17 @@ fn tools_definition() -> Value {
         },
         {
             "name": "list_areas",
-            "description": "List areas and floors visible to the token owner for a site (requires read:inventory).",
+            "description": "List areas and floors visible to the token owner for a site (requires read:inventory). Areas and floors are paginated independently via area_limit/area_offset and floor_limit/floor_offset; legacy limit/offset only set defaults for both.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "site_id": { "type": "string" },
                     "limit": { "type": "integer" },
-                    "offset": { "type": "integer" }
+                    "offset": { "type": "integer" },
+                    "area_limit": { "type": "integer" },
+                    "area_offset": { "type": "integer" },
+                    "floor_limit": { "type": "integer" },
+                    "floor_offset": { "type": "integer" }
                 },
                 "required": ["site_id"],
                 "additionalProperties": false
@@ -254,7 +282,7 @@ async fn call_tool(
     auth: &ApiTokenAuth,
     name: &str,
     args: &Value,
-) -> Result<Value, String> {
+) -> Result<Value, CallFailure> {
     match name {
         "list_sites" => {
             require_scope(auth, SCOPE_READ_INVENTORY)?;
@@ -326,13 +354,32 @@ async fn call_tool(
             let site_id = required_string(args, "site_id")?;
             let limit = optional_i64(args, "limit")?;
             let offset = optional_i64(args, "offset")?;
-            let (limit, offset) =
-                visibility::validate_page(limit, offset).map_err(app_error_message)?;
-            let page =
-                visibility::list_visible_areas_page(state, &site_id, &auth.user, limit, offset)
-                    .await
-                    .map_err(app_error_message)?
-                    .ok_or_else(|| "site not found".to_string())?;
+            let area_limit = optional_i64(args, "area_limit")?;
+            let area_offset = optional_i64(args, "area_offset")?;
+            let floor_limit = optional_i64(args, "floor_limit")?;
+            let floor_offset = optional_i64(args, "floor_offset")?;
+            let (area_limit, area_offset, floor_limit, floor_offset) =
+                visibility::validate_area_page_params(
+                    limit,
+                    offset,
+                    area_limit,
+                    area_offset,
+                    floor_limit,
+                    floor_offset,
+                )
+                .map_err(app_error_message)?;
+            let page = visibility::list_visible_areas_page(
+                state,
+                &site_id,
+                &auth.user,
+                area_limit,
+                area_offset,
+                floor_limit,
+                floor_offset,
+            )
+            .await
+            .map_err(app_error_message)?
+            .ok_or_else(|| "site not found".to_string())?;
             Ok(tool_success(
                 serde_json::to_value(page).unwrap_or(Value::Null),
             ))
@@ -409,6 +456,11 @@ async fn call_tool(
             let slug = optional_string(args, "slug")?;
             let group_ids = optional_group_ids(args)?;
             let acknowledge_data_disclosure = optional_bool(args, "acknowledge_data_disclosure")?;
+            let write_auth = WriteAuth {
+                token_hash: &auth.token_hash,
+                scope: SCOPE_WRITE_DASHBOARDS,
+                require_admin: true,
+            };
             let view = dashboards::create_dashboard(
                 state,
                 &auth.user.id,
@@ -420,9 +472,10 @@ async fn call_tool(
                     group_ids,
                     acknowledge_data_disclosure,
                 },
+                Some(&write_auth),
             )
             .await
-            .map_err(app_error_message)?;
+            .map_err(map_dashboard_write_error)?;
             Ok(tool_success(
                 serde_json::to_value(view).unwrap_or(Value::Null),
             ))
@@ -434,6 +487,11 @@ async fn call_tool(
             let html = optional_string(args, "html")?;
             let group_ids = optional_group_ids(args)?;
             let acknowledge_data_disclosure = optional_bool(args, "acknowledge_data_disclosure")?;
+            let write_auth = WriteAuth {
+                token_hash: &auth.token_hash,
+                scope: SCOPE_WRITE_DASHBOARDS,
+                require_admin: true,
+            };
             let view = dashboards::update_dashboard(
                 state,
                 &id,
@@ -444,14 +502,22 @@ async fn call_tool(
                     group_ids,
                     acknowledge_data_disclosure,
                 },
+                Some(&write_auth),
             )
             .await
-            .map_err(app_error_message)?;
+            .map_err(map_dashboard_write_error)?;
             Ok(tool_success(
                 serde_json::to_value(view).unwrap_or(Value::Null),
             ))
         }
-        _ => Err(format!("unknown tool: {name}")),
+        _ => Err(format!("unknown tool: {name}").into()),
+    }
+}
+
+fn map_dashboard_write_error(err: AppError) -> CallFailure {
+    match err {
+        AppError::Unauthorized(_) | AppError::Forbidden(_) => CallFailure::Auth(err),
+        other => CallFailure::Tool(app_error_message(other)),
     }
 }
 
@@ -466,35 +532,45 @@ const TOOL_NAMES: [&str; 8] = [
     "update_dashboard",
 ];
 
-pub async fn mcp_endpoint(
-    State(state): State<AppState>,
-    auth: ApiTokenAuth,
-    body: Bytes,
-) -> Response {
-    let request: Value = match serde_json::from_slice(&body) {
-        Ok(value) => value,
-        Err(_) => return rpc_error(Value::Null, -32700, "Parse error"),
-    };
+fn rpc_error_value(id: Value, code: i64, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": message }
+    })
+}
+
+/// Process one JSON-RPC message. Returns `Ok(None)` for notifications/responses
+/// that must not produce a body (HTTP 202 when nothing else is in the batch).
+async fn process_message(
+    state: &AppState,
+    auth: &ApiTokenAuth,
+    request: &Value,
+) -> Result<Option<Value>, CallFailure> {
     let Some(object) = request.as_object() else {
-        return rpc_error(Value::Null, -32600, "Invalid Request");
+        return Ok(Some(rpc_error_value(
+            Value::Null,
+            -32600,
+            "Invalid Request",
+        )));
     };
     let id = request.get("id").cloned().unwrap_or(Value::Null);
     let has_id = object.contains_key("id");
     if request.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        return rpc_error(id, -32600, "Invalid Request");
+        return Ok(Some(rpc_error_value(id, -32600, "Invalid Request")));
     }
     let Some(method) = request.get("method").and_then(Value::as_str) else {
-        return rpc_error(id, -32600, "Invalid Request");
+        return Ok(Some(rpc_error_value(id, -32600, "Invalid Request")));
     };
     if method == "notifications/initialized" {
-        return StatusCode::ACCEPTED.into_response();
+        return Ok(None);
     }
     if !has_id {
-        return StatusCode::ACCEPTED.into_response();
+        return Ok(None);
     }
 
     match method {
-        "initialize" => ok_json(json!({
+        "initialize" => Ok(Some(json!({
             "jsonrpc": "2.0",
             "id": id,
             "result": {
@@ -505,43 +581,112 @@ pub async fn mcp_endpoint(
                     "version": crate::VERSION
                 }
             }
-        })),
-        "ping" => ok_json(json!({
+        }))),
+        "ping" => Ok(Some(json!({
             "jsonrpc": "2.0",
             "id": id,
             "result": {}
-        })),
-        "tools/list" => ok_json(json!({
+        }))),
+        "tools/list" => Ok(Some(json!({
             "jsonrpc": "2.0",
             "id": id,
             "result": { "tools": tools_definition() }
-        })),
+        }))),
         "tools/call" => {
             let Some(params) = request.get("params").and_then(Value::as_object) else {
-                return rpc_error(id, -32602, "Invalid params");
+                return Ok(Some(rpc_error_value(id, -32602, "Invalid params")));
             };
             let Some(name) = params.get("name").and_then(Value::as_str) else {
-                return rpc_error(id, -32602, "Invalid params");
+                return Ok(Some(rpc_error_value(id, -32602, "Invalid params")));
             };
             if !TOOL_NAMES.contains(&name) {
-                return rpc_error(id, -32602, &format!("Unknown tool: {name}"));
+                return Ok(Some(rpc_error_value(
+                    id,
+                    -32602,
+                    &format!("Unknown tool: {name}"),
+                )));
             }
             let empty = serde_json::Map::new();
             let args_value = match params.get("arguments") {
                 None | Some(Value::Null) => Value::Object(empty),
                 Some(Value::Object(map)) => Value::Object(map.clone()),
-                Some(_) => return rpc_error(id, -32602, "Invalid params"),
+                Some(_) => return Ok(Some(rpc_error_value(id, -32602, "Invalid params"))),
             };
-            let result = match call_tool(&state, &auth, name, &args_value).await {
+            let result = match call_tool(state, auth, name, &args_value).await {
                 Ok(value) => value,
-                Err(message) => tool_error(&message),
+                Err(CallFailure::Tool(message)) => tool_error(&message),
+                Err(CallFailure::Auth(err)) => return Err(CallFailure::Auth(err)),
             };
-            ok_json(json!({
+            Ok(Some(json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": result
-            }))
+            })))
         }
-        _ => rpc_error(id, -32601, "Method not found"),
+        _ => Ok(Some(rpc_error_value(id, -32601, "Method not found"))),
+    }
+}
+
+/// Stateless streamable-HTTP MCP endpoint.
+///
+/// Linearization: the request body is fully collected before bearer-token
+/// authentication runs (`body: Bytes` extractor), so a client stalls uploads
+/// cannot reserve authorization that is later revoked/demoted; the live token
+/// and owner state are read after the body arrives. Reads/tools are then
+/// authorized at this post-body check (a revocation committed before the check
+/// rejects the request; one committed after it is ordered after the request).
+/// Privileged dashboard writes re-run the same live token/owner/scope check
+/// inside their BEGIN IMMEDIATE mutation transaction, so they linearize with
+/// revocation/demotion: either the write commits before the revocation or the
+/// revocation wins and the write is rejected.
+pub async fn mcp_endpoint(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let token_hash = match api_tokens::bearer_token_hash(&headers) {
+        Ok(hash) => hash,
+        Err(err) => return mcp_auth_response(err),
+    };
+    let auth = match api_tokens::authenticate_bearer(&state.pool, &token_hash).await {
+        Ok(auth) => auth,
+        Err(err) => return mcp_auth_response(err),
+    };
+    let request: Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(_) => return rpc_error(Value::Null, -32700, "Parse error"),
+    };
+    match request {
+        Value::Array(items) => {
+            if items.is_empty() {
+                return rpc_error(Value::Null, -32600, "Invalid Request");
+            }
+            let mut responses = Vec::new();
+            for item in &items {
+                match process_message(&state, &auth, item).await {
+                    Ok(Some(response)) => responses.push(response),
+                    Ok(None) => {}
+                    Err(CallFailure::Auth(err)) => return mcp_auth_response(err),
+                    Err(CallFailure::Tool(message)) => {
+                        responses.push(rpc_error_value(
+                            item.get("id").cloned().unwrap_or(Value::Null),
+                            -32603,
+                            &message,
+                        ));
+                    }
+                }
+            }
+            if responses.is_empty() {
+                StatusCode::ACCEPTED.into_response()
+            } else {
+                ok_json(Value::Array(responses))
+            }
+        }
+        other => match process_message(&state, &auth, &other).await {
+            Ok(Some(response)) => ok_json(response),
+            Ok(None) => StatusCode::ACCEPTED.into_response(),
+            Err(CallFailure::Auth(err)) => mcp_auth_response(err),
+            Err(CallFailure::Tool(message)) => rpc_error(Value::Null, -32603, &message),
+        },
     }
 }

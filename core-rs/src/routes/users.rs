@@ -315,12 +315,16 @@ pub async fn admin_set_password(
     // Password reset, session invalidation and API-token revocation are one
     // transaction: a token issued before the reset cannot survive it.
     let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
-    sqlx::query("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
+    let updated = sqlx::query("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
         .bind(&hash)
         .bind(auth::now_iso())
         .bind(&id)
         .execute(&mut *tx)
         .await?;
+    if updated.rows_affected() == 0 {
+        tx.rollback().await?;
+        return Err(AppError::NotFound("user not found".to_string()));
+    }
     let keep = if id == admin.0.user.id {
         Some(admin.0.token_hash.as_str())
     } else {

@@ -70,30 +70,47 @@ pub async fn create_token(
     let name = api_tokens::validate_token_name(&req.name)?;
     let scopes = api_tokens::validate_scopes(&req.scopes)?;
 
-    let row = sqlx::query("SELECT is_admin FROM users WHERE id = ?")
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = auth::now_iso();
+    let token = api_tokens::generate_api_token();
+    let token_hash = auth::sha256_hex(&token);
+
+    // Owner validation and token insertion share one BEGIN IMMEDIATE write
+    // transaction, which is the same serialization point used by user
+    // demotion/deactivation and password resets. Either the token is inserted
+    // before those account changes (and their revocation then covers it), or
+    // it is created after them against the new owner state.
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    let row = sqlx::query("SELECT is_admin, is_active FROM users WHERE id = ?")
         .bind(&req.user_id)
-        .fetch_optional(&state.pool)
+        .fetch_optional(&mut *tx)
         .await?;
     let Some(row) = row else {
+        tx.rollback().await?;
         return Err(AppError::Unprocessable(
             "user_id does not reference an existing user".to_string(),
         ));
     };
     let owner_is_admin: i64 = row.try_get("is_admin")?;
+    let owner_is_active: i64 = row.try_get("is_active")?;
+    if owner_is_active == 0 {
+        tx.rollback().await?;
+        return Err(AppError::Unprocessable(
+            "user_id references an inactive user; reactivate the user before issuing tokens"
+                .to_string(),
+        ));
+    }
     if scopes
         .iter()
         .any(|s| s == api_tokens::SCOPE_WRITE_DASHBOARDS)
         && owner_is_admin == 0
     {
+        tx.rollback().await?;
         return Err(AppError::Unprocessable(
             "write:dashboards requires an admin token owner".to_string(),
         ));
     }
 
-    let id = uuid::Uuid::new_v4().to_string();
-    let now = auth::now_iso();
-    let token = api_tokens::generate_api_token();
-    let token_hash = auth::sha256_hex(&token);
     sqlx::query(
         "INSERT INTO api_tokens (id, user_id, name, token_hash, scopes, created_at) \
          VALUES (?, ?, ?, ?, ?, ?)",
@@ -104,8 +121,9 @@ pub async fn create_token(
     .bind(&token_hash)
     .bind(api_tokens::encode_scopes(&scopes))
     .bind(&now)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
 
     Ok((
         StatusCode::CREATED,

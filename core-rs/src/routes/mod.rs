@@ -223,11 +223,19 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// Liveness/readiness: also touches the database so a detached or read-only
-/// volume turns the container unhealthy instead of silently reporting OK.
-/// Deliberately exposes no version/build information.
+/// Liveness/readiness: reads real schema/table data from the SQLite file so a
+/// missing, corrupt or detached database fails readiness, unlike `SELECT 1`.
+/// This does not perform a write probe (to avoid harmful/noisy writes), so it
+/// proves the database is present, readable and at the expected schema — not
+/// that the filesystem is currently writable. Deliberately discloses no
+/// version/build or row-count information.
 async fn healthz(State(state): State<AppState>) -> Result<Json<Value>, AppError> {
-    sqlx::query_scalar::<_, i64>("SELECT 1")
+    // Requires the `users` table (proves the schema exists and a real file
+    // page is readable) and the sqlx migration history table.
+    sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM users")
+        .fetch_one(&state.pool)
+        .await?;
+    sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM _sqlx_migrations")
         .fetch_one(&state.pool)
         .await?;
     Ok(Json(json!({ "ok": true })))

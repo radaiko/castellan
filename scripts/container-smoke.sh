@@ -38,6 +38,8 @@ trap cleanup EXIT
   -e CASTELLAN_ADMIN_USERNAME=owner \
   -e CASTELLAN_ADMIN_PASSWORD_FILE=/run/secrets/admin_pw \
   -e CASTELLAN_COOKIE_SECURE=false \
+  -e CASTELLAN_ALLOWED_HOSTS=castellan.example,127.0.0.1 \
+  -e CASTELLAN_TOKEN_ENVS=HA_SMOKE_TOKEN \
   -v "$PWFILE":/run/secrets/admin_pw:ro \
   "$IMAGE" >/dev/null
 
@@ -52,6 +54,11 @@ if echo "$health" | grep -q '"version"'; then
   echo "FAIL: /healthz discloses a version" >&2
   exit 1
 fi
+# Configured reverse-proxy Host is accepted; unknown Host is rejected; the
+# healthcheck subcommand probes with the first allowed host.
+curl -fsS -H 'Host: castellan.example' "$BASE/healthz" | grep -q '"ok":true'
+status=$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: evil.example' "$BASE/healthz")
+[ "$status" = "403" ]
 "$ENGINE" exec "$NAME" /usr/local/bin/castellan healthcheck
 
 status=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/v1/users")

@@ -292,32 +292,68 @@ async fn ensure_group_exists(state: &AppState, id: &str) -> Result<(), AppError>
     get_group_or_404(state, id).await.map(|_| ())
 }
 
-async fn ensure_user_exists(state: &AppState, id: &str) -> Result<(), AppError> {
-    let row = sqlx::query("SELECT id FROM users WHERE id = ?")
-        .bind(id)
-        .fetch_optional(&state.pool)
-        .await?;
-    match row {
-        Some(_) => Ok(()),
-        None => Err(AppError::NotFound("user not found".to_string())),
-    }
+#[derive(Deserialize, Default)]
+pub struct AddMemberRequest {
+    #[serde(default)]
+    pub acknowledge_data_disclosure: bool,
 }
+
+const MEMBER_DISCLOSURE_HINT: &str = "this group has shared dashboards whose HTML can contain \
+    copied privileged data not visible through device permissions; adding a member requires \
+    acknowledge_data_disclosure=true confirming the shared dashboard content may be disclosed";
 
 pub async fn add_member(
     State(state): State<AppState>,
     _admin: AdminUser,
     Path((group_id, user_id)): Path<(String, String)>,
+    body: Option<Json<AddMemberRequest>>,
 ) -> Result<StatusCode, AppError> {
-    ensure_group_exists(&state, &group_id).await?;
-    ensure_user_exists(&state, &user_id).await?;
+    let acknowledge = body.is_some_and(|Json(req)| req.acknowledge_data_disclosure);
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    let group_exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM groups WHERE id = ?")
+        .bind(&group_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if group_exists.is_none() {
+        tx.rollback().await?;
+        return Err(AppError::NotFound("group not found".to_string()));
+    }
+    let user_exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM users WHERE id = ?")
+        .bind(&user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if user_exists.is_none() {
+        tx.rollback().await?;
+        return Err(AppError::NotFound("user not found".to_string()));
+    }
+    let already_member: Option<i64> =
+        sqlx::query_scalar("SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?")
+            .bind(&group_id)
+            .bind(&user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if already_member.is_some() {
+        tx.commit().await?;
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    let shared_dashboards: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM dashboard_group_access WHERE group_id = ?")
+            .bind(&group_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if shared_dashboards > 0 && !acknowledge {
+        tx.rollback().await?;
+        return Err(AppError::Unprocessable(MEMBER_DISCLOSURE_HINT.to_string()));
+    }
     sqlx::query(
         "INSERT OR IGNORE INTO group_members (group_id, user_id, added_at) VALUES (?, ?, ?)",
     )
     .bind(&group_id)
     .bind(&user_id)
     .bind(auth::now_iso())
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

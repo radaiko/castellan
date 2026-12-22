@@ -22,7 +22,15 @@ use crate::error::AppError;
 use crate::state::AppState;
 use crate::visibility;
 
-pub const DASHBOARD_CSP: &str = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
+/// Scripts are disabled entirely for now: even "sandboxed" scripts can copy
+/// dashboard content and navigate themselves to an attacker URL to exfiltrate
+/// it. `sandbox` without `allow-scripts`/`allow-same-origin` gives the document
+/// an opaque origin with no script execution; the remaining directives block
+/// every network fetch, form, frame, object and base-URL escape. `navigate-to`
+/// is honoured where supported as extra protection against meta-refresh/link
+/// navigation of the frame itself (which is otherwise a deliberate-content
+/// disclosure surface, not a script escape hatch).
+pub const DASHBOARD_CSP: &str = "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; child-src 'none'; object-src 'none'; navigate-to 'none'; frame-ancestors 'self'";
 
 #[derive(Deserialize)]
 pub struct CreateDashboardRequest {
@@ -51,6 +59,7 @@ pub async fn create_dashboard(
             group_ids: req.group_ids,
             acknowledge_data_disclosure: req.acknowledge_data_disclosure,
         },
+        None,
     )
     .await?;
     Ok((StatusCode::CREATED, Json(view)))
@@ -114,6 +123,7 @@ pub async fn update_dashboard(
             group_ids: req.group_ids,
             acknowledge_data_disclosure: req.acknowledge_data_disclosure,
         },
+        None,
     )
     .await?;
     Ok(Json(view))

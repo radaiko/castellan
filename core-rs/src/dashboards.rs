@@ -52,6 +52,39 @@ pub struct UpdateDashboardInput {
     pub acknowledge_data_disclosure: bool,
 }
 
+/// Live API-token requirement enforced *inside* a dashboard write transaction.
+/// `None` is the trusted session-authenticated REST path (already checked by
+/// the route extractor). MCP writes pass `Some`, so token revocation, owner
+/// deactivation/demotion and scope removal are re-read under the same
+/// BEGIN IMMEDIATE transaction as the mutation.
+pub struct WriteAuth<'a> {
+    pub token_hash: &'a str,
+    pub scope: &'a str,
+    pub require_admin: bool,
+}
+
+async fn authorize_write_in_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    write_auth: Option<&WriteAuth<'_>>,
+) -> Result<(), AppError> {
+    let Some(req) = write_auth else {
+        return Ok(());
+    };
+    let live = crate::api_tokens::verify_token_in_tx(&mut *tx, req.token_hash).await?;
+    if req.require_admin && !live.user.is_admin {
+        return Err(AppError::Forbidden(
+            "admin token owner required for write:dashboards".to_string(),
+        ));
+    }
+    if !live.has_scope(req.scope) {
+        return Err(AppError::Forbidden(format!(
+            "missing required scope: {}",
+            req.scope
+        )));
+    }
+    Ok(())
+}
+
 fn validate_name(raw: &str) -> Result<String, AppError> {
     let name = raw.trim();
     if name.is_empty() || name.chars().count() > 80 || name.chars().any(|c| c.is_control()) {
@@ -273,6 +306,7 @@ pub async fn create_dashboard(
     state: &AppState,
     created_by_user_id: &str,
     input: CreateDashboardInput,
+    write_auth: Option<&WriteAuth<'_>>,
 ) -> Result<DashboardView, AppError> {
     let name = validate_name(&input.name)?;
     let html = input.html;
@@ -302,6 +336,10 @@ pub async fn create_dashboard(
     let now = crate::auth::now_iso();
 
     let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    if let Err(err) = authorize_write_in_tx(&mut tx, write_auth).await {
+        tx.rollback().await?;
+        return Err(err);
+    }
     let group_ids = match validate_group_ids_in(&mut tx, &group_ids).await {
         Ok(ids) => ids,
         Err(err) => {
@@ -362,8 +400,13 @@ pub async fn update_dashboard(
     state: &AppState,
     id: &str,
     input: UpdateDashboardInput,
+    write_auth: Option<&WriteAuth<'_>>,
 ) -> Result<DashboardView, AppError> {
     let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    if let Err(err) = authorize_write_in_tx(&mut tx, write_auth).await {
+        tx.rollback().await?;
+        return Err(err);
+    }
     let row = sqlx::query("SELECT name, slug, html FROM dashboards WHERE id = ?")
         .bind(id)
         .fetch_optional(&mut *tx)
