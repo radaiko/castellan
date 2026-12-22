@@ -61,7 +61,58 @@ python -m castellan.cli sync
 python -m castellan.cli sites
 ```
 
-## API (M0)
+## Rust core (`core-rs/`) — identity slice
+
+The new core is a Rust service (axum + sqlx/SQLite). This first slice owns
+local accounts, login sessions and group management; the Python M0 core above is
+still present and untouched.
+
+- **Login**: username + password (Argon2id), server-side sessions stored as
+  SHA-256 hashes, `castellan_session` cookie (`HttpOnly; SameSite=Strict;
+  Secure` by default — set `CASTELLAN_COOKIE_SECURE=false` for local plain HTTP).
+- **Users** (`/api/v1/users`): create, list/search, get, patch (display name,
+  admin flag, active flag), delete, admin password reset. Guards: no
+  self-delete, no self-deactivate, the last active admin cannot be removed or
+  demoted.
+- **Groups** (`/api/v1/groups`): CRUD plus `PUT/DELETE /{id}/members/{user_id}`;
+  deleting a user or group cascades membership.
+- **Auth routes**: `POST /api/v1/auth/login`, `POST /api/v1/auth/logout`,
+  `GET /api/v1/auth/me`, `POST /api/v1/auth/password` (self change, revokes
+  other sessions). Everything except login/logout/healthz needs a session; all
+  `/users` and `/groups` routes need the admin flag (403 otherwise).
+- **First admin**: set `CASTELLAN_ADMIN_USERNAME` + `CASTELLAN_ADMIN_PASSWORD`
+  (used only while the users table is empty), or run
+  `castellan create-admin --username NAME` which reads the password from the
+  terminal/stdin. Passwords are never accepted on the command line or logged.
+- **Config env**: `CASTELLAN_BIND` (default `0.0.0.0:8080`), `CASTELLAN_DB`
+  (default `castellan.db`), `CASTELLAN_SESSION_TTL_HOURS` (168),
+  `CASTELLAN_COOKIE_SECURE` (true), `RUST_LOG`.
+- **Not in this slice yet**: roles with allow/deny grants (RBAC policy engine),
+  TOTP/passkeys, OIDC, audit log, rate limiting, Postgres, web UI.
+
+```bash
+cd core-rs
+cargo test          # unit + HTTP integration tests (temp SQLite)
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+```
+
+Container (podman or Docker; build context is the repo root):
+
+```bash
+podman build -t castellan-core:dev -f Dockerfile .
+podman run -d --name castellan -p 8080:8080 \
+  -e CASTELLAN_ADMIN_USERNAME=owner -e CASTELLAN_COOKIE_SECURE=false \
+  --env-file ./castellan.env -v castellan-data:/data castellan-core:dev
+```
+
+Or `docker compose up -d --build` with `CASTELLAN_ADMIN_USERNAME` /
+`CASTELLAN_ADMIN_PASSWORD` exported in your shell (see `compose.yaml`). The
+`castellan healthcheck` subcommand backs the container health check. SQLite
+lives in the `/data` volume. (Podman's default OCI image format ignores
+`HEALTHCHECK`; pass `--format docker` to `podman build` if you want it.)
+
+## API (M0, Python core)
 
 | Method | Path | Purpose |
 |---|---|---|

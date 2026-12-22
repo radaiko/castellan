@@ -165,7 +165,7 @@ All IDs are UUIDs; HA identifiers (entity_id, device_id, area_id, config_entry_i
 ## Open decisions
 
 1. ~~Licence~~ — decided: all-rights-reserved review-only notice, public GitHub repo (not open source).
-2. Backend language: Python/FastAPI vs Go single-binary.
+2. ~~Backend language: Python/FastAPI vs Go single-binary~~ — decided: Rust (axum + sqlx; SQLite for single-site, Postgres later) in `core-rs/`. The Python M0 core remains for now and is to be ported/retired.
 3. Connector first: agentless only, or start directly with HA custom integration + add-on?
 4. Is Core single-fleet self-hosted only, or multi-tenant SaaS capable from day one?
 5. How much HA custom-card compatibility is worth the sandbox/security work?

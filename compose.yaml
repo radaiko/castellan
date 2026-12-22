@@ -1,0 +1,39 @@
+# Castellan Core container deployment (source-available, All Rights Reserved).
+# Provide bootstrap credentials via environment or an --env-file; they are only
+# used while the users table is empty and are never stored in plaintext.
+#
+#   export CASTELLAN_ADMIN_USERNAME=owner
+#   read -rs CASTELLAN_ADMIN_PASSWORD && export CASTELLAN_ADMIN_PASSWORD
+#   docker compose up -d --build   # or: podman-compose / podman build + podman run
+
+services:
+  castellan:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: castellan-core:dev
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      CASTELLAN_BIND: "0.0.0.0:8080"
+      CASTELLAN_DB: "/data/castellan.db"
+      # Local plain-HTTP demo only. Cookies are Secure by default; set this to
+      # "true" (or remove it) when serving behind TLS.
+      CASTELLAN_COOKIE_SECURE: "false"
+      CASTELLAN_ADMIN_USERNAME: "${CASTELLAN_ADMIN_USERNAME:?set CASTELLAN_ADMIN_USERNAME}"
+      CASTELLAN_ADMIN_PASSWORD: "${CASTELLAN_ADMIN_PASSWORD:?set CASTELLAN_ADMIN_PASSWORD}"
+      RUST_LOG: "info"
+    volumes:
+      - castellan-data:/data
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/castellan", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      start_period: 5s
+      retries: 3
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  castellan-data:

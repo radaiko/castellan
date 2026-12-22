@@ -6,3 +6,4 @@ castellan.db
 *.db-wal
 *.db-shm
 .pytest_cache/
+core-rs/target/

@@ -1,0 +1,13 @@
+//! Castellan Core — source-available, review-only, All Rights Reserved (see LICENSE).
+//!
+//! This crate is the Rust core for identity, sessions, users and groups.
+
+pub mod auth;
+pub mod config;
+pub mod db;
+pub mod error;
+pub mod models;
+pub mod routes;
+pub mod state;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

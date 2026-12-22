@@ -24,4 +24,9 @@ patches only with a copyright-assignment CLA (not yet written).
 python3 -m venv .venv && . .venv/bin/activate
 pip install -e '.[dev]'
 pytest -q
+
+cd core-rs
+cargo test
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
 ```
