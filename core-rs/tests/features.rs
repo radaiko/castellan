@@ -1,0 +1,1952 @@
+//! End-to-end tests for device visibility, dashboards, API tokens and MCP.
+//! Source-available, All Rights Reserved (see LICENSE).
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+
+use axum::body::Body;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::State;
+use axum::http::header::{self, HeaderMap};
+use axum::http::{Method, Request, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::Router;
+use castellan_core::{auth, config::Config, db, routes, state::AppState};
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use sqlx::SqlitePool;
+use tempfile::TempDir;
+use tower::ServiceExt;
+
+const ADMIN_USER: &str = "owner";
+const ADMIN_PASSWORD: &str = "correct horse battery staple";
+const USER_PASSWORD: &str = "another long password 42";
+const HA_TOKEN: &str = "test-ha-token-77a1";
+const ENV_NAME: &str = "TEST_FEATURE_HA_TOKEN";
+
+// --- mock Home Assistant ---------------------------------------------------
+
+struct MockHa {
+    token: String,
+    invalid_device: bool,
+}
+
+fn text_response(message: Value) -> Message {
+    Message::Text(message.to_string().into())
+}
+
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    State(mock): State<Arc<Mutex<MockHa>>>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_ws(socket, mock))
+}
+
+async fn handle_ws(mut socket: WebSocket, mock: Arc<Mutex<MockHa>>) {
+    let token = { mock.lock().unwrap().token.clone() };
+    if socket
+        .send(text_response(json!({ "type": "auth_required" })))
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let mut authed = false;
+    while let Some(Ok(msg)) = socket.recv().await {
+        let Message::Text(text) = msg else { continue };
+        let Ok(value) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        match value.get("type").and_then(Value::as_str) {
+            Some("auth") => {
+                if value.get("access_token").and_then(Value::as_str) == Some(token.as_str()) {
+                    authed = true;
+                    if socket
+                        .send(text_response(json!({ "type": "auth_ok" })))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                } else {
+                    let _ = socket
+                        .send(text_response(json!({ "type": "auth_invalid" })))
+                        .await;
+                    return;
+                }
+            }
+            Some(cmd) if authed => {
+                let id = value.get("id").and_then(Value::as_u64).unwrap_or(0);
+                let invalid_device = mock.lock().unwrap().invalid_device;
+                let result = match cmd {
+                    "config/entity_registry/list" => json!([
+                        { "entity_id": "light.hallway", "device_id": "dev1" },
+                        { "entity_id": "sensor.temp", "device_id": "dev2" },
+                        { "entity_id": "camera.garage", "device_id": "dev3" },
+                        { "entity_id": "sensor.orphan" }
+                    ]),
+                    "config/device_registry/list" if invalid_device => json!([
+                        { "id": "", "name": "Broken" }
+                    ]),
+                    "config/device_registry/list" => json!([
+                        { "id": "dev1", "name": "Hall Lamp", "name_by_user": "Hall Lamp Custom",
+                          "manufacturer": "Acme", "model": "L1", "area_id": "hall" },
+                        { "id": "dev2", "name": "Kitchen Sensor",
+                          "manufacturer": "Beta", "model": "S2", "area_id": "kitchen" },
+                        { "id": "dev3", "name": "Garage Cam" }
+                    ]),
+                    "config/area_registry/list" => json!([
+                        { "area_id": "kitchen", "name": "Kitchen", "floor_id": "ground" },
+                        { "area_id": "hall", "name": "Hall", "floor_id": "ground" }
+                    ]),
+                    "config/floor_registry/list" => json!([
+                        { "floor_id": "ground", "name": "Ground floor" }
+                    ]),
+                    _ => json!([]),
+                };
+                let reply =
+                    json!({ "id": id, "type": "result", "success": true, "result": result });
+                if socket.send(text_response(reply)).await.is_err() {
+                    return;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn config_handler(
+    State(mock): State<Arc<Mutex<MockHa>>>,
+    headers: HeaderMap,
+) -> Response<Body> {
+    let expected = format!("Bearer {}", mock.lock().unwrap().token);
+    if headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        != Some(&expected)
+    {
+        return Response::builder()
+            .status(StatusCode::UNAUTHORIZED)
+            .body(Body::empty())
+            .unwrap();
+    }
+    let body = json!({ "version": "2026.12.2", "location_name": "Feature Home" });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+async fn states_handler(
+    State(mock): State<Arc<Mutex<MockHa>>>,
+    headers: HeaderMap,
+) -> Response<Body> {
+    let expected = format!("Bearer {}", mock.lock().unwrap().token);
+    if headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        != Some(&expected)
+    {
+        return Response::builder()
+            .status(StatusCode::UNAUTHORIZED)
+            .body(Body::empty())
+            .unwrap();
+    }
+    let body = json!([
+        { "entity_id": "light.hallway", "state": "on",
+          "attributes": { "friendly_name": "Hallway Light" }, "last_updated": "2026-12-22T10:00:00+00:00" },
+        { "entity_id": "sensor.temp", "state": "21.5",
+          "attributes": { "friendly_name": "Hall Temp" }, "last_updated": "2026-12-22T10:00:01+00:00" },
+        { "entity_id": "camera.garage", "state": "idle",
+          "attributes": { "friendly_name": "Garage Cam" }, "last_updated": "2026-12-22T10:00:02+00:00" },
+        { "entity_id": "sensor.orphan", "state": "1",
+          "attributes": { "friendly_name": "Orphan Sensor" }, "last_updated": "2026-12-22T10:00:03+00:00" }
+    ]);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+struct MockServer {
+    addr: SocketAddr,
+    mock: Arc<Mutex<MockHa>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for MockServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl MockServer {
+    fn base_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+}
+
+async fn start_mock() -> MockServer {
+    let mock = Arc::new(Mutex::new(MockHa {
+        token: HA_TOKEN.to_string(),
+        invalid_device: false,
+    }));
+    let app = Router::new()
+        .route("/api/config", get(config_handler))
+        .route("/api/states", get(states_handler))
+        .route("/api/websocket", get(ws_handler))
+        .with_state(mock.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    MockServer { addr, mock, task }
+}
+
+// --- app harness -----------------------------------------------------------
+
+struct Harness {
+    app: Router,
+    pool: SqlitePool,
+    _dir: TempDir,
+}
+
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn harness() -> Harness {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut config = Config::for_tests(dir.path().join("castellan-features.db"));
+    config.allowed_token_envs = vec![ENV_NAME.to_string()];
+    let pool = db::connect(&config.db_path).await.expect("db connect");
+    let app = routes::router(AppState::new(pool.clone(), config));
+    Harness {
+        app,
+        pool,
+        _dir: dir,
+    }
+}
+
+async fn call(
+    app: &Router,
+    method: Method,
+    path: &str,
+    cookie: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, HeaderMap, Value) {
+    let mut builder = Request::builder().method(method).uri(path);
+    if let Some(token) = cookie {
+        builder = builder.header(header::COOKIE, format!("castellan_session={token}"));
+    }
+    let request = match body {
+        Some(value) => builder
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(value.to_string()))
+            .expect("request"),
+        None => builder.body(Body::empty()).expect("request"),
+    };
+    let response = app.clone().oneshot(request).await.expect("response");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body")
+        .to_bytes();
+    let value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).to_string()))
+    };
+    (status, headers, value)
+}
+
+async fn call_bearer(
+    app: &Router,
+    token: Option<&str>,
+    payload: &str,
+) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let mut builder = Request::builder()
+        .method(Method::POST)
+        .uri("/mcp")
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(token) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let request = builder
+        .body(Body::from(payload.to_string()))
+        .expect("request");
+    let response = app.clone().oneshot(request).await.expect("response");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body")
+        .to_bytes()
+        .to_vec();
+    (status, headers, bytes)
+}
+
+async fn call_raw_cookie(
+    app: &Router,
+    path: &str,
+    cookie: &str,
+) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri(path)
+        .header(header::COOKIE, format!("castellan_session={cookie}"))
+        .body(Body::empty())
+        .expect("request");
+    let response = app.clone().oneshot(request).await.expect("response");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body")
+        .to_bytes()
+        .to_vec();
+    (status, headers, bytes)
+}
+
+fn session_token(headers: &HeaderMap) -> String {
+    headers
+        .get(header::SET_COOKIE)
+        .expect("Set-Cookie")
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .split_once('=')
+        .unwrap()
+        .1
+        .to_string()
+}
+
+async fn create_user(h: &Harness, admin: &str, username: &str) -> (String, String) {
+    let (status, _, created) = call(
+        &h.app,
+        Method::POST,
+        "/api/v1/users",
+        Some(admin),
+        Some(json!({ "username": username, "password": USER_PASSWORD })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_string();
+    let (status, headers, _) = call(
+        &h.app,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        Some(json!({ "username": username, "password": USER_PASSWORD })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    (id, session_token(&headers))
+}
+
+async fn create_group(h: &Harness, admin: &str, name: &str) -> String {
+    let (status, _, group) = call(
+        &h.app,
+        Method::POST,
+        "/api/v1/groups",
+        Some(admin),
+        Some(json!({ "name": name, "description": "feature group" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{group}");
+    group["id"].as_str().unwrap().to_string()
+}
+
+async fn add_member(h: &Harness, admin: &str, group_id: &str, user_id: &str) {
+    let (status, _, body) = call(
+        &h.app,
+        Method::PUT,
+        &format!("/api/v1/groups/{group_id}/members/{user_id}"),
+        Some(admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+}
+
+async fn set_device_groups(
+    h: &Harness,
+    admin: &str,
+    site_id: &str,
+    device_id: &str,
+    group_ids: &[&str],
+) -> (StatusCode, Value) {
+    let (status, _, body) = call(
+        &h.app,
+        Method::PUT,
+        &format!("/api/v1/sites/{site_id}/devices/{device_id}/groups"),
+        Some(admin),
+        Some(json!({ "group_ids": group_ids })),
+    )
+    .await;
+    (status, body)
+}
+
+struct World {
+    h: Harness,
+    mock: MockServer,
+    site1: String,
+    site2: String,
+    admin_cookie: String,
+    admin_id: String,
+    group_a: String,
+    group_b: String,
+    alice_id: String,
+    alice_cookie: String,
+    bob_id: String,
+    bob_cookie: String,
+    eve_id: String,
+    eve_cookie: String,
+}
+
+async fn setup_world() -> World {
+    let mock = start_mock().await;
+    let h = harness().await;
+    auth::bootstrap_admin(&h.pool, ADMIN_USER, ADMIN_PASSWORD)
+        .await
+        .expect("bootstrap");
+    let (status, headers, _) = call(
+        &h.app,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        Some(json!({ "username": ADMIN_USER, "password": ADMIN_PASSWORD })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let admin_cookie = session_token(&headers);
+    let (_, _, me) = call(
+        &h.app,
+        Method::GET,
+        "/api/v1/auth/me",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    let admin_id = me["id"].as_str().unwrap().to_string();
+
+    let group_a = create_group(&h, &admin_cookie, "Group A").await;
+    let group_b = create_group(&h, &admin_cookie, "Group B").await;
+    let (alice_id, alice_cookie) = create_user(&h, &admin_cookie, "alice").await;
+    let (bob_id, bob_cookie) = create_user(&h, &admin_cookie, "bob").await;
+    let (eve_id, eve_cookie) = create_user(&h, &admin_cookie, "eve").await;
+    add_member(&h, &admin_cookie, &group_a, &alice_id).await;
+    add_member(&h, &admin_cookie, &group_b, &bob_id).await;
+
+    let mut site_ids = Vec::new();
+    for name in ["Home", "House"] {
+        let (status, _, site) = call(
+            &h.app,
+            Method::POST,
+            "/api/v1/sites",
+            Some(&admin_cookie),
+            Some(json!({
+                "name": name,
+                "url": mock.base_url(),
+                "token_env": ENV_NAME
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{site}");
+        assert_eq!(site["ok"], true, "{site}");
+        assert_eq!(site["entity_count"], 4);
+        site_ids.push(site["id"].as_str().unwrap().to_string());
+    }
+    let site1 = site_ids[0].clone();
+    let site2 = site_ids[1].clone();
+
+    let (status, body) = set_device_groups(&h, &admin_cookie, &site1, "dev1", &[&group_a]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["group_ids"], json!([group_a.clone()]));
+    let (status, body) = set_device_groups(&h, &admin_cookie, &site1, "dev2", &[&group_b]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    World {
+        h,
+        mock,
+        site1,
+        site2,
+        admin_cookie,
+        admin_id,
+        group_a,
+        group_b,
+        alice_id,
+        alice_cookie,
+        bob_id,
+        bob_cookie,
+        eve_id,
+        eve_cookie,
+    }
+}
+
+// --- device inventory + visibility ----------------------------------------
+
+#[tokio::test]
+async fn device_sync_and_visibility_matrix() {
+    let _env = ENV_LOCK.lock().await;
+    std::env::set_var(ENV_NAME, HA_TOKEN);
+    let w = setup_world().await;
+
+    // Admin sees all devices with area/floor names resolved.
+    let (status, _, devices) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/devices", w.site1),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{devices}");
+    let list = devices["devices"].as_array().unwrap();
+    assert_eq!(list.len(), 3, "{devices}");
+    let dev1 = list.iter().find(|d| d["device_id"] == "dev1").unwrap();
+    assert_eq!(dev1["name"], "Hall Lamp Custom");
+    assert_eq!(dev1["manufacturer"], "Acme");
+    assert_eq!(dev1["model"], "L1");
+    assert_eq!(dev1["area_id"], "hall");
+    assert_eq!(dev1["area_name"], "Hall");
+    assert_eq!(dev1["floor_id"], "ground");
+    assert_eq!(dev1["floor_name"], "Ground floor");
+    let dev2 = list.iter().find(|d| d["device_id"] == "dev2").unwrap();
+    assert_eq!(dev2["name"], "Kitchen Sensor");
+    let dev3 = list.iter().find(|d| d["device_id"] == "dev3").unwrap();
+    assert!(dev3["area_id"].is_null());
+    assert!(dev3["area_name"].is_null());
+
+    // Admin sees all entities including the one with NULL device_id.
+    let (_, _, entities) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/entities", w.site1),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(entities["total"], 4, "{entities}");
+    let ent = entities["entities"].as_array().unwrap();
+    let hall = ent
+        .iter()
+        .find(|e| e["entity_id"] == "light.hallway")
+        .unwrap();
+    assert_eq!(hall["device_id"], "dev1");
+    let temp = ent
+        .iter()
+        .find(|e| e["entity_id"] == "sensor.temp")
+        .unwrap();
+    assert_eq!(temp["device_id"], "dev2");
+    let orphan = ent
+        .iter()
+        .find(|e| e["entity_id"] == "sensor.orphan")
+        .unwrap();
+    assert!(orphan["device_id"].is_null());
+    let (_, _, areas) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/areas", w.site1),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(areas["areas"].as_array().unwrap().len(), 2);
+    assert_eq!(areas["floors"].as_array().unwrap().len(), 1);
+
+    // Admin sees both sites.
+    let (_, _, sites) = call(
+        &w.h.app,
+        Method::GET,
+        "/api/v1/sites",
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(sites["sites"].as_array().unwrap().len(), 2);
+
+    // Alice (group A, granted dev1 on site1 only).
+    let (_, _, alice_sites) = call(
+        &w.h.app,
+        Method::GET,
+        "/api/v1/sites",
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    let visible = alice_sites["sites"].as_array().unwrap();
+    assert_eq!(visible.len(), 1, "{visible:?}");
+    assert_eq!(visible[0]["id"], w.site1.as_str());
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}", w.site1),
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}", w.site2),
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, alice_devices) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/devices", w.site1),
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let alice_devices = alice_devices["devices"].as_array().unwrap();
+    assert_eq!(alice_devices.len(), 1);
+    assert_eq!(alice_devices[0]["device_id"], "dev1");
+    let (status, _, alice_entities) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/entities", w.site1),
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(alice_entities["total"], 1, "{alice_entities}");
+    assert_eq!(alice_entities["entities"][0]["entity_id"], "light.hallway");
+    let (status, _, alice_areas) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/areas", w.site1),
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(alice_areas["areas"].as_array().unwrap().len(), 1);
+    assert_eq!(alice_areas["areas"][0]["area_id"], "hall");
+    assert_eq!(alice_areas["floors"].as_array().unwrap().len(), 1);
+
+    // Bob (group B, granted dev2).
+    let (_, _, bob_devices) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/devices", w.site1),
+        Some(&w.bob_cookie),
+        None,
+    )
+    .await;
+    let bob_devices = bob_devices["devices"].as_array().unwrap();
+    assert_eq!(bob_devices.len(), 1);
+    assert_eq!(bob_devices[0]["device_id"], "dev2");
+    let (_, _, bob_entities) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/entities", w.site1),
+        Some(&w.bob_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(bob_entities["total"], 1);
+    assert_eq!(bob_entities["entities"][0]["entity_id"], "sensor.temp");
+    let (_, _, bob_areas) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/areas", w.site1),
+        Some(&w.bob_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(bob_areas["areas"].as_array().unwrap().len(), 1);
+    assert_eq!(bob_areas["areas"][0]["area_id"], "kitchen");
+
+    // Ungranted user sees nothing and gets 404 for the site and inventory.
+    let (status, _, eve_sites) = call(
+        &w.h.app,
+        Method::GET,
+        "/api/v1/sites",
+        Some(&w.eve_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(eve_sites["sites"].as_array().unwrap().len(), 0);
+    for path in [
+        format!("/api/v1/sites/{}", w.site1),
+        format!("/api/v1/sites/{}/devices", w.site1),
+        format!("/api/v1/sites/{}/entities", w.site1),
+        format!("/api/v1/sites/{}/areas", w.site1),
+    ] {
+        let (status, _, _) = call(&w.h.app, Method::GET, &path, Some(&w.eve_cookie), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+    }
+
+    // Entity filters continue to apply on the filtered path.
+    let (_, _, filtered) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/entities?domain=sensor", w.site1),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(filtered["total"], 2);
+
+    // Malformed device registry entry fails the sync and keeps the old snapshot.
+    w.mock.mock.lock().unwrap().invalid_device = true;
+    let (status, _, failed) = call(
+        &w.h.app,
+        Method::POST,
+        &format!("/api/v1/sites/{}/sync", w.site1),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(failed["ok"], false);
+    assert!(failed["error"]
+        .as_str()
+        .unwrap()
+        .contains("invalid device identifier"));
+    assert_eq!(failed["entity_count"], 4);
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM devices WHERE site_id = ?")
+        .bind(&w.site1)
+        .fetch_one(&w.h.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 3);
+}
+
+// --- device group grants + cascades ---------------------------------------
+
+#[tokio::test]
+async fn device_group_assignment_validation_and_cascade() {
+    let _env = ENV_LOCK.lock().await;
+    std::env::set_var(ENV_NAME, HA_TOKEN);
+    let w = setup_world().await;
+
+    // Read back initial grants.
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/devices/dev1/groups", w.site1),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["group_ids"], json!([w.group_a.clone()]));
+
+    // Dedupe.
+    let (status, body) = set_device_groups(
+        &w.h,
+        &w.admin_cookie,
+        &w.site1,
+        "dev1",
+        &[&w.group_a, &w.group_a],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["group_ids"], json!([w.group_a.clone()]));
+    let (_, _, readback) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/devices/dev1/groups", w.site1),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(readback["group_ids"], json!([w.group_a.clone()]));
+
+    // Invalid group id is rejected and leaves the stored grant intact.
+    let (status, _) =
+        set_device_groups(&w.h, &w.admin_cookie, &w.site1, "dev1", &["no-such-group"]).await;
+    assert!(status.is_client_error(), "expected 4xx, got {status}");
+    let (_, _, readback) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/devices/dev1/groups", w.site1),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(readback["group_ids"], json!([w.group_a.clone()]));
+
+    // Unknown device / site -> 404.
+    let (status, _) = set_device_groups(
+        &w.h,
+        &w.admin_cookie,
+        &w.site1,
+        "missing-dev",
+        &[&w.group_a],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) =
+        set_device_groups(&w.h, &w.admin_cookie, "missing-site", "dev1", &[&w.group_a]).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/devices/missing-dev/groups", w.site1),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Cap of 100 groups: 101 distinct (even unknown) ids rejected.
+    let too_many: Vec<String> = (0..101).map(|i| format!("g{i}")).collect();
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::PUT,
+        &format!("/api/v1/sites/{}/devices/dev1/groups", w.site1),
+        Some(&w.admin_cookie),
+        Some(json!({ "group_ids": too_many })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    // Clearing grants removes visibility for group A (fail closed).
+    let (status, body) = set_device_groups(&w.h, &w.admin_cookie, &w.site1, "dev1", &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["group_ids"], json!([]));
+    let (_, _, alice_sites) = call(
+        &w.h.app,
+        Method::GET,
+        "/api/v1/sites",
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(alice_sites["sites"].as_array().unwrap().len(), 0);
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}", w.site1),
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // Bob still sees site1 through dev2's grant.
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}", w.site1),
+        Some(&w.bob_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Restore a grant, then cascade by deleting the group.
+    let temp_group = create_group(&w.h, &w.admin_cookie, "Temp").await;
+    let (status, body) =
+        set_device_groups(&w.h, &w.admin_cookie, &w.site1, "dev1", &[&temp_group]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::DELETE,
+        &format!("/api/v1/groups/{temp_group}"),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, _, body) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/devices/dev1/groups", w.site1),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(body["group_ids"], json!([]));
+
+    // Site delete cascades devices and their grants.
+    let (status, _) =
+        set_device_groups(&w.h, &w.admin_cookie, &w.site2, "dev1", &[&w.group_a]).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::DELETE,
+        &format!("/api/v1/sites/{}", w.site2),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let devices: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM devices WHERE site_id = ?")
+        .bind(&w.site2)
+        .fetch_one(&w.h.pool)
+        .await
+        .unwrap();
+    assert_eq!(devices, 0);
+    let grants: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM device_group_access WHERE site_id = ?")
+            .bind(&w.site2)
+            .fetch_one(&w.h.pool)
+            .await
+            .unwrap();
+    assert_eq!(grants, 0);
+
+    // Non-admins cannot mutate device grants or sites.
+    for (method, path, body) in [
+        (
+            Method::PUT,
+            format!("/api/v1/sites/{}/devices/dev1/groups", w.site1),
+            Some(json!({ "group_ids": [w.group_a.clone()] })),
+        ),
+        (
+            Method::GET,
+            format!("/api/v1/sites/{}/devices/dev1/groups", w.site1),
+            None,
+        ),
+        (
+            Method::PATCH,
+            format!("/api/v1/sites/{}", w.site1),
+            Some(json!({ "name": "Renamed" })),
+        ),
+        (Method::DELETE, format!("/api/v1/sites/{}", w.site1), None),
+        (
+            Method::POST,
+            format!("/api/v1/sites/{}/sync", w.site1),
+            None,
+        ),
+    ] {
+        let (status, _, _) =
+            call(&w.h.app, method.clone(), &path, Some(&w.alice_cookie), body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
+    }
+}
+
+// --- dashboards ------------------------------------------------------------
+
+#[tokio::test]
+async fn dashboards_crud_visibility_and_csp() {
+    let _env = ENV_LOCK.lock().await;
+    std::env::set_var(ENV_NAME, HA_TOKEN);
+    let w = setup_world().await;
+    let html = "<html><body><script>alert('x')</script><h1>Hi</h1></body></html>";
+
+    // Create with derived unique slug + group grant.
+    let (status, _, dash) = call(
+        &w.h.app,
+        Method::POST,
+        "/api/v1/dashboards",
+        Some(&w.admin_cookie),
+        Some(json!({
+            "site_id": w.site1,
+            "name": "  Home Board  ",
+            "html": html,
+            "group_ids": [w.group_a.clone()]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{dash}");
+    let dash_id = dash["id"].as_str().unwrap().to_string();
+    assert_eq!(dash["name"], "Home Board");
+    let slug = dash["slug"].as_str().unwrap();
+    assert!(slug.starts_with("dash-"), "{slug}");
+    assert_eq!(slug.len(), 13);
+    assert_eq!(dash["revision"], 1);
+    assert_eq!(dash["has_html"], true);
+    assert_eq!(dash["group_ids"], json!([w.group_a.clone()]));
+    assert!(dash.get("html").is_none());
+    assert!(!dash.to_string().contains(html));
+
+    // Explicit slug, duplicate conflict, validation.
+    let (status, _, dash2) = call(
+        &w.h.app,
+        Method::POST,
+        "/api/v1/dashboards",
+        Some(&w.admin_cookie),
+        Some(json!({
+            "site_id": w.site1,
+            "name": "Board Two",
+            "html": "<p>two</p>",
+            "slug": "board-two",
+            "group_ids": []
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{dash2}");
+    let dash2_id = dash2["id"].as_str().unwrap().to_string();
+    assert_eq!(dash2["slug"], "board-two");
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::POST,
+        "/api/v1/dashboards",
+        Some(&w.admin_cookie),
+        Some(json!({
+            "site_id": w.site1,
+            "name": "Dup",
+            "html": "<p>x</p>",
+            "slug": "board-two"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    for bad in [
+        json!({ "site_id": w.site1, "name": "", "html": "<p>x</p>" }),
+        json!({ "site_id": w.site1, "name": "bad\nname", "html": "<p>x</p>" }),
+        json!({ "site_id": w.site1, "name": "ok", "html": "" }),
+        json!({ "site_id": w.site1, "name": "ok", "html": "a".repeat(1_000_001) }),
+        json!({ "site_id": w.site1, "name": "ok", "html": "<p>x</p>", "slug": "Bad Slug" }),
+        json!({ "site_id": w.site1, "name": "ok", "html": "<p>x</p>", "slug": "UPPER" }),
+        json!({ "site_id": "no-such-site", "name": "ok", "html": "<p>x</p>" }),
+        json!({ "site_id": w.site1, "name": "ok", "html": "<p>x</p>", "group_ids": ["no-such-group"] }),
+    ] {
+        let (status, _, body) = call(
+            &w.h.app,
+            Method::POST,
+            "/api/v1/dashboards",
+            Some(&w.admin_cookie),
+            Some(bad.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "payload: {body}");
+    }
+
+    // Admin list/detail (no html body; group_ids on detail).
+    let (status, _, list) = call(
+        &w.h.app,
+        Method::GET,
+        "/api/v1/dashboards",
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list["dashboards"].as_array().unwrap().len(), 2);
+    for d in list["dashboards"].as_array().unwrap() {
+        assert!(d.get("html").is_none());
+    }
+    let (status, _, detail) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/dashboards/{dash_id}"),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(detail["group_ids"], json!([w.group_a.clone()]));
+    assert!(detail.get("html").is_none());
+
+    // Group A member (alice) sees only the granted dashboard and gets raw HTML
+    // with exact sandbox headers; HTML is not rewritten/sanitized.
+    let (status, _, alice_list) = call(
+        &w.h.app,
+        Method::GET,
+        "/api/v1/dashboards",
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(alice_list["dashboards"].as_array().unwrap().len(), 1);
+    assert_eq!(alice_list["dashboards"][0]["id"], dash_id.as_str());
+    let (status, _, alice_detail) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/dashboards/{dash_id}"),
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(alice_detail.get("group_ids").is_none());
+    let (status, headers, body) = call_raw_cookie(
+        &w.h.app,
+        &format!("/api/v1/dashboards/{dash_id}/html"),
+        &w.alice_cookie,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers.get(header::CONTENT_TYPE).unwrap(),
+        "text/html; charset=utf-8"
+    );
+    assert_eq!(
+        headers.get("content-security-policy").unwrap(),
+        "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'"
+    );
+    assert_eq!(
+        headers.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+        "nosniff"
+    );
+    assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
+    let csp = headers
+        .get("content-security-policy")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(!csp.contains("allow-same-origin"));
+    assert_eq!(String::from_utf8(body).unwrap(), html);
+
+    // Bob (group B) and ungrouped eve cannot see either dashboard.
+    for cookie in [&w.bob_cookie, &w.eve_cookie] {
+        let (_, _, list) = call(
+            &w.h.app,
+            Method::GET,
+            "/api/v1/dashboards",
+            Some(cookie),
+            None,
+        )
+        .await;
+        assert_eq!(list["dashboards"].as_array().unwrap().len(), 0);
+        for id in [&dash_id, &dash2_id] {
+            let (status, _, _) = call(
+                &w.h.app,
+                Method::GET,
+                &format!("/api/v1/dashboards/{id}"),
+                Some(cookie),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            let (status, _, _) =
+                call_raw_cookie(&w.h.app, &format!("/api/v1/dashboards/{id}/html"), cookie).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+    }
+
+    // Non-admins cannot mutate dashboards or grants.
+    for (method, path, body) in [
+        (
+            Method::POST,
+            "/api/v1/dashboards".to_string(),
+            Some(json!({ "site_id": w.site1, "name": "x", "html": "<p>x</p>" })),
+        ),
+        (
+            Method::PATCH,
+            format!("/api/v1/dashboards/{dash_id}"),
+            Some(json!({ "name": "hacked" })),
+        ),
+        (
+            Method::DELETE,
+            format!("/api/v1/dashboards/{dash_id}"),
+            None,
+        ),
+        (
+            Method::PUT,
+            format!("/api/v1/dashboards/{dash_id}/groups"),
+            Some(json!({ "group_ids": [] })),
+        ),
+    ] {
+        let (status, _, _) =
+            call(&w.h.app, method.clone(), &path, Some(&w.alice_cookie), body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
+    }
+
+    // Admin PATCH updates content/metadata and bumps revision.
+    let (status, _, patched) = call(
+        &w.h.app,
+        Method::PATCH,
+        &format!("/api/v1/dashboards/{dash_id}"),
+        Some(&w.admin_cookie),
+        Some(json!({
+            "name": "Home Board v2",
+            "html": "<h1>Updated</h1><style>body{color:red}</style>"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    assert_eq!(patched["revision"], 2);
+    assert_eq!(patched["name"], "Home Board v2");
+    let (_, _, html_body) = call_raw_cookie(
+        &w.h.app,
+        &format!("/api/v1/dashboards/{dash_id}/html"),
+        &w.admin_cookie,
+    )
+    .await;
+    assert_eq!(
+        String::from_utf8(html_body).unwrap(),
+        "<h1>Updated</h1><style>body{color:red}</style>"
+    );
+
+    // Replace grants via PUT /groups; read back both API and visibility.
+    let (status, _, regrant) = call(
+        &w.h.app,
+        Method::PUT,
+        &format!("/api/v1/dashboards/{dash_id}/groups"),
+        Some(&w.admin_cookie),
+        Some(json!({ "group_ids": [w.group_b.clone(), w.group_b.clone()] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{regrant}");
+    assert_eq!(regrant["group_ids"], json!([w.group_b.clone()]));
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/dashboards/{dash_id}"),
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/dashboards/{dash_id}"),
+        Some(&w.bob_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = call_raw_cookie(
+        &w.h.app,
+        &format!("/api/v1/dashboards/{dash_id}/html"),
+        &w.bob_cookie,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Clearing grants makes it admin-only again.
+    let (status, _, cleared) = call(
+        &w.h.app,
+        Method::PUT,
+        &format!("/api/v1/dashboards/{dash_id}/groups"),
+        Some(&w.admin_cookie),
+        Some(json!({ "group_ids": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cleared["group_ids"], json!([]));
+    for cookie in [&w.bob_cookie, &w.alice_cookie, &w.eve_cookie] {
+        let (status, _, _) = call(
+            &w.h.app,
+            Method::GET,
+            &format!("/api/v1/dashboards/{dash_id}"),
+            Some(cookie),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::PUT,
+        "/api/v1/dashboards/missing/groups",
+        Some(&w.admin_cookie),
+        Some(json!({ "group_ids": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Delete + read-back; unknown delete is 404.
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::DELETE,
+        &format!("/api/v1/dashboards/{dash_id}"),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/dashboards/{dash_id}"),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::DELETE,
+        &format!("/api/v1/dashboards/{dash_id}"),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // dash2 remains admin-only and is still visible to admin.
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/dashboards/{dash2_id}"),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+// --- API tokens + MCP ------------------------------------------------------
+
+async fn create_token(
+    h: &Harness,
+    admin: &str,
+    user_id: &str,
+    scopes: &[&str],
+) -> (StatusCode, Value) {
+    let (status, _, body) = call(
+        &h.app,
+        Method::POST,
+        "/api/v1/api-tokens",
+        Some(admin),
+        Some(json!({
+            "user_id": user_id,
+            "name": "mcp client",
+            "scopes": scopes
+        })),
+    )
+    .await;
+    (status, body)
+}
+
+async fn mcp_tool(app: &Router, token: &str, tool: &str, args: Value) -> Value {
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": 99,
+        "method": "tools/call",
+        "params": { "name": tool, "arguments": args }
+    });
+    let (status, _, bytes) = call_bearer(app, Some(token), &payload.to_string()).await;
+    assert_eq!(status, StatusCode::OK);
+    let response: Value = serde_json::from_slice(&bytes).expect("json rpc response");
+    assert!(
+        response.get("error").is_none(),
+        "unexpected JSON-RPC error: {}",
+        response["error"]
+    );
+    response["result"].clone()
+}
+
+fn tool_text(result: &Value) -> Value {
+    assert_eq!(result["isError"], false, "{result}");
+    let text = result["content"][0]["text"].as_str().expect("text content");
+    serde_json::from_str(text).expect("tool text is JSON")
+}
+
+#[tokio::test]
+async fn api_tokens_and_mcp_enforcement() {
+    let _env = ENV_LOCK.lock().await;
+    std::env::set_var(ENV_NAME, HA_TOKEN);
+    let w = setup_world().await;
+
+    // Create admin read token; plaintext returned once.
+    let (status, created) = create_token(
+        &w.h,
+        &w.admin_cookie,
+        &w.admin_id,
+        &["read:inventory", "read:inventory"],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let admin_read_token = created["token"].as_str().unwrap().to_string();
+    assert!(admin_read_token.starts_with("cst_"));
+    assert_eq!(admin_read_token.len(), 68);
+    let admin_read_id = created["id"].as_str().unwrap().to_string();
+    assert_eq!(created["scopes"], json!(["read:inventory"]));
+    assert!(created["last_used_at"].is_null());
+    assert!(created["revoked_at"].is_null());
+
+    // Token validation failures.
+    for (user_id, scopes) in [
+        (w.admin_id.clone(), vec![]),
+        (w.admin_id.clone(), vec!["read:inventory", "bogus:scope"]),
+        ("missing-user".to_string(), vec!["read:inventory"]),
+    ] {
+        let (status, _, body) = call(
+            &w.h.app,
+            Method::POST,
+            "/api/v1/api-tokens",
+            Some(&w.admin_cookie),
+            Some(json!({ "user_id": user_id, "name": "bad", "scopes": scopes })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    }
+    // Non-admin cannot own write:dashboards.
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::POST,
+        "/api/v1/api-tokens",
+        Some(&w.admin_cookie),
+        Some(json!({
+            "user_id": w.alice_id,
+            "name": "nope",
+            "scopes": ["write:dashboards"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    // Non-admin may own read:inventory.
+    let (status, created_a) =
+        create_token(&w.h, &w.admin_cookie, &w.alice_id, &["read:inventory"]).await;
+    assert_eq!(status, StatusCode::CREATED, "{created_a}");
+    let alice_token = created_a["token"].as_str().unwrap().to_string();
+    let alice_token_id = created_a["id"].as_str().unwrap().to_string();
+    let (status, created_b) =
+        create_token(&w.h, &w.admin_cookie, &w.bob_id, &["read:inventory"]).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let bob_token = created_b["token"].as_str().unwrap().to_string();
+    // Admin write token and a write-only admin token.
+    let (status, created_aw) = create_token(
+        &w.h,
+        &w.admin_cookie,
+        &w.admin_id,
+        &["read:inventory", "write:dashboards"],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created_aw}");
+    let admin_write_token = created_aw["token"].as_str().unwrap().to_string();
+    let (status, created_wo) =
+        create_token(&w.h, &w.admin_cookie, &w.admin_id, &["write:dashboards"]).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let write_only_token = created_wo["token"].as_str().unwrap().to_string();
+
+    // Stored as SHA-256 hash only; listing never exposes token or hash.
+    let stored_hash: String = sqlx::query_scalar("SELECT token_hash FROM api_tokens WHERE id = ?")
+        .bind(&admin_read_id)
+        .fetch_one(&w.h.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored_hash, auth::sha256_hex(&admin_read_token));
+    assert_eq!(stored_hash.len(), 64);
+    let (status, _, listed) = call(
+        &w.h.app,
+        Method::GET,
+        "/api/v1/api-tokens",
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let listed_text = listed.to_string();
+    assert!(!listed_text.contains(&admin_read_token));
+    assert!(!listed_text.contains(&alice_token));
+    assert!(!listed_text.contains("token_hash"));
+    for entry in listed["tokens"].as_array().unwrap() {
+        assert!(entry.get("token").is_none());
+        assert!(entry.get("token_hash").is_none());
+    }
+
+    // MCP auth rejects missing/invalid tokens with 401.
+    let (status, _, _) = call_bearer(&w.h.app, None, "{}").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = call_bearer(&w.h.app, Some("cst_not-a-real-token"), "{}").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // JSON-RPC handshake and metadata.
+    let (status, _, bytes) = call_bearer(
+        &w.h.app,
+        Some(&admin_write_token),
+        &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let init: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
+    assert!(init["result"]["capabilities"]["tools"].is_object());
+    assert_eq!(init["result"]["serverInfo"]["name"], "castellan");
+
+    // last_used_at updates on successful auth.
+    let last_used: Option<String> =
+        sqlx::query_scalar("SELECT last_used_at FROM api_tokens WHERE id = ?")
+            .bind(&admin_read_id)
+            .fetch_one(&w.h.pool)
+            .await
+            .unwrap();
+    assert!(last_used.is_none(), "admin_read token not used yet");
+
+    let (status, _, bytes) = call_bearer(
+        &w.h.app,
+        Some(&admin_read_token),
+        &json!({"jsonrpc":"2.0","id":2,"method":"ping"}).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let pong: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(pong["result"].is_object());
+    let last_used: Option<String> =
+        sqlx::query_scalar("SELECT last_used_at FROM api_tokens WHERE id = ?")
+            .bind(&admin_read_id)
+            .fetch_one(&w.h.pool)
+            .await
+            .unwrap();
+    assert!(last_used.is_some(), "last_used_at should be set after auth");
+
+    let (status, _, bytes) = call_bearer(
+        &w.h.app,
+        Some(&admin_write_token),
+        &json!({"jsonrpc":"2.0","method":"notifications/initialized"}).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert!(bytes.is_empty());
+
+    let (status, _, bytes) = call_bearer(
+        &w.h.app,
+        Some(&admin_write_token),
+        &json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let list: Value = serde_json::from_slice(&bytes).unwrap();
+    let names: Vec<&str> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    for expected in [
+        "list_sites",
+        "list_devices",
+        "list_entities",
+        "list_areas",
+        "list_groups",
+        "list_dashboards",
+        "create_dashboard",
+        "update_dashboard",
+    ] {
+        assert!(names.contains(&expected), "missing tool {expected}");
+    }
+
+    // JSON-RPC errors.
+    let (status, _, bytes) = call_bearer(&w.h.app, Some(&admin_write_token), "{not json").await;
+    assert_eq!(status, StatusCode::OK);
+    let err: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(err["error"]["code"], -32700);
+    let (_, _, bytes) = call_bearer(
+        &w.h.app,
+        Some(&admin_write_token),
+        &json!({"jsonrpc":"2.0","id":4,"method":"no/such"}).to_string(),
+    )
+    .await;
+    let err: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(err["error"]["code"], -32601);
+    let (_, _, bytes) = call_bearer(
+        &w.h.app,
+        Some(&admin_write_token),
+        &json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"nope","arguments":{}}}).to_string(),
+    )
+    .await;
+    let err: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(err["error"]["code"], -32602);
+
+    // Truthful, filtered reads: admin sees all; alice (group A) only group-A.
+    let admin_sites =
+        tool_text(&mcp_tool(&w.h.app, &admin_write_token, "list_sites", json!({})).await);
+    assert_eq!(admin_sites["sites"].as_array().unwrap().len(), 2);
+    let alice_sites = tool_text(&mcp_tool(&w.h.app, &alice_token, "list_sites", json!({})).await);
+    let alice_visible = alice_sites["sites"].as_array().unwrap();
+    assert_eq!(alice_visible.len(), 1);
+    assert_eq!(alice_visible[0]["id"], w.site1.as_str());
+    let bob_sites = tool_text(&mcp_tool(&w.h.app, &bob_token, "list_sites", json!({})).await);
+    assert_eq!(bob_sites["sites"].as_array().unwrap().len(), 1);
+
+    let admin_devices = tool_text(
+        &mcp_tool(
+            &w.h.app,
+            &admin_write_token,
+            "list_devices",
+            json!({ "site_id": w.site1 }),
+        )
+        .await,
+    );
+    assert_eq!(admin_devices["devices"].as_array().unwrap().len(), 3);
+    let alice_devices = tool_text(
+        &mcp_tool(
+            &w.h.app,
+            &alice_token,
+            "list_devices",
+            json!({ "site_id": w.site1 }),
+        )
+        .await,
+    );
+    let alice_devs = alice_devices["devices"].as_array().unwrap();
+    assert_eq!(alice_devs.len(), 1);
+    assert_eq!(alice_devs[0]["device_id"], "dev1");
+
+    let admin_entities = tool_text(
+        &mcp_tool(
+            &w.h.app,
+            &admin_write_token,
+            "list_entities",
+            json!({ "site_id": w.site1 }),
+        )
+        .await,
+    );
+    assert_eq!(admin_entities["total"], 4);
+    let alice_entities = tool_text(
+        &mcp_tool(
+            &w.h.app,
+            &alice_token,
+            "list_entities",
+            json!({ "site_id": w.site1 }),
+        )
+        .await,
+    );
+    assert_eq!(alice_entities["total"], 1);
+    assert_eq!(alice_entities["entities"][0]["entity_id"], "light.hallway");
+    let bob_entities = tool_text(
+        &mcp_tool(
+            &w.h.app,
+            &bob_token,
+            "list_entities",
+            json!({ "site_id": w.site1, "domain": "sensor" }),
+        )
+        .await,
+    );
+    assert_eq!(bob_entities["total"], 1);
+    assert_eq!(bob_entities["entities"][0]["entity_id"], "sensor.temp");
+
+    let alice_areas = tool_text(
+        &mcp_tool(
+            &w.h.app,
+            &alice_token,
+            "list_areas",
+            json!({ "site_id": w.site1 }),
+        )
+        .await,
+    );
+    assert_eq!(alice_areas["areas"].as_array().unwrap().len(), 1);
+    assert_eq!(alice_areas["areas"][0]["area_id"], "hall");
+    let admin_areas = tool_text(
+        &mcp_tool(
+            &w.h.app,
+            &admin_write_token,
+            "list_areas",
+            json!({ "site_id": w.site1 }),
+        )
+        .await,
+    );
+    assert_eq!(admin_areas["areas"].as_array().unwrap().len(), 2);
+
+    // Validation errors and invisibility are tool errors, not data leaks.
+    let bad_tool = mcp_tool(&w.h.app, &alice_token, "list_devices", json!({})).await;
+    assert_eq!(bad_tool["isError"], true);
+    let hidden_site = mcp_tool(
+        &w.h.app,
+        &alice_token,
+        "list_devices",
+        json!({ "site_id": w.site2 }),
+    )
+    .await;
+    assert_eq!(hidden_site["isError"], true);
+
+    // Scope enforcement: read-only cannot call write tools; write-only cannot read.
+    let no_write = mcp_tool(&w.h.app, &admin_read_token, "list_groups", json!({})).await;
+    assert_eq!(no_write["isError"], true);
+    assert!(no_write["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("write:dashboards"));
+    let no_write_create = mcp_tool(
+        &w.h.app,
+        &admin_read_token,
+        "create_dashboard",
+        json!({ "site_id": w.site1, "name": "x", "html": "<p>x</p>" }),
+    )
+    .await;
+    assert_eq!(no_write_create["isError"], true);
+    let no_read = mcp_tool(&w.h.app, &write_only_token, "list_sites", json!({})).await;
+    assert_eq!(no_read["isError"], true);
+    assert!(no_read["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("read:inventory"));
+    let alice_write = mcp_tool(
+        &w.h.app,
+        &alice_token,
+        "create_dashboard",
+        json!({ "site_id": w.site1, "name": "x", "html": "<p>x</p>" }),
+    )
+    .await;
+    assert_eq!(alice_write["isError"], true);
+
+    // Admin write token can list groups.
+    let groups = tool_text(&mcp_tool(&w.h.app, &admin_write_token, "list_groups", json!({})).await);
+    let group_names: Vec<&str> = groups["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["name"].as_str().unwrap())
+        .collect();
+    assert!(group_names.contains(&"Group A"));
+    assert!(group_names.contains(&"Group B"));
+
+    // A REST-created dashboard granted to group A is visible through MCP to
+    // alice's token only (metadata, no HTML body).
+    let (status, _, dash) = call(
+        &w.h.app,
+        Method::POST,
+        "/api/v1/dashboards",
+        Some(&w.admin_cookie),
+        Some(json!({
+            "site_id": w.site1,
+            "name": "Shared Board",
+            "html": "<p>shared</p>",
+            "group_ids": [w.group_a.clone()]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let shared_id = dash["id"].as_str().unwrap().to_string();
+    let admin_dash =
+        tool_text(&mcp_tool(&w.h.app, &admin_read_token, "list_dashboards", json!({})).await);
+    assert_eq!(admin_dash["dashboards"].as_array().unwrap().len(), 1);
+    assert!(admin_dash["dashboards"][0].get("html").is_none());
+    let alice_dash =
+        tool_text(&mcp_tool(&w.h.app, &alice_token, "list_dashboards", json!({})).await);
+    assert_eq!(alice_dash["dashboards"].as_array().unwrap().len(), 1);
+    assert_eq!(alice_dash["dashboards"][0]["id"], shared_id.as_str());
+    let bob_dash = tool_text(&mcp_tool(&w.h.app, &bob_token, "list_dashboards", json!({})).await);
+    assert_eq!(bob_dash["dashboards"].as_array().unwrap().len(), 0);
+
+    // create_dashboard via MCP persists and is visible only as assigned.
+    let created_tool = tool_text(
+        &mcp_tool(
+            &w.h.app,
+            &admin_write_token,
+            "create_dashboard",
+            json!({
+                "site_id": w.site1,
+                "name": "MCP Board",
+                "html": "<h1>AI</h1>",
+                "slug": "mcp-board",
+                "group_ids": [w.group_a.clone()]
+            }),
+        )
+        .await,
+    );
+    let mcp_dash_id = created_tool["id"].as_str().unwrap().to_string();
+    assert_eq!(created_tool["slug"], "mcp-board");
+    assert_eq!(created_tool["revision"], 1);
+    assert_eq!(created_tool["group_ids"], json!([w.group_a.clone()]));
+    // REST read-back as admin.
+    let (status, _, readback) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/dashboards/{mcp_dash_id}"),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{readback}");
+    assert_eq!(readback["name"], "MCP Board");
+    assert_eq!(readback["group_ids"], json!([w.group_a.clone()]));
+    let (status, _, html_body) = call_raw_cookie(
+        &w.h.app,
+        &format!("/api/v1/dashboards/{mcp_dash_id}/html"),
+        &w.alice_cookie,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(String::from_utf8(html_body).unwrap(), "<h1>AI</h1>");
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/dashboards/{mcp_dash_id}"),
+        Some(&w.eve_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/dashboards/{mcp_dash_id}"),
+        Some(&w.bob_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Invalid tool args are isError.
+    let invalid = mcp_tool(
+        &w.h.app,
+        &admin_write_token,
+        "create_dashboard",
+        json!({ "site_id": w.site1, "name": "empty", "html": "" }),
+    )
+    .await;
+    assert_eq!(invalid["isError"], true);
+
+    // update_dashboard via MCP changes name/html/grants, bumps revision, and
+    // moves visibility from group A to group B.
+    let updated_tool = tool_text(
+        &mcp_tool(
+            &w.h.app,
+            &admin_write_token,
+            "update_dashboard",
+            json!({
+                "id": mcp_dash_id,
+                "name": "MCP Board v2",
+                "html": "<h1>AI v2</h1>",
+                "group_ids": [w.group_b.clone()]
+            }),
+        )
+        .await,
+    );
+    assert_eq!(updated_tool["revision"], 2);
+    assert_eq!(updated_tool["name"], "MCP Board v2");
+    assert_eq!(updated_tool["group_ids"], json!([w.group_b.clone()]));
+    let (status, _, _) = call_raw_cookie(
+        &w.h.app,
+        &format!("/api/v1/dashboards/{mcp_dash_id}/html"),
+        &w.alice_cookie,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, html_body) = call_raw_cookie(
+        &w.h.app,
+        &format!("/api/v1/dashboards/{mcp_dash_id}/html"),
+        &w.bob_cookie,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(String::from_utf8(html_body).unwrap(), "<h1>AI v2</h1>");
+    let (status, _, detail) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/dashboards/{mcp_dash_id}"),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(detail["revision"], 2);
+
+    // Revoke alice's token: 204, list shows revoked_at, MCP rejects with 401.
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::DELETE,
+        &format!("/api/v1/api-tokens/{alice_token_id}"),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::DELETE,
+        &format!("/api/v1/api-tokens/{alice_token_id}"),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "revoke is idempotent");
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::DELETE,
+        "/api/v1/api-tokens/missing-token",
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, _, listed) = call(
+        &w.h.app,
+        Method::GET,
+        "/api/v1/api-tokens",
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    let revoked = listed["tokens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == alice_token_id.as_str())
+        .unwrap();
+    assert!(revoked["revoked_at"].is_string());
+    let (status, _, _) = call_bearer(
+        &w.h.app,
+        Some(&alice_token),
+        &json!({"jsonrpc":"2.0","id":6,"method":"ping"}).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Inactive token owner is rejected with 401 even for a valid token.
+    let (status, eve_token_created) =
+        create_token(&w.h, &w.admin_cookie, &w.eve_id, &["read:inventory"]).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let eve_token = eve_token_created["token"].as_str().unwrap().to_string();
+    let (status, _, _) = call_bearer(
+        &w.h.app,
+        Some(&eve_token),
+        &json!({"jsonrpc":"2.0","id":7,"method":"ping"}).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::PATCH,
+        &format!("/api/v1/users/{}", w.eve_id),
+        Some(&w.admin_cookie),
+        Some(json!({ "is_active": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = call_bearer(
+        &w.h.app,
+        Some(&eve_token),
+        &json!({"jsonrpc":"2.0","id":8,"method":"ping"}).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Token management routes are admin-only.
+    for (method, path, body) in [
+        (Method::GET, "/api/v1/api-tokens".to_string(), None),
+        (
+            Method::POST,
+            "/api/v1/api-tokens".to_string(),
+            Some(json!({ "user_id": w.admin_id, "name": "self", "scopes": ["read:inventory"] })),
+        ),
+        (
+            Method::DELETE,
+            format!("/api/v1/api-tokens/{admin_read_id}"),
+            None,
+        ),
+    ] {
+        let (status, _, _) = call(&w.h.app, method.clone(), &path, Some(&w.eve_cookie), body).await;
+        // eve is deactivated so her session is gone -> 401 (still no access).
+        assert!(
+            status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN,
+            "{method} {path}: {status}"
+        );
+    }
+    for (method, path, body) in [
+        (Method::GET, "/api/v1/api-tokens".to_string(), None),
+        (
+            Method::POST,
+            "/api/v1/api-tokens".to_string(),
+            Some(json!({ "user_id": w.admin_id, "name": "self", "scopes": ["read:inventory"] })),
+        ),
+        (
+            Method::DELETE,
+            format!("/api/v1/api-tokens/{admin_read_id}"),
+            None,
+        ),
+    ] {
+        let (status, _, _) = call(&w.h.app, method.clone(), &path, Some(&w.bob_cookie), body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
+    }
+}

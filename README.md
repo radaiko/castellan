@@ -19,12 +19,13 @@ management (updates, backups, health).
 ## Current state
 
 The Rust core (`core-rs/`) is the product and owns identity (users, groups,
-sessions) plus the M0 site registry and read-only Home Assistant connector.
-The original Python M0 core (`core/castellan/`) is legacy reference code and is
-not developed further.
+sessions, group-based device visibility, HTML dashboards, scoped API tokens and
+an MCP endpoint) plus the M0 site registry and read-only Home Assistant
+connector. The original Python M0 core (`core/castellan/`) is legacy reference
+code and is not developed further.
 
-Not implemented yet (see `PLAN.md`): user/group RBAC, mirroring, dashboards,
-fleet updates, Mode B proxy, mobile shells.
+Not implemented yet (see `PLAN.md`): fine-grained RBAC policy engine,
+mirroring, fleet updates, Mode B proxy, mobile shells.
 
 ## Quick start (dev)
 
@@ -85,12 +86,74 @@ implementation; the Python M0 core above is legacy reference code.
   bootstrap. Alternatively run `castellan create-admin --username NAME` which
   reads the password from the terminal/stdin. Passwords are never accepted on
   the command line or logged.
-- **Sites** (admin-only until RBAC exists): `GET/POST /api/v1/sites`,
-  `GET/PATCH/DELETE /api/v1/sites/{id}`, `POST /api/v1/sites/{id}/sync`,
-  `GET /api/v1/sites/{id}/entities` (`domain`, `q`, `area_id`, `limit`,
-  `offset`) and `GET /api/v1/sites/{id}/areas`. Creating a site syncs it
-  immediately; sync failures are stored in `status.error` while the last-known
-  inventory stays visible.
+- **Sites** (reads authenticated and filtered; mutations admin-only):
+  `GET/POST /api/v1/sites`, `GET/PATCH/DELETE /api/v1/sites/{id}`,
+  `POST /api/v1/sites/{id}/sync`, `GET /api/v1/sites/{id}/entities`
+  (`domain`, `q`, `area_id`, `limit`, `offset`),
+  `GET /api/v1/sites/{id}/areas`, `GET /api/v1/sites/{id}/devices`,
+  `GET/PUT /api/v1/sites/{id}/devices/{device_id}/groups`. Creating a site
+  syncs it immediately; sync failures are stored in `status.error` while the
+  last-known inventory stays visible.
+- **Device inventory and visibility**:
+  - The connector also reads `config/device_registry/list`; each cached entity
+    stores its `device_id` (nullable). Devices are upserted during the same
+    revision-gated `BEGIN IMMEDIATE` sync transaction so group grants survive
+    resyncs; devices that disappear from HA are deleted (their grants cascade).
+    Malformed device/entity identifiers fail the sync and keep the old snapshot.
+  - Visibility is fail closed. Admins see all sites, devices, entities and
+    areas. A non-admin sees a device only when they are a member of a group
+    with a `device_group_access(site_id, device_id, group_id)` row for it.
+    Entities with no `device_id` are admin-only. Sites are listed/readable only
+    when they have at least one visible device; invisible or nonexistent sites
+    return 404. Entity and area reads are filtered to visible devices/areas
+    (floors to floors of visible areas).
+  - `PUT /api/v1/sites/{id}/devices/{device_id}/groups` (admin-only) atomically
+    replaces a device's grants with `{"group_ids": ["<group-id>", ...]}`:
+    site/device/groups must exist, duplicates are removed, at most 100 groups,
+    `[]` clears all grants. `GET` returns the stored `group_ids`. Deleting a
+    group or site cascades grants.
+- **Dashboards** (`/api/v1/dashboards`): admins manage all; non-admins see a
+  dashboard only when a group they belong to is granted it. Create/update/
+  delete/group assignment are admin-only.
+  - `POST /api/v1/dashboards` body `{site_id, name, html, slug?, group_ids?}`:
+    site must exist, name 1–80 chars without control characters, slug
+    `[a-z0-9-]{1,80}` (unique; defaults to `dash-<first8uuid>`), HTML 1–1,000,000
+    bytes. `GET /api/v1/dashboards` lists metadata (never the HTML body) filtered
+    by visibility; `GET /api/v1/dashboards/{id}` returns metadata (plus
+    `group_ids` for admins); `PATCH` changes `name/slug/html/group_ids` and bumps
+    `revision`; `DELETE` removes it; `PUT /api/v1/dashboards/{id}/groups` replaces
+    grants with `{"group_ids": [...]}`.
+  - `GET /api/v1/dashboards/{id}/html` (auth, 404 if not visible) serves the raw
+    stored HTML unmodified with `Content-Type: text/html; charset=utf-8`,
+    `X-Content-Type-Options: nosniff`, `Cache-Control: no-store` and a strict
+    sandboxing CSP:
+    `sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'`.
+    There is deliberately no `allow-same-origin`; the CSP/sandbox is the security
+    boundary for untrusted (including AI-generated) HTML.
+- **Scoped API tokens** (admin-only `/api/v1/api-tokens`): tokens are random
+  `cst_` + 64 hex characters; only their SHA-256 hash is stored. The plaintext is
+  returned exactly once in the `POST` response and never listed or logged.
+  `POST` takes `{user_id, name, scopes}`; allowed scopes are `read:inventory` and
+  `write:dashboards` (deduplicated, non-empty); `write:dashboards` requires an
+  admin token owner (422 otherwise). `GET` lists metadata only
+  (`id,user_id,name,scopes,created_at,last_used_at,revoked_at`);
+  `DELETE /api/v1/api-tokens/{id}` sets `revoked_at` (204; 404 if unknown).
+  MCP auth uses `Authorization: Bearer <token>`; missing/invalid/revoked tokens
+  and inactive owners get 401, and `last_used_at` is updated on successful auth.
+- **MCP endpoint** (`POST /mcp`, JSON-RPC 2.0, stateless streamable HTTP):
+  supports `initialize` (protocol `2025-03-26`), `notifications/initialized`
+  (202, no body), `ping`, `tools/list` and `tools/call`. Tool errors, scope
+  failures and validation failures return `isError: true`; malformed JSON,
+  unknown methods and unknown tools return JSON-RPC errors. Tools reuse the same
+  visibility/validation helpers as REST:
+  - `list_sites`, `list_devices` (`site_id`), `list_entities` (`site_id`,
+    optional `domain/area_id/q/limit/offset`), `list_areas` (`site_id`) —
+    require `read:inventory`.
+  - `list_dashboards` — `read:inventory`; metadata only, visible dashboards.
+  - `list_groups` — `write:dashboards` + admin token owner.
+  - `create_dashboard` (`site_id,name,html`, optional `slug,group_ids`) and
+    `update_dashboard` (`id`, optional `name,html,group_ids`) —
+    `write:dashboards` + admin token owner; same validation as REST.
 - **Connector** (agentless, read-only): GET `/api/config` and `/api/states`
   over REST plus WebSocket registry reads (`config/entity_registry/list`,
   `device_registry/list`, `area_registry/list`, `floor_registry/list`).
@@ -125,8 +188,8 @@ implementation; the Python M0 core above is legacy reference code.
   `CASTELLAN_COOKIE_SECURE` (true), `CASTELLAN_SYNC_SECONDS` (60),
   `CASTELLAN_NO_LOOP`, `CASTELLAN_TOKEN_ENVS` (allowlist of site token
   variable names), `RUST_LOG`, plus the allowlisted site token variables.
-- **Not in this slice yet**: roles with allow/deny grants (RBAC policy engine),
-  audit log, filtered user-facing views, TOTP/passkeys, OIDC, Postgres, web UI.
+- **Not in this slice yet**: fine-grained allow/deny RBAC policy engine, audit
+  log, TOTP/passkeys, OIDC, Postgres, web UI.
 - **Security hardening (post-review)**:
   - Per-username login throttle (10 failures / 15 min → HTTP 429 +
     `Retry-After`; unknown usernames tracked identically; success resets), same
@@ -191,19 +254,75 @@ when SQLite is unreachable. SQLite lives in the `/data` volume. (Podman's
 default OCI image format ignores `HEALTHCHECK`; pass `--format docker` to
 `podman build` if you want it.)
 
-## API (legacy Python M0 reference; the Rust core exposes the same site routes admin-only, plus auth/users/groups)
+## API (Rust core; plus the legacy Python M0 routes for sites)
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/healthz` | liveness + version |
+| GET | `/healthz` | liveness (no version disclosure) |
 | GET | `/` | minimal site overview page |
-| GET | `/api/v1/sites` | list sites with sync status |
-| POST | `/api/v1/sites` | add site `{name,url,token_env}` and sync it |
-| GET | `/api/v1/sites/{id}` | site + status |
-| POST | `/api/v1/sites/{id}/sync` | re-sync one site |
-| GET | `/api/v1/sites/{id}/entities` | cached entities (`domain`, `q`, `area_id`, `limit`, `offset`) |
-| GET | `/api/v1/sites/{id}/areas` | cached areas + floors |
-| DELETE | `/api/v1/sites/{id}` | remove site and cache |
+| GET | `/api/v1/sites` | list visible sites with sync status (filtered for non-admins) |
+| POST | `/api/v1/sites` | add site `{name,url,token_env}` and sync it (admin) |
+| GET | `/api/v1/sites/{id}` | site + status (404 if not visible; admin sees all) |
+| POST | `/api/v1/sites/{id}/sync` | re-sync one site (admin) |
+| GET | `/api/v1/sites/{id}/devices` | visible devices with area/floor names |
+| GET | `/api/v1/sites/{id}/devices/{device_id}/groups` | device group grants (admin) |
+| PUT | `/api/v1/sites/{id}/devices/{device_id}/groups` | replace device grants `{group_ids}` (admin) |
+| GET | `/api/v1/sites/{id}/entities` | visible cached entities (`domain`, `q`, `area_id`, `limit`, `offset`) |
+| GET | `/api/v1/sites/{id}/areas` | visible cached areas + floors |
+| DELETE | `/api/v1/sites/{id}` | remove site and cache (admin; cascades devices/grants) |
+| GET/POST | `/api/v1/dashboards` | list visible metadata / create dashboard (admin) |
+| GET/PATCH/DELETE | `/api/v1/dashboards/{id}` | metadata / update+bump revision (admin) / delete (admin) |
+| PUT | `/api/v1/dashboards/{id}/groups` | replace dashboard grants `{group_ids}` (admin) |
+| GET | `/api/v1/dashboards/{id}/html` | raw HTML with sandboxing CSP (404 if not visible) |
+| GET/POST | `/api/v1/api-tokens` | list token metadata / create token (admin; plaintext once) |
+| DELETE | `/api/v1/api-tokens/{id}` | revoke token (admin) |
+| POST | `/mcp` | scoped MCP JSON-RPC endpoint (`Authorization: Bearer <token>`) |
+
+### Devices, dashboards and MCP curl workflow
+
+No real tokens are shown here; replace `$SESSION`, `$API_TOKEN`, `$SITE_ID`,
+`$GROUP_ID`, `$DASH_ID` with your own values (session cookie from login; API
+token only exists in the create response).
+
+```bash
+# Admin login (cookie session) and create a site (syncs inventory).
+curl -s -c cookies.txt -X POST localhost:8080/api/v1/auth/login \
+  -H 'content-type: application/json' \
+  -d '{"username":"owner","password":"'"$ADMIN_PASSWORD"'"}'
+curl -s -b cookies.txt -X POST localhost:8080/api/v1/sites \
+  -H 'content-type: application/json' \
+  -d '{"name":"Home","url":"http://10.0.0.11:8123","token_env":"HA_HOME_TOKEN"}'
+
+# Grant one device to a group, then read the inventory back.
+curl -s -b cookies.txt -X PUT \
+  "localhost:8080/api/v1/sites/$SITE_ID/devices/$DEVICE_ID/groups" \
+  -H 'content-type: application/json' -d '{"group_ids":["'"$GROUP_ID"'"]}'
+curl -s -b cookies.txt "localhost:8080/api/v1/sites/$SITE_ID/devices"
+curl -s -b cookies.txt "localhost:8080/api/v1/sites/$SITE_ID/entities"
+
+# Create a dashboard visible to that group; fetch metadata and sandboxed HTML.
+curl -s -b cookies.txt -X POST localhost:8080/api/v1/dashboards \
+  -H 'content-type: application/json' \
+  -d '{"site_id":"'"$SITE_ID"'","name":"Home","slug":"home", \
+       "html":"<h1>Home</h1>","group_ids":["'"$GROUP_ID"'"]}'
+curl -s -b cookies.txt "localhost:8080/api/v1/dashboards/$DASH_ID"
+curl -s -i -b cookies.txt "localhost:8080/api/v1/dashboards/$DASH_ID/html"
+
+# Create an admin MCP token (plaintext shown once) and call /mcp.
+curl -s -b cookies.txt -X POST localhost:8080/api/v1/api-tokens \
+  -H 'content-type: application/json' \
+  -d '{"user_id":"'"$ADMIN_USER_ID"'","name":"ai", \
+       "scopes":["read:inventory","write:dashboards"]}'
+curl -s -X POST localhost:8080/mcp -H "authorization: Bearer $API_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call", \
+       "params":{"name":"list_devices","arguments":{"site_id":"'"$SITE_ID"'"}}}'
+curl -s -X POST localhost:8080/mcp -H "authorization: Bearer $API_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_dashboard", \
+       "arguments":{"site_id":"'"$SITE_ID"'","name":"AI","html":"<h1>AI</h1>", \
+       "group_ids":["'"$GROUP_ID"'"]}}}'
+```
 
 ## Layout
 

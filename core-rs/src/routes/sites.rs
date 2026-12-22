@@ -1,4 +1,5 @@
-//! Site registry and read-only inventory routes (admin-only until RBAC).
+//! Site registry and read-only inventory routes. Mutations are admin-only;
+//! site/inventory reads are authenticated and filtered by device visibility.
 //! Source-available, All Rights Reserved (see LICENSE).
 
 use axum::extract::{Path, Query, State};
@@ -6,12 +7,13 @@ use axum::http::StatusCode;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{self, AdminUser};
+use crate::auth::{self, AdminUser, CurrentUser};
 use crate::connector;
 use crate::error::{is_unique_violation, AppError};
 use crate::models::{SiteView, SITE_COLUMNS};
 use crate::state::AppState;
 use crate::sync;
+use crate::visibility;
 
 fn validate_site_name(raw: &str) -> Result<String, AppError> {
     let name = raw.trim();
@@ -43,9 +45,9 @@ fn validate_url(raw: &str) -> Result<String, AppError> {
 
 pub async fn list_sites(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    current: CurrentUser,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let sites = sync::list_sites(&state).await?;
+    let sites = visibility::list_visible_sites(&state, &current.user).await?;
     Ok(Json(serde_json::json!({ "sites": sites })))
 }
 
@@ -105,9 +107,12 @@ pub async fn create_site(
 
 pub async fn get_site(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    current: CurrentUser,
     Path(id): Path<String>,
 ) -> Result<Json<SiteView>, AppError> {
+    if !visibility::site_visible(&state, &id, &current.user).await? {
+        return Err(AppError::NotFound("site not found".to_string()));
+    }
     sync::load_site(&state, &id)
         .await?
         .map(Json)
@@ -225,6 +230,7 @@ pub struct EntityView {
     pub domain: String,
     pub friendly_name: Option<String>,
     pub state: Option<String>,
+    pub device_id: Option<String>,
     pub area_id: Option<String>,
     pub area_name: Option<String>,
     pub floor_id: Option<String>,
@@ -234,151 +240,87 @@ pub struct EntityView {
 
 pub async fn list_entities(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    current: CurrentUser,
     Path(id): Path<String>,
     Query(params): Query<EntityParams>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    sync::load_site(&state, &id)
+    let filters = visibility::validate_entity_filters(
+        params.domain.as_deref(),
+        params.area_id.as_deref(),
+        params.q.as_deref(),
+        params.limit,
+        params.offset,
+    )?;
+    let page = visibility::list_visible_entities(&state, &id, &current.user, &filters)
         .await?
         .ok_or_else(|| AppError::NotFound("site not found".to_string()))?;
-
-    let limit = params.limit.unwrap_or(100).clamp(1, 500);
-    let offset = params.offset.unwrap_or(0).max(0);
-    let domain = params
-        .domain
-        .map(|d| d.trim().to_string())
-        .filter(|d| !d.is_empty());
-    if domain.as_deref().is_some_and(|d| d.len() > 64) {
-        return Err(AppError::Unprocessable(
-            "domain must be at most 64 characters".to_string(),
-        ));
-    }
-    let area_id = params
-        .area_id
-        .map(|a| a.trim().to_string())
-        .filter(|a| !a.is_empty());
-    if area_id.as_deref().is_some_and(|a| a.len() > 128) {
-        return Err(AppError::Unprocessable(
-            "area_id must be at most 128 characters".to_string(),
-        ));
-    }
-    let q = params
-        .q
-        .map(|q| q.trim().to_lowercase())
-        .filter(|q| !q.is_empty());
-    if q.as_deref().is_some_and(|q| q.chars().count() > 128) {
-        return Err(AppError::Unprocessable(
-            "q must be at most 128 characters".to_string(),
-        ));
-    }
-
-    let total: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM entities WHERE site_id = ? \
-         AND (? IS NULL OR domain = ?) \
-         AND (? IS NULL OR area_id = ?) \
-         AND (? IS NULL OR instr(lower(entity_id), ?) > 0 \
-              OR instr(lower(coalesce(friendly_name, '')), ?) > 0)",
-    )
-    .bind(&id)
-    .bind(domain.as_deref())
-    .bind(domain.as_deref())
-    .bind(area_id.as_deref())
-    .bind(area_id.as_deref())
-    .bind(q.as_deref())
-    .bind(q.as_deref())
-    .bind(q.as_deref())
-    .fetch_one(&state.pool)
-    .await?;
-
-    use sqlx::Row;
-    let rows = sqlx::query(
-        "SELECT entity_id, domain, friendly_name, state, area_id, area_name, \
-         floor_id, floor_name, last_updated FROM entities WHERE site_id = ? \
-         AND (? IS NULL OR domain = ?) \
-         AND (? IS NULL OR area_id = ?) \
-         AND (? IS NULL OR instr(lower(entity_id), ?) > 0 \
-              OR instr(lower(coalesce(friendly_name, '')), ?) > 0) \
-         ORDER BY entity_id LIMIT ? OFFSET ?",
-    )
-    .bind(&id)
-    .bind(domain.as_deref())
-    .bind(domain.as_deref())
-    .bind(area_id.as_deref())
-    .bind(area_id.as_deref())
-    .bind(q.as_deref())
-    .bind(q.as_deref())
-    .bind(q.as_deref())
-    .bind(limit)
-    .bind(offset)
-    .fetch_all(&state.pool)
-    .await?;
-
-    let entities = rows
-        .iter()
-        .map(|row| {
-            Ok(EntityView {
-                entity_id: row.try_get("entity_id")?,
-                domain: row.try_get("domain")?,
-                friendly_name: row.try_get("friendly_name")?,
-                state: row.try_get("state")?,
-                area_id: row.try_get("area_id")?,
-                area_name: row.try_get("area_name")?,
-                floor_id: row.try_get("floor_id")?,
-                floor_name: row.try_get("floor_name")?,
-                last_updated: row.try_get("last_updated")?,
-            })
-        })
-        .collect::<Result<Vec<_>, sqlx::Error>>()?;
-
     Ok(Json(serde_json::json!({
-        "total": total,
-        "limit": limit,
-        "offset": offset,
-        "entities": entities,
+        "total": page.total,
+        "limit": page.limit,
+        "offset": page.offset,
+        "entities": page.entities,
     })))
 }
 
 pub async fn list_areas(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    current: CurrentUser,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    sync::load_site(&state, &id)
+    visibility::list_visible_areas(&state, &id, &current.user)
+        .await?
+        .map(Json)
+        .ok_or_else(|| AppError::NotFound("site not found".to_string()))
+}
+
+pub async fn list_devices(
+    State(state): State<AppState>,
+    current: CurrentUser,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let devices = visibility::list_visible_devices(&state, &id, &current.user)
         .await?
         .ok_or_else(|| AppError::NotFound("site not found".to_string()))?;
-    use sqlx::Row;
-    let areas = sqlx::query(
-        "SELECT area_id, name, floor_id, floor_name FROM areas WHERE site_id = ? ORDER BY area_id",
-    )
-    .bind(&id)
-    .fetch_all(&state.pool)
-    .await?
-    .iter()
-    .map(|row| {
-        Ok(serde_json::json!({
-            "area_id": row.try_get::<String, _>("area_id")?,
-            "name": row.try_get::<Option<String>, _>("name")?,
-            "floor_id": row.try_get::<Option<String>, _>("floor_id")?,
-            "floor_name": row.try_get::<Option<String>, _>("floor_name")?,
-        }))
-    })
-    .collect::<Result<Vec<_>, sqlx::Error>>()?;
-    let floors =
-        sqlx::query("SELECT floor_id, name FROM floors WHERE site_id = ? ORDER BY floor_id")
-            .bind(&id)
-            .fetch_all(&state.pool)
-            .await?
-            .iter()
-            .map(|row| {
-                Ok(serde_json::json!({
-                    "floor_id": row.try_get::<String, _>("floor_id")?,
-                    "name": row.try_get::<Option<String>, _>("name")?,
-                }))
-            })
-            .collect::<Result<Vec<_>, sqlx::Error>>()?;
-    Ok(Json(
-        serde_json::json!({ "areas": areas, "floors": floors }),
-    ))
+    Ok(Json(serde_json::json!({
+        "site_id": id,
+        "devices": devices,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct DeviceGroupsRequest {
+    pub group_ids: Vec<String>,
+}
+
+pub async fn get_device_groups(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+    Path((site_id, device_id)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let group_ids = visibility::list_device_groups(&state, &site_id, &device_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("device not found".to_string()))?;
+    Ok(Json(serde_json::json!({
+        "site_id": site_id,
+        "device_id": device_id,
+        "group_ids": group_ids,
+    })))
+}
+
+pub async fn put_device_groups(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+    Path((site_id, device_id)): Path<(String, String)>,
+    Json(req): Json<DeviceGroupsRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let group_ids = visibility::set_device_groups(&state, &site_id, &device_id, &req.group_ids)
+        .await?
+        .ok_or_else(|| AppError::NotFound("device not found".to_string()))?;
+    Ok(Json(serde_json::json!({
+        "site_id": site_id,
+        "device_id": device_id,
+        "group_ids": group_ids,
+    })))
 }
 
 // Referenced so the shared column list stays single-sourced.

@@ -1,7 +1,10 @@
 //! HTTP routes. Source-available, All Rights Reserved (see LICENSE).
 
+pub mod api_tokens;
 pub mod auth;
+pub mod dashboards;
 pub mod groups;
+pub mod mcp;
 pub mod sites;
 pub mod users;
 
@@ -135,6 +138,39 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/sites/{id}/sync", post(sites::trigger_sync))
         .route("/api/v1/sites/{id}/entities", get(sites::list_entities))
         .route("/api/v1/sites/{id}/areas", get(sites::list_areas))
+        .route("/api/v1/sites/{id}/devices", get(sites::list_devices))
+        .route(
+            "/api/v1/sites/{id}/devices/{device_id}/groups",
+            get(sites::get_device_groups).put(sites::put_device_groups),
+        )
+        .route(
+            "/api/v1/dashboards",
+            get(dashboards::list_dashboards).post(dashboards::create_dashboard),
+        )
+        .route(
+            "/api/v1/dashboards/{id}",
+            get(dashboards::get_dashboard)
+                .patch(dashboards::update_dashboard)
+                .delete(dashboards::delete_dashboard),
+        )
+        .route(
+            "/api/v1/dashboards/{id}/groups",
+            put(dashboards::put_dashboard_groups),
+        )
+        .route(
+            "/api/v1/dashboards/{id}/html",
+            get(dashboards::get_dashboard_html),
+        )
+        .route(
+            "/api/v1/api-tokens",
+            get(api_tokens::list_tokens).post(api_tokens::create_token),
+        )
+        .route(
+            "/api/v1/api-tokens/{id}",
+            axum::routing::delete(api_tokens::revoke_token),
+        )
+        .route("/mcp", post(mcp::mcp_endpoint))
+        .layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024))
         .layer(middleware::from_fn(security_headers))
         .with_state(state)
 }

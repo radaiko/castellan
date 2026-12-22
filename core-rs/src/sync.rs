@@ -175,6 +175,7 @@ async fn sync_site_locked(
                     tracing::info!(
                         site_id = %site_id,
                         entities = inventory.entities.len(),
+                        devices = inventory.devices.len(),
                         areas = inventory.areas.len(),
                         floors = inventory.floors.len(),
                         "site sync succeeded"
@@ -243,6 +244,53 @@ async fn insert_areas(
     Ok(())
 }
 
+async fn insert_devices(
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    site_id: &str,
+    devices: &[connector::Device],
+) -> Result<(), sqlx::Error> {
+    // Upsert (not INSERT OR REPLACE) so device_group_access grants survive a
+    // resync; rows only disappear, and grants cascade, when a device is gone.
+    for chunk in devices.chunks(INSERT_CHUNK) {
+        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+            "INSERT INTO devices (site_id, device_id, name, manufacturer, model, area_id) ",
+        );
+        qb.push_values(chunk, |mut b, device| {
+            b.push_bind(site_id)
+                .push_bind(&device.device_id)
+                .push_bind(&device.name)
+                .push_bind(&device.manufacturer)
+                .push_bind(&device.model)
+                .push_bind(&device.area_id);
+        });
+        qb.push(
+            " ON CONFLICT(site_id, device_id) DO UPDATE SET \
+             name = excluded.name, manufacturer = excluded.manufacturer, \
+             model = excluded.model, area_id = excluded.area_id",
+        );
+        qb.build().execute(&mut **tx).await?;
+    }
+    Ok(())
+}
+
+async fn delete_missing_devices(
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    site_id: &str,
+    devices: &[connector::Device],
+) -> Result<(), sqlx::Error> {
+    let ids: Vec<&str> = devices.iter().map(|d| d.device_id.as_str()).collect();
+    let ids_json = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_string());
+    sqlx::query(
+        "DELETE FROM devices WHERE site_id = ? \
+         AND device_id NOT IN (SELECT value FROM json_each(?))",
+    )
+    .bind(site_id)
+    .bind(ids_json)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 async fn insert_entities(
     tx: &mut sqlx::Transaction<'_, Sqlite>,
     site_id: &str,
@@ -251,7 +299,7 @@ async fn insert_entities(
     for chunk in entities.chunks(INSERT_CHUNK) {
         let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
             "INSERT OR REPLACE INTO entities \
-             (site_id, entity_id, domain, friendly_name, state, area_id, area_name, \
+             (site_id, entity_id, domain, friendly_name, state, device_id, area_id, area_name, \
               floor_id, floor_name, last_updated) ",
         );
         qb.push_values(chunk, |mut b, entity| {
@@ -260,6 +308,7 @@ async fn insert_entities(
                 .push_bind(&entity.domain)
                 .push_bind(&entity.friendly_name)
                 .push_bind(&entity.state)
+                .push_bind(&entity.device_id)
                 .push_bind(&entity.area_id)
                 .push_bind(&entity.area_name)
                 .push_bind(&entity.floor_id)
@@ -306,6 +355,8 @@ async fn replace_inventory(
 
     insert_floors(&mut tx, site_id, &inventory.floors).await?;
     insert_areas(&mut tx, site_id, &inventory.areas).await?;
+    insert_devices(&mut tx, site_id, &inventory.devices).await?;
+    delete_missing_devices(&mut tx, site_id, &inventory.devices).await?;
     insert_entities(&mut tx, site_id, &inventory.entities).await?;
 
     let unavailable = inventory
