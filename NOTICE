@@ -1,0 +1,13 @@
+Castellan
+Copyright (c) 2026 Aiko Radlingmayr. All rights reserved.
+
+This repository is source-available for viewing and review only; see LICENSE.
+It is not open source.
+
+Third-party components
+----------------------
+
+No third-party code is currently vendored in this repository. When code is
+adopted (for example Home Assistant frontend components, Apache License 2.0),
+it will be kept in clearly separated files/directories with its original
+headers and listed here with its licence and copyright notice.
