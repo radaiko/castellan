@@ -13,6 +13,7 @@ use serde::Serialize;
 use sqlx::{QueryBuilder, Transaction};
 use sqlx::{Row, Sqlite, SqliteConnection};
 
+use crate::auth::CurrentUser;
 use crate::error::AppError;
 use crate::models::{SiteSummary, SiteView, UserView, SITE_COLUMNS};
 use crate::state::AppState;
@@ -636,11 +637,16 @@ async fn replace_device_groups_tx(
 /// group ids after read-back.
 pub async fn set_device_groups(
     state: &AppState,
+    current: &CurrentUser,
     site_id: &str,
     device_id: &str,
     raw_group_ids: &[String],
 ) -> Result<Option<Vec<String>>, AppError> {
     let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    if let Err(err) = crate::auth::authorize_admin_in_tx(&mut tx, current).await {
+        tx.rollback().await?;
+        return Err(err);
+    }
     let Some(absent) = device_absent(&mut tx, site_id, device_id).await? else {
         tx.rollback().await?;
         return Ok(None);

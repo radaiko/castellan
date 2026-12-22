@@ -64,7 +64,7 @@ const TOKEN_COLUMNS: &str = "id, user_id, name, scopes, created_at, last_used_at
 
 pub async fn create_token(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    admin: AdminUser,
     Json(req): Json<CreateTokenRequest>,
 ) -> Result<(StatusCode, Json<CreateTokenResponse>), AppError> {
     let name = api_tokens::validate_token_name(&req.name)?;
@@ -75,12 +75,13 @@ pub async fn create_token(
     let token = api_tokens::generate_api_token();
     let token_hash = auth::sha256_hex(&token);
 
-    // Owner validation and token insertion share one BEGIN IMMEDIATE write
-    // transaction, which is the same serialization point used by user
-    // demotion/deactivation and password resets. Either the token is inserted
-    // before those account changes (and their revocation then covers it), or
-    // it is created after them against the new owner state.
+    // Admin authorization, owner validation and token insertion share one
+    // BEGIN IMMEDIATE write transaction, the same serialization point used by
+    // user demotion/deactivation and password resets. Either the token is
+    // inserted before those account changes (and their revocation then covers
+    // it), or it is created after them against the new state.
     let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    auth::authorize_admin_in_tx(&mut tx, &admin.0).await?;
     let row = sqlx::query("SELECT is_admin, is_active FROM users WHERE id = ?")
         .bind(&req.user_id)
         .fetch_optional(&mut *tx)
@@ -178,17 +179,21 @@ pub async fn list_tokens(
 
 pub async fn revoke_token(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    admin: AdminUser,
     Path(id): Path<String>,
 ) -> Result<StatusCode, AppError> {
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    auth::authorize_admin_in_tx(&mut tx, &admin.0).await?;
     let result =
         sqlx::query("UPDATE api_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?")
             .bind(auth::now_iso())
             .bind(&id)
-            .execute(&state.pool)
+            .execute(&mut *tx)
             .await?;
     if result.rows_affected() == 0 {
+        tx.rollback().await?;
         return Err(AppError::NotFound("token not found".to_string()));
     }
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }

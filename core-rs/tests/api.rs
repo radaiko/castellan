@@ -1272,10 +1272,10 @@ async fn concurrent_admin_demotions_cannot_remove_all_admins() {
     assert_eq!(
         statuses
             .iter()
-            .filter(|s| **s == StatusCode::CONFLICT)
+            .filter(|s| **s == StatusCode::FORBIDDEN)
             .count(),
         1,
-        "the other demotion must be refused: {statuses:?}"
+        "the other demotion must fail live admin revalidation: {statuses:?}"
     );
 
     // Read-back: at least one active admin remains.

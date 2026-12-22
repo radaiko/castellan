@@ -132,7 +132,7 @@ pub struct CreateUserRequest {
 
 pub async fn create_user(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    admin: AdminUser,
     Json(req): Json<CreateUserRequest>,
 ) -> Result<(StatusCode, Json<UserView>), AppError> {
     let username = auth::normalize_username(&req.username)?;
@@ -146,6 +146,8 @@ pub async fn create_user(
     let id = uuid::Uuid::new_v4().to_string();
     let now = auth::now_iso();
 
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    auth::authorize_admin_in_tx(&mut tx, &admin.0).await?;
     let result = sqlx::query(
         "INSERT INTO users (id, username, display_name, password_hash, is_admin, is_active, created_at, updated_at) \
          VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
@@ -157,16 +159,18 @@ pub async fn create_user(
     .bind(req.is_admin as i64)
     .bind(&now)
     .bind(&now)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await;
 
     match result {
         Ok(_) => {}
         Err(err) if is_unique_violation(&err) => {
+            tx.rollback().await?;
             return Err(AppError::Conflict("username already exists".to_string()));
         }
         Err(err) => return Err(err.into()),
     }
+    tx.commit().await?;
 
     Ok((
         StatusCode::CREATED,
@@ -192,6 +196,7 @@ pub async fn update_user(
     // the user between our read and our write (no lost update, and the
     // last-active-admin check below sees committed state).
     let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    auth::authorize_admin_in_tx(&mut tx, &admin.0).await?;
     let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {USER_COLUMNS} FROM users WHERE id = ?"
     )))
@@ -231,23 +236,26 @@ pub async fn update_user(
     }
 
     let now = auth::now_iso();
+    let transition = existing.is_admin != is_admin || existing.is_active != is_active;
     sqlx::query(
-        "UPDATE users SET display_name = ?, is_admin = ?, is_active = ?, updated_at = ? WHERE id = ?",
+        "UPDATE users SET display_name = ?, is_admin = ?, is_active = ?, updated_at = ?, \
+         security_version = security_version + ? WHERE id = ?",
     )
     .bind(&display_name)
     .bind(is_admin as i64)
     .bind(is_active as i64)
     .bind(&now)
+    .bind(transition as i64)
     .bind(&id)
     .execute(&mut *tx)
     .await?;
 
-    if existing.is_admin != is_admin || existing.is_active != is_active {
-        // Any role or activation transition invalidates prior API tokens,
-        // including deactivation (so tokens cannot be used while inactive and
-        // cannot silently revive if the account is later reactivated),
-        // reactivation itself (fails closed against legacy tokens) and admin
-        // promotion/demotion.
+    if transition {
+        // Any role or activation transition bumps the security version and
+        // invalidates prior API tokens, including deactivation (so tokens
+        // cannot be used while inactive and cannot silently revive if the
+        // account is later reactivated), reactivation itself (fails closed
+        // against legacy tokens) and admin promotion/demotion.
         auth::revoke_user_api_tokens_conn(&mut tx, &id).await?;
     }
     if !is_active {
@@ -277,16 +285,20 @@ pub async fn delete_user(
         ));
     }
     // Atomic guard: deleting the last active admin is refused in the statement
-    // itself, not by a separate check-then-delete.
+    // itself, not by a separate check-then-delete. The live admin authorization
+    // check shares the same write transaction as the delete.
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    auth::authorize_admin_in_tx(&mut tx, &admin.0).await?;
     let result = sqlx::query(
         "DELETE FROM users WHERE id = ? \
            AND (NOT (is_admin = 1 AND is_active = 1) \
                 OR EXISTS (SELECT 1 FROM users u2 WHERE u2.is_admin = 1 AND u2.is_active = 1 AND u2.id != users.id))",
     )
     .bind(&id)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await?;
     if result.rows_affected() == 0 {
+        tx.rollback().await?;
         if get_user_or_404(&state, &id).await.is_err() {
             return Err(AppError::NotFound("user not found".to_string()));
         }
@@ -294,6 +306,7 @@ pub async fn delete_user(
             "cannot remove the last active admin".to_string(),
         ));
     }
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -313,14 +326,20 @@ pub async fn admin_set_password(
     let _slot = state.try_hash_slot()?;
     let hash = auth::hash_password(req.password).await?;
     // Password reset, session invalidation and API-token revocation are one
-    // transaction: a token issued before the reset cannot survive it.
+    // transaction, guarded by the live admin session revalidated under the
+    // same write lock, so neither a stale admin nor a token issued before the
+    // reset can survive it.
     let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
-    let updated = sqlx::query("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
-        .bind(&hash)
-        .bind(auth::now_iso())
-        .bind(&id)
-        .execute(&mut *tx)
-        .await?;
+    auth::authorize_admin_in_tx(&mut tx, &admin.0).await?;
+    let updated = sqlx::query(
+        "UPDATE users SET password_hash = ?, updated_at = ?, \
+         security_version = security_version + 1 WHERE id = ?",
+    )
+    .bind(&hash)
+    .bind(auth::now_iso())
+    .bind(&id)
+    .execute(&mut *tx)
+    .await?;
     if updated.rows_affected() == 0 {
         tx.rollback().await?;
         return Err(AppError::NotFound("user not found".to_string()));

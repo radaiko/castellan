@@ -6,7 +6,7 @@
 use sqlx::{QueryBuilder, Sqlite};
 use zeroize::Zeroizing;
 
-use crate::auth;
+use crate::auth::{self, CurrentUser};
 use crate::connector;
 use crate::error::AppError;
 use crate::models::{SiteRecord, SiteView};
@@ -23,12 +23,17 @@ async fn record_failure(
     site_id: &str,
     expected_revision: i64,
     message: &str,
+    auth: Option<&CurrentUser>,
 ) -> Result<(), AppError> {
     let safe: String = message
         .chars()
         .filter(|c| !c.is_control())
         .take(300)
         .collect();
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    if let Some(current) = auth {
+        auth::authorize_admin_in_tx(&mut tx, current).await?;
+    }
     sqlx::query(
         "UPDATE site_status SET ok = 0, error = ? WHERE site_id = ? \
          AND EXISTS (SELECT 1 FROM sites WHERE id = ? AND revision = ?)",
@@ -37,8 +42,9 @@ async fn record_failure(
     .bind(site_id)
     .bind(site_id)
     .bind(expected_revision)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -88,13 +94,17 @@ fn load_sync_record(row: &sqlx::sqlite::SqliteRow) -> Result<SiteRecord, sqlx::E
 /// Concurrency: the global sync slot bounds how many syncs run at once, and
 /// the per-site lock serializes syncs of the same site. Results from a sync
 /// whose site configuration changed while it was in flight are discarded.
-pub async fn sync_site(state: &AppState, site_id: &str) -> Result<SiteView, AppError> {
+pub async fn sync_site(
+    state: &AppState,
+    site_id: &str,
+    auth: Option<&CurrentUser>,
+) -> Result<SiteView, AppError> {
     // Take the per-site lock before a global slot so queued same-site syncs do
     // not consume global permits while they wait.
     let site_lock = state.site_sync_lock(site_id);
     let _guard = site_lock.lock().await;
     let slot = state.try_sync_slot()?;
-    sync_site_locked(state, site_id, slot).await
+    sync_site_locked(state, site_id, slot, auth).await
 }
 
 /// Run a sync with a slot the caller already reserved (used by `create_site`
@@ -103,16 +113,18 @@ pub async fn sync_site_with_slot(
     state: &AppState,
     site_id: &str,
     slot: tokio::sync::OwnedSemaphorePermit,
+    auth: Option<&CurrentUser>,
 ) -> Result<SiteView, AppError> {
     let site_lock = state.site_sync_lock(site_id);
     let _guard = site_lock.lock().await;
-    sync_site_locked(state, site_id, slot).await
+    sync_site_locked(state, site_id, slot, auth).await
 }
 
 async fn sync_site_locked(
     state: &AppState,
     site_id: &str,
     _slot: tokio::sync::OwnedSemaphorePermit,
+    auth: Option<&CurrentUser>,
 ) -> Result<SiteView, AppError> {
     let site: Option<SiteRecord> =
         sqlx::query("SELECT id, url, token_env, revision FROM sites WHERE id = ?")
@@ -137,6 +149,7 @@ async fn sync_site_locked(
             site_id,
             site.revision,
             "token_env is not in the operator allowlist (CASTELLAN_TOKEN_ENVS)",
+            auth,
         )
         .await?;
         return load_site(state, site_id)
@@ -152,6 +165,7 @@ async fn sync_site_locked(
                 site_id,
                 site.revision,
                 &format!("environment variable {} is not set", site.token_env),
+                auth,
             )
             .await?;
             return load_site(state, site_id)
@@ -167,10 +181,10 @@ async fn sync_site_locked(
     match result {
         Err(err) => {
             tracing::warn!(site_id = %site_id, error = %err, "site sync failed");
-            record_failure(state, site_id, expected_revision, &err).await?;
+            record_failure(state, site_id, expected_revision, &err, auth).await?;
         }
         Ok(inventory) => {
-            match replace_inventory(state, site_id, expected_revision, &inventory).await {
+            match replace_inventory(state, site_id, expected_revision, &inventory, auth).await {
                 Ok(true) => {
                     tracing::info!(
                         site_id = %site_id,
@@ -188,12 +202,20 @@ async fn sync_site_locked(
                     );
                 }
                 Err(err) => {
-                    tracing::warn!(site_id = %site_id, error = %err, "could not store site inventory");
+                    if matches!(err, AppError::Unauthorized(_) | AppError::Forbidden(_)) {
+                        return Err(err);
+                    }
+                    tracing::warn!(
+                        site_id = %site_id,
+                        error = %err.message(),
+                        "could not store site inventory"
+                    );
                     record_failure(
                         state,
                         site_id,
                         expected_revision,
                         "failed to store inventory",
+                        auth,
                     )
                     .await?;
                 }
@@ -362,8 +384,12 @@ async fn replace_inventory(
     site_id: &str,
     expected_revision: i64,
     inventory: &connector::Inventory,
-) -> Result<bool, sqlx::Error> {
+    auth: Option<&CurrentUser>,
+) -> Result<bool, AppError> {
     let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    if let Some(current) = auth {
+        auth::authorize_admin_in_tx(&mut tx, current).await?;
+    }
 
     let revision: Option<i64> = sqlx::query_scalar("SELECT revision FROM sites WHERE id = ?")
         .bind(site_id)
@@ -417,7 +443,7 @@ async fn replace_inventory(
     .await?;
     if updated.rows_affected() != 1 {
         tx.rollback().await?;
-        return Err(sqlx::Error::RowNotFound);
+        return Err(sqlx::Error::RowNotFound.into());
     }
 
     tx.commit().await?;
@@ -433,7 +459,7 @@ pub async fn sync_all(state: &AppState) {
     match ids {
         Ok(ids) => {
             for id in ids {
-                if let Err(err) = sync_site(state, &id).await {
+                if let Err(err) = sync_site(state, &id, None).await {
                     tracing::warn!(site_id = %id, error = %err.message(), "sync skipped");
                 }
             }

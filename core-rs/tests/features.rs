@@ -3229,11 +3229,11 @@ async fn mcp_dashboard_write_rechecks_live_token_in_transaction() {
         w.h.pool.clone(),
         Config::for_tests(w.h._dir.path().join("x.db")),
     );
-    let write_auth = castellan_core::dashboards::WriteAuth {
-        token_hash: &token_hash,
-        scope: castellan_core::api_tokens::SCOPE_WRITE_DASHBOARDS,
-        require_admin: true,
-    };
+    let write_auth = castellan_core::dashboards::WriteAuth::token(
+        &token_hash,
+        castellan_core::api_tokens::SCOPE_WRITE_DASHBOARDS,
+        true,
+    );
     let err = castellan_core::dashboards::create_dashboard(
         &state,
         &w.admin_id,
@@ -3265,11 +3265,11 @@ async fn mcp_dashboard_write_rechecks_live_token_in_transaction() {
         .execute(&w.h.pool)
         .await
         .unwrap();
-    let demoted_auth = castellan_core::dashboards::WriteAuth {
-        token_hash: &active_hash,
-        scope: castellan_core::api_tokens::SCOPE_WRITE_DASHBOARDS,
-        require_admin: true,
-    };
+    let demoted_auth = castellan_core::dashboards::WriteAuth::token(
+        &active_hash,
+        castellan_core::api_tokens::SCOPE_WRITE_DASHBOARDS,
+        true,
+    );
     let err = castellan_core::dashboards::create_dashboard(
         &state,
         &w.admin_id,
@@ -3300,11 +3300,11 @@ async fn mcp_dashboard_write_rechecks_live_token_in_transaction() {
         create_token(&w.h, &w.admin_cookie, &w.admin_id, &["read:inventory"]).await;
     assert_eq!(status, StatusCode::CREATED, "{read_only}");
     let read_hash = auth::sha256_hex(read_only["token"].as_str().unwrap());
-    let missing_scope = castellan_core::dashboards::WriteAuth {
-        token_hash: &read_hash,
-        scope: castellan_core::api_tokens::SCOPE_WRITE_DASHBOARDS,
-        require_admin: true,
-    };
+    let missing_scope = castellan_core::dashboards::WriteAuth::token(
+        &read_hash,
+        castellan_core::api_tokens::SCOPE_WRITE_DASHBOARDS,
+        true,
+    );
     let err = castellan_core::dashboards::create_dashboard(
         &state,
         &w.admin_id,

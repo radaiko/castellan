@@ -48,6 +48,7 @@ pub async fn create_dashboard(
     admin: AdminUser,
     Json(req): Json<CreateDashboardRequest>,
 ) -> Result<(StatusCode, Json<DashboardView>), AppError> {
+    let write_auth = dashboards::WriteAuth::session(&admin.0);
     let view = dashboards::create_dashboard(
         &state,
         &admin.0.user.id,
@@ -59,7 +60,7 @@ pub async fn create_dashboard(
             group_ids: req.group_ids,
             acknowledge_data_disclosure: req.acknowledge_data_disclosure,
         },
-        None,
+        Some(&write_auth),
     )
     .await?;
     Ok((StatusCode::CREATED, Json(view)))
@@ -109,10 +110,11 @@ pub struct UpdateDashboardRequest {
 
 pub async fn update_dashboard(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    admin: AdminUser,
     Path(id): Path<String>,
     Json(req): Json<UpdateDashboardRequest>,
 ) -> Result<Json<DashboardView>, AppError> {
+    let write_auth = dashboards::WriteAuth::session(&admin.0);
     let view = dashboards::update_dashboard(
         &state,
         &id,
@@ -123,7 +125,7 @@ pub async fn update_dashboard(
             group_ids: req.group_ids,
             acknowledge_data_disclosure: req.acknowledge_data_disclosure,
         },
-        None,
+        Some(&write_auth),
     )
     .await?;
     Ok(Json(view))
@@ -131,10 +133,11 @@ pub async fn update_dashboard(
 
 pub async fn delete_dashboard(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    admin: AdminUser,
     Path(id): Path<String>,
 ) -> Result<StatusCode, AppError> {
-    if dashboards::delete_dashboard(&state, &id).await? {
+    let write_auth = dashboards::WriteAuth::session(&admin.0);
+    if dashboards::delete_dashboard(&state, &id, Some(&write_auth)).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(AppError::NotFound("dashboard not found".to_string()))
@@ -150,14 +153,21 @@ pub struct DashboardGroupsRequest {
 
 pub async fn put_dashboard_groups(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    admin: AdminUser,
     Path(id): Path<String>,
     Json(req): Json<DashboardGroupsRequest>,
 ) -> Result<Json<DashboardView>, AppError> {
-    dashboards::set_dashboard_groups(&state, &id, &req.group_ids, req.acknowledge_data_disclosure)
-        .await?
-        .map(Json)
-        .ok_or_else(|| AppError::NotFound("dashboard not found".to_string()))
+    let write_auth = dashboards::WriteAuth::session(&admin.0);
+    dashboards::set_dashboard_groups(
+        &state,
+        &id,
+        &req.group_ids,
+        req.acknowledge_data_disclosure,
+        Some(&write_auth),
+    )
+    .await?
+    .map(Json)
+    .ok_or_else(|| AppError::NotFound("dashboard not found".to_string()))
 }
 
 pub async fn get_dashboard_html(

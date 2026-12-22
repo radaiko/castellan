@@ -456,11 +456,7 @@ async fn call_tool(
             let slug = optional_string(args, "slug")?;
             let group_ids = optional_group_ids(args)?;
             let acknowledge_data_disclosure = optional_bool(args, "acknowledge_data_disclosure")?;
-            let write_auth = WriteAuth {
-                token_hash: &auth.token_hash,
-                scope: SCOPE_WRITE_DASHBOARDS,
-                require_admin: true,
-            };
+            let write_auth = WriteAuth::token(&auth.token_hash, SCOPE_WRITE_DASHBOARDS, true);
             let view = dashboards::create_dashboard(
                 state,
                 &auth.user.id,
@@ -487,11 +483,7 @@ async fn call_tool(
             let html = optional_string(args, "html")?;
             let group_ids = optional_group_ids(args)?;
             let acknowledge_data_disclosure = optional_bool(args, "acknowledge_data_disclosure")?;
-            let write_auth = WriteAuth {
-                token_hash: &auth.token_hash,
-                scope: SCOPE_WRITE_DASHBOARDS,
-                require_admin: true,
-            };
+            let write_auth = WriteAuth::token(&auth.token_hash, SCOPE_WRITE_DASHBOARDS, true);
             let view = dashboards::update_dashboard(
                 state,
                 &id,

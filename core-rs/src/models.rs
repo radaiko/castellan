@@ -38,6 +38,8 @@ impl UserView {
 pub struct UserRecord {
     pub view: UserView,
     pub password_hash: String,
+    /// Monotonic account security version (see migration 0005).
+    pub security_version: i64,
 }
 
 impl UserRecord {
@@ -45,6 +47,7 @@ impl UserRecord {
         Ok(Self {
             view: UserView::from_row(row)?,
             password_hash: row.try_get("password_hash")?,
+            security_version: row.try_get("security_version")?,
         })
     }
 }

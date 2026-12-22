@@ -52,15 +52,32 @@ pub struct UpdateDashboardInput {
     pub acknowledge_data_disclosure: bool,
 }
 
-/// Live API-token requirement enforced *inside* a dashboard write transaction.
-/// `None` is the trusted session-authenticated REST path (already checked by
-/// the route extractor). MCP writes pass `Some`, so token revocation, owner
-/// deactivation/demotion and scope removal are re-read under the same
-/// BEGIN IMMEDIATE transaction as the mutation.
-pub struct WriteAuth<'a> {
-    pub token_hash: &'a str,
-    pub scope: &'a str,
-    pub require_admin: bool,
+/// Live authorization requirement enforced *inside* a dashboard write
+/// transaction: either a session caller (REST) or an API-token caller (MCP).
+/// Both are re-read under the same BEGIN IMMEDIATE transaction as the
+/// mutation so revocation, demotion, deactivation, password reset or scope
+/// removal that commits first is observed before any write.
+pub enum WriteAuth<'a> {
+    Session(&'a crate::auth::CurrentUser),
+    Token {
+        token_hash: &'a str,
+        scope: &'a str,
+        require_admin: bool,
+    },
+}
+
+impl<'a> WriteAuth<'a> {
+    pub fn session(current: &'a crate::auth::CurrentUser) -> Self {
+        Self::Session(current)
+    }
+
+    pub fn token(token_hash: &'a str, scope: &'a str, require_admin: bool) -> Self {
+        Self::Token {
+            token_hash,
+            scope,
+            require_admin,
+        }
+    }
 }
 
 async fn authorize_write_in_tx(
@@ -70,19 +87,31 @@ async fn authorize_write_in_tx(
     let Some(req) = write_auth else {
         return Ok(());
     };
-    let live = crate::api_tokens::verify_token_in_tx(&mut *tx, req.token_hash).await?;
-    if req.require_admin && !live.user.is_admin {
-        return Err(AppError::Forbidden(
-            "admin token owner required for write:dashboards".to_string(),
-        ));
+    match req {
+        WriteAuth::Session(current) => {
+            crate::auth::authorize_admin_in_tx(&mut *tx, current).await?;
+            Ok(())
+        }
+        WriteAuth::Token {
+            token_hash,
+            scope,
+            require_admin,
+        } => {
+            let live = crate::api_tokens::verify_token_in_tx(&mut *tx, token_hash).await?;
+            if *require_admin && !live.user.is_admin {
+                return Err(AppError::Forbidden(
+                    "admin token owner required for write:dashboards".to_string(),
+                ));
+            }
+            if !live.has_scope(scope) {
+                return Err(AppError::Forbidden(format!(
+                    "missing required scope: {}",
+                    scope
+                )));
+            }
+            Ok(())
+        }
     }
-    if !live.has_scope(req.scope) {
-        return Err(AppError::Forbidden(format!(
-            "missing required scope: {}",
-            req.scope
-        )));
-    }
-    Ok(())
 }
 
 fn validate_name(raw: &str) -> Result<String, AppError> {
@@ -524,11 +553,21 @@ pub async fn update_dashboard(
         .ok_or_else(|| AppError::NotFound("dashboard not found".to_string()))
 }
 
-pub async fn delete_dashboard(state: &AppState, id: &str) -> Result<bool, AppError> {
+pub async fn delete_dashboard(
+    state: &AppState,
+    id: &str,
+    write_auth: Option<&WriteAuth<'_>>,
+) -> Result<bool, AppError> {
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    if let Err(err) = authorize_write_in_tx(&mut tx, write_auth).await {
+        tx.rollback().await?;
+        return Err(err);
+    }
     let result = sqlx::query("DELETE FROM dashboards WHERE id = ?")
         .bind(id)
-        .execute(&state.pool)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(result.rows_affected() > 0)
 }
 
@@ -537,8 +576,13 @@ pub async fn set_dashboard_groups(
     id: &str,
     raw_group_ids: &[String],
     acknowledge_data_disclosure: bool,
+    write_auth: Option<&WriteAuth<'_>>,
 ) -> Result<Option<DashboardView>, AppError> {
     let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    if let Err(err) = authorize_write_in_tx(&mut tx, write_auth).await {
+        tx.rollback().await?;
+        return Err(err);
+    }
     let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM dashboards WHERE id = ?")
         .bind(id)
         .fetch_optional(&mut *tx)

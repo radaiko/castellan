@@ -11,7 +11,7 @@ use axum::http::HeaderMap;
 use rand::rngs::OsRng;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
@@ -141,10 +141,10 @@ pub fn generate_session_token() -> String {
     hex_encode(&bytes)
 }
 
-/// Create a session row. Only the SHA-256 hash of the token is stored.
-/// Returns `(token, expires_at_unix_secs)`.
-pub async fn create_session(
-    pool: &SqlitePool,
+/// Create a session row on an existing connection/transaction. Only the
+/// SHA-256 hash of the token is stored. Returns `(token, expires_at_unix_secs)`.
+pub async fn create_session_conn(
+    conn: &mut SqliteConnection,
     user_id: &str,
     ttl_secs: i64,
 ) -> Result<(String, i64), AppError> {
@@ -152,7 +152,7 @@ pub async fn create_session(
     // Opportunistic cleanup of expired sessions.
     let _ = sqlx::query("DELETE FROM sessions WHERE expires_at <= ?")
         .bind(now_unix)
-        .execute(pool)
+        .execute(&mut *conn)
         .await;
     // Cap session rows per user: keep the 19 most recent before inserting the
     // new one (20 total), so repeated logins cannot accumulate stale sessions.
@@ -162,7 +162,7 @@ pub async fn create_session(
     )
     .bind(user_id)
     .bind(user_id)
-    .execute(pool)
+    .execute(&mut *conn)
     .await;
 
     let token = generate_session_token();
@@ -177,20 +177,35 @@ pub async fn create_session(
     .bind(&token_hash)
     .bind(now_iso())
     .bind(expires_at)
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
     Ok((token, expires_at))
 }
 
-/// Resolve an active, non-expired session token to its (active) user.
-pub async fn user_for_session_token(
+/// Create a session row. Only the SHA-256 hash of the token is stored.
+/// Returns `(token, expires_at_unix_secs)`.
+pub async fn create_session(
+    pool: &SqlitePool,
+    user_id: &str,
+    ttl_secs: i64,
+) -> Result<(String, i64), AppError> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let created = create_session_conn(&mut tx, user_id, ttl_secs).await?;
+    tx.commit().await?;
+    Ok(created)
+}
+
+/// Resolve an active, non-expired session token to its (active) user and the
+/// account's current security version.
+pub async fn user_and_security_for_session_token(
     pool: &SqlitePool,
     token: &str,
-) -> Result<Option<UserView>, AppError> {
+) -> Result<Option<(UserView, i64)>, AppError> {
     let token_hash = sha256_hex(token);
     // Only compile-time column constants are interpolated; all values are bound.
     let sql = sqlx::AssertSqlSafe(format!(
-        "SELECT {USER_COLUMNS_ALIASED} FROM sessions s JOIN users u ON u.id = s.user_id \
+        "SELECT {USER_COLUMNS_ALIASED}, u.security_version AS security_version \
+         FROM sessions s JOIN users u ON u.id = s.user_id \
          WHERE s.token_hash = ? AND s.expires_at > ? AND u.is_active = 1"
     ));
     let row = sqlx::query(sql)
@@ -198,10 +213,81 @@ pub async fn user_for_session_token(
         .bind(OffsetDateTime::now_utc().unix_timestamp())
         .fetch_optional(pool)
         .await?;
-    Ok(match row {
-        Some(row) => Some(UserView::from_row(&row)?),
-        None => None,
-    })
+    match row {
+        Some(row) => {
+            let security_version: i64 = sqlx::Row::try_get(&row, "security_version")?;
+            Ok(Some((UserView::from_row(&row)?, security_version)))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Re-read the caller's live session, active user, admin role (optional) and
+/// security version *inside* an already open write transaction. This is the
+/// authorization linearization point for sensitive REST mutations and
+/// self-service password changes: any demotion, deactivation, session
+/// revocation or password reset committed before the transaction is observed
+/// here, while a concurrent event must wait for this writer to commit.
+pub async fn revalidate_session_in_tx(
+    conn: &mut SqliteConnection,
+    token_hash: &str,
+    expected_user_id: &str,
+    expected_security_version: i64,
+    require_admin: bool,
+) -> Result<UserView, AppError> {
+    let sql = sqlx::AssertSqlSafe(format!(
+        "SELECT {USER_COLUMNS_ALIASED}, u.security_version AS security_version \
+         FROM sessions s JOIN users u ON u.id = s.user_id \
+         WHERE s.token_hash = ? AND s.expires_at > ? AND u.is_active = 1"
+    ));
+    let row = sqlx::query(sql)
+        .bind(token_hash)
+        .bind(OffsetDateTime::now_utc().unix_timestamp())
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| AppError::Unauthorized("authentication required".to_string()))?;
+    let user = UserView::from_row(&row)?;
+    if user.id != expected_user_id {
+        return Err(AppError::Unauthorized(
+            "authentication required".to_string(),
+        ));
+    }
+    if require_admin && !user.is_admin {
+        return Err(AppError::Forbidden("admin role required".to_string()));
+    }
+    let security_version: i64 = sqlx::Row::try_get(&row, "security_version")?;
+    if security_version != expected_security_version {
+        return Err(AppError::Unauthorized(
+            "session is no longer valid".to_string(),
+        ));
+    }
+    Ok(user)
+}
+
+/// Require that the transaction-opening admin session is still live, active
+/// and an admin with the same security version observed at extraction.
+pub async fn authorize_admin_in_tx(
+    conn: &mut SqliteConnection,
+    current: &CurrentUser,
+) -> Result<UserView, AppError> {
+    revalidate_session_in_tx(
+        conn,
+        &current.token_hash,
+        &current.user.id,
+        current.security_version,
+        true,
+    )
+    .await
+}
+
+/// Resolve an active, non-expired session token to its (active) user.
+pub async fn user_for_session_token(
+    pool: &SqlitePool,
+    token: &str,
+) -> Result<Option<UserView>, AppError> {
+    Ok(user_and_security_for_session_token(pool, token)
+        .await?
+        .map(|(user, _)| user))
 }
 
 pub async fn delete_session(pool: &SqlitePool, token: &str) -> Result<(), AppError> {
@@ -326,6 +412,8 @@ pub struct CurrentUser {
     pub user: UserView,
     /// SHA-256 hash of the caller's session token (for "keep current session").
     pub token_hash: String,
+    /// Account security version observed when the session was authenticated.
+    pub security_version: i64,
 }
 
 impl FromRequestParts<AppState> for CurrentUser {
@@ -337,7 +425,7 @@ impl FromRequestParts<AppState> for CurrentUser {
     ) -> Result<Self, Self::Rejection> {
         let unauthorized = || AppError::Unauthorized("authentication required".to_string());
         let token = read_session_token(&parts.headers).ok_or_else(unauthorized)?;
-        let user = user_for_session_token(&state.pool, &token)
+        let (user, security_version) = user_and_security_for_session_token(&state.pool, &token)
             .await?
             .ok_or_else(unauthorized)?;
         let token_hash = sha256_hex(&token);
@@ -346,7 +434,11 @@ impl FromRequestParts<AppState> for CurrentUser {
             .bind(&token_hash)
             .execute(&state.pool)
             .await;
-        Ok(Self { user, token_hash })
+        Ok(Self {
+            user,
+            token_hash,
+            security_version,
+        })
     }
 }
 
@@ -363,6 +455,9 @@ impl FromRequestParts<AppState> for AdminUser {
         let current = CurrentUser::from_request_parts(parts, state).await?;
         if !current.user.is_admin {
             return Err(AppError::Forbidden("admin role required".to_string()));
+        }
+        if let Some(gate) = &state.test_hooks.after_admin_extract {
+            gate.pass().await;
         }
         Ok(AdminUser(current))
     }

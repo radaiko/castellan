@@ -78,7 +78,7 @@ pub struct CreateSiteRequest {
 
 pub async fn create_site(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    admin: AdminUser,
     Json(req): Json<CreateSiteRequest>,
 ) -> Result<(StatusCode, Json<SiteView>), AppError> {
     let name = validate_site_name(&req.name)?;
@@ -92,8 +92,10 @@ pub async fn create_site(
 
     // Site and its initial status row are created atomically, so a failure
     // cannot leave a site without status (the later sync then always has a
-    // status row to update).
+    // status row to update). Admin authorization is revalidated under the same
+    // write lock, so a stale admin cannot create a site after demotion.
     let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    auth::authorize_admin_in_tx(&mut tx, &admin.0).await?;
     let result = sqlx::query(
         "INSERT INTO sites (id, name, url, token_env, created_at, updated_at) \
          VALUES (?, ?, ?, ?, ?, ?)",
@@ -109,6 +111,7 @@ pub async fn create_site(
     match result {
         Ok(_) => {}
         Err(err) if is_unique_violation(&err) => {
+            tx.rollback().await?;
             return Err(AppError::Conflict("site name already exists".to_string()));
         }
         Err(err) => return Err(err.into()),
@@ -119,7 +122,7 @@ pub async fn create_site(
         .await?;
     tx.commit().await?;
 
-    let site = sync::sync_site_with_slot(&state, &id, slot).await?;
+    let site = sync::sync_site_with_slot(&state, &id, slot, Some(&admin.0)).await?;
     Ok((StatusCode::CREATED, Json(site)))
 }
 
@@ -143,12 +146,13 @@ pub struct UpdateSiteRequest {
 
 pub async fn update_site(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    admin: AdminUser,
     Path(id): Path<String>,
     Json(req): Json<UpdateSiteRequest>,
 ) -> Result<Json<SiteView>, AppError> {
     use sqlx::Row;
     let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    auth::authorize_admin_in_tx(&mut tx, &admin.0).await?;
     let row = sqlx::query("SELECT name, url, token_env, revision FROM sites WHERE id = ?")
         .bind(&id)
         .fetch_optional(&mut *tx)
@@ -235,25 +239,37 @@ pub async fn update_site(
 
 pub async fn delete_site(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    admin: AdminUser,
     Path(id): Path<String>,
 ) -> Result<StatusCode, AppError> {
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    auth::authorize_admin_in_tx(&mut tx, &admin.0).await?;
     let result = sqlx::query("DELETE FROM sites WHERE id = ?")
         .bind(&id)
-        .execute(&state.pool)
+        .execute(&mut *tx)
         .await?;
     if result.rows_affected() == 0 {
+        tx.rollback().await?;
         return Err(AppError::NotFound("site not found".to_string()));
     }
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn trigger_sync(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    admin: AdminUser,
     Path(id): Path<String>,
 ) -> Result<Json<SiteView>, AppError> {
-    Ok(Json(sync::sync_site(&state, &id).await?))
+    // Authorize against the live admin session/serialization point before
+    // attempting any outbound sync work.
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    auth::authorize_admin_in_tx(&mut tx, &admin.0).await?;
+    tx.commit().await?;
+    if let Some(gate) = &state.test_hooks.after_sync_authorize {
+        gate.pass().await;
+    }
+    Ok(Json(sync::sync_site(&state, &id, Some(&admin.0)).await?))
 }
 
 #[derive(Deserialize)]
@@ -394,13 +410,14 @@ pub async fn get_device_groups(
 
 pub async fn put_device_groups(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    admin: AdminUser,
     Path((site_id, device_id)): Path<(String, String)>,
     Json(req): Json<DeviceGroupsRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let group_ids = visibility::set_device_groups(&state, &site_id, &device_id, &req.group_ids)
-        .await?
-        .ok_or_else(|| AppError::NotFound("device not found".to_string()))?;
+    let group_ids =
+        visibility::set_device_groups(&state, &admin.0, &site_id, &device_id, &req.group_ids)
+            .await?
+            .ok_or_else(|| AppError::NotFound("device not found".to_string()))?;
     Ok(Json(serde_json::json!({
         "site_id": site_id,
         "device_id": device_id,
