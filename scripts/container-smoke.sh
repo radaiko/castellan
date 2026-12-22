@@ -18,7 +18,7 @@ fi
 WORK="$(mktemp -d)"
 chmod 700 "$WORK"
 PWFILE="$WORK/admin-pw"
-head -c 24 /dev/urandom | base64 | tr -d '/+=' | head -c 24 > "$PWFILE"
+openssl rand -hex 24 | tr -d '\n' > "$PWFILE"
 chmod 644 "$PWFILE" # container uid 10001 must read it; $WORK itself is 0700
 
 JAR="$WORK/cookies.txt"
@@ -67,7 +67,8 @@ curl -fsS -b "$JAR" -X POST "$BASE/api/v1/auth/logout" -o /dev/null
 status=$(curl -s -o /dev/null -w '%{http_code}' -b "$JAR" "$BASE/api/v1/auth/me")
 [ "$status" = "401" ]
 
-if "$ENGINE" logs "$NAME" 2>&1 | grep -qF "$(cat "$PWFILE")"; then
+"$ENGINE" logs "$NAME" > "$WORK/container.log" 2>&1
+if grep -F -f "$PWFILE" "$WORK/container.log" >/dev/null; then
   echo "FAIL: bootstrap password found in container logs" >&2
   exit 1
 fi

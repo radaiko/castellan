@@ -5,6 +5,8 @@ Castellan is a **source-available, All Rights Reserved** project (see
 or redistribute the project; it describes how accepted changes enter the
 repository and the copyright terms for outside contributions.
 
+External contributors must obtain the copyright holder's written permission before preparing or submitting a patch. An executed copyright-assignment agreement is also required before any external patch can be accepted; its terms require legal review and are not yet provided. The workflow below does not grant permission.
+
 ## Workflow
 
 1. Branch from `main` (`feat/...`, `fix/...`, `chore/...`).
@@ -19,32 +21,14 @@ repository and the copyright terms for outside contributions.
    name (`token_env`); credentials, generated passwords and `.env`/secret files
    never belong in git, logs, errors or fixtures.
 
-## Outside contributions (CLA)
+## Outside contributions
 
-External patches are accepted **only** from contributors who agree to the
-Castellan Contributor Licence Agreement (CLA) below. Open an issue or contact
-the copyright holder before sending a patch; do not open PRs with code you are
-not willing to assign.
-
-### Contributor Licence Agreement (individual)
-
-By submitting a contribution (patch, pull request, or any other copyrighted
-work) to this repository, you agree that:
-
-1. You are the sole author of the contribution, or you have the right to
-   assign it, and it does not knowingly infringe third-party rights.
-2. You **assign to Aiko Radlingmayr** all right, title and interest worldwide
-   in and to the contribution, including all copyright and moral rights (to
-   the extent permitted by law), effective on submission.
-3. The contribution is provided "as is", without warranty of any kind.
-4. You will identify any third-party material included in the contribution
-   together with its licence; third-party code must stay in clearly separated
-   files with its original headers.
-5. The copyright holder may relicense or use the contribution under any
-   terms, including the project's All Rights Reserved licence.
-
-If you contribute on behalf of an employer or other entity, you confirm you
-are authorised to make this assignment.
+Contact the copyright holder before preparing a contribution. External patches
+will only be considered after prior written permission and an appropriate
+copyright-assignment agreement signed by the rights holder. Employer-owned
+contributions require authorisation from the employer. The agreement has not yet
+been drafted or legally reviewed; submitting a pull request alone does not
+constitute acceptance of an agreement or grant any project licence.
 
 ## Third-party code
 

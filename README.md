@@ -13,7 +13,7 @@ management (updates, backups, health).
 
 - Planning document: [PLAN.md](PLAN.md)
 - Licence: [LICENSE](LICENSE) (All Rights Reserved, review-only notice)
-- Contributing (CLA required for outside patches): [CONTRIBUTING.md](CONTRIBUTING.md)
+- Contributing (prior permission and copyright assignment required for outside patches): [CONTRIBUTING.md](CONTRIBUTING.md)
 - CI: `.github/workflows/ci.yml` — fmt, clippy, tests, `cargo audit`, container build + hardened smoke test
 
 ## Current state — M0 vertical slice
