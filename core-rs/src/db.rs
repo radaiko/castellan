@@ -11,16 +11,61 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
 
+/// Temporary directory holding a private copy used for safe inspection.
+struct InspectDir {
+    path: PathBuf,
+}
+
+impl InspectDir {
+    fn create() -> Result<Self, BoxError> {
+        for _ in 0..10 {
+            let path =
+                std::env::temp_dir().join(format!("castellan-db-inspect-{}", uuid::Uuid::new_v4()));
+            match std::fs::create_dir(&path) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ =
+                            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
+                    }
+                    return Ok(Self { path });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Err("could not create a private temporary directory to inspect the database".into())
+    }
+}
+
+impl Drop for InspectDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn copy_sidecar_if_present(source: &Path, target: &Path) -> std::io::Result<()> {
+    match std::fs::copy(source, target) {
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 /// Preflight an existing database *before* opening it with SQLite's writable
 /// connect options. `journal_mode(Wal)` can rewrite the database header and
 /// create `-wal`/`-shm` sidecars just by connecting, so checking after that
 /// would already have modified a legacy database we are supposed to reject.
 ///
-/// This only opens the existing file read-only + immutable (no locks, no WAL
-/// recovery, no sidecars, no permission changes). It refuses non-SQLite files
-/// and any SQLite database that already has schema tables without Rust's
+/// To inspect committed-but-uncheckpointed WAL frames without touching the
+/// original, this copies the main database file plus any `-wal`/`-journal`
+/// sidecar into a private temporary directory and inspects that copy with
+/// SQLite. The original file bytes, header, permissions and sidecars are never
+/// opened writable, checkpointed or locked. It refuses non-SQLite files and any
+/// SQLite database that already has schema tables without Rust's
 /// `_sqlx_migrations` history (for example the legacy Python core's
-/// `castellan.db`).
+/// `castellan.db`), including tables that only exist in committed WAL frames.
 async fn reject_incompatible_existing_database(path: &Path) -> Result<(), BoxError> {
     use std::io::Read;
 
@@ -53,12 +98,38 @@ async fn reject_incompatible_existing_database(path: &Path) -> Result<(), BoxErr
     }
     drop(file);
 
+    let inspect_dir = InspectDir::create()?;
+    let inspect_path = inspect_dir.path.join("inspect.db");
+    std::fs::copy(path, &inspect_path)?;
+    for suffix in ["-wal", "-journal"] {
+        let mut source = path.as_os_str().to_os_string();
+        source.push(suffix);
+        let source = PathBuf::from(source);
+        let mut target = inspect_path.as_os_str().to_os_string();
+        target.push(suffix);
+        let target = PathBuf::from(target);
+        copy_sidecar_if_present(&source, &target)?;
+    }
+
+    // The copy is disposable: opening it normally lets SQLite recover/apply
+    // committed WAL frames (creating its own `-shm` in the private directory),
+    // so the schema check below sees committed WAL contents without modifying
+    // the original database or its sidecars.
     let options = SqliteConnectOptions::new()
-        .filename(path)
-        .create_if_missing(false)
-        .read_only(true)
-        .immutable(true);
-    let mut conn = sqlx::SqliteConnection::connect_with(&options).await?;
+        .filename(&inspect_path)
+        .create_if_missing(false);
+    let mut conn = match sqlx::SqliteConnection::connect_with(&options).await {
+        Ok(conn) => conn,
+        Err(err) => {
+            return Err(format!(
+                "database {} could not be inspected safely as SQLite ({}); \
+                 refusing to modify it",
+                path.display(),
+                err
+            )
+            .into());
+        }
+    };
     let inspected = async {
         let tables: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM sqlite_master \
@@ -89,6 +160,7 @@ async fn reject_incompatible_existing_database(path: &Path) -> Result<(), BoxErr
         }
     };
     let _ = conn.close().await;
+    drop(inspect_dir);
     let (tables, has_migration_history) = inspected;
     if tables > 0 && has_migration_history == 0 {
         return Err(format!(

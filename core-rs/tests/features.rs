@@ -15,7 +15,7 @@ use axum::Router;
 use castellan_core::{auth, config::Config, db, routes, state::AppState};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
-use sqlx::SqlitePool;
+use sqlx::{Connection, SqliteConnection, SqlitePool};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
@@ -253,7 +253,7 @@ async fn call(
 ) -> (StatusCode, HeaderMap, Value) {
     let mut builder = Request::builder().method(method).uri(path);
     if let Some(token) = cookie {
-        builder = builder.header(header::COOKIE, format!("castellan_session={token}"));
+        builder = builder.header(header::COOKIE, format!("__Host-castellan_session={token}"));
     }
     let request = match body {
         Some(value) => builder
@@ -316,7 +316,7 @@ async fn call_raw_cookie(
     let request = Request::builder()
         .method(Method::GET)
         .uri(path)
-        .header(header::COOKIE, format!("castellan_session={cookie}"))
+        .header(header::COOKIE, format!("__Host-castellan_session={cookie}"))
         .body(Body::empty())
         .expect("request");
     let response = app.clone().oneshot(request).await.expect("response");
@@ -4079,4 +4079,189 @@ async fn legacy_python_database_is_rejected_without_modification() {
     .unwrap();
     assert_eq!(migration_tables, 0);
     raw.close().await;
+}
+
+/// Create a copy of `source` plus its real uncheckpointed `-wal` (and `-shm`
+/// when present) files at `target`, while `conn` keeps the source WAL open.
+fn copy_wal_database(
+    source: &std::path::Path,
+    target: &std::path::Path,
+    include_shm: bool,
+) -> (std::path::PathBuf, Option<std::path::PathBuf>) {
+    std::fs::copy(source, target).expect("copy main db");
+    let sidecar = |base: &std::path::Path, suffix: &str| {
+        let mut name = base.as_os_str().to_os_string();
+        name.push(suffix);
+        std::path::PathBuf::from(name)
+    };
+    let source_wal = sidecar(source, "-wal");
+    let target_wal = sidecar(target, "-wal");
+    assert!(source_wal.exists(), "fixture must have a real WAL sidecar");
+    std::fs::copy(&source_wal, &target_wal).expect("copy WAL");
+    let target_shm = if include_shm {
+        let source_shm = sidecar(source, "-shm");
+        let target_shm = sidecar(target, "-shm");
+        if source_shm.exists() {
+            std::fs::copy(&source_shm, &target_shm).expect("copy SHM");
+            Some(target_shm)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    (target_wal, target_shm)
+}
+
+#[tokio::test]
+async fn legacy_database_with_committed_uncheckpointed_wal_is_rejected_without_modification() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("legacy-wal-source.db");
+    let target = dir.path().join("legacy-wal.db");
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&source)
+        .create_if_missing(true)
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);
+    let mut conn = SqliteConnection::connect_with(&options).await.unwrap();
+    sqlx::query("PRAGMA wal_autocheckpoint = 0")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE users (id TEXT PRIMARY KEY, username TEXT)")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO users (id, username) VALUES ('legacy-wal-1', 'python-admin')")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+    // Copy while the writer connection is still open so the committed table
+    // and row remain only in the uncheckpointed WAL sidecar.
+    let (target_wal, target_shm) = copy_wal_database(&source, &target, true);
+    conn.close().await.unwrap();
+
+    // Prove the fixture really has its committed schema only in the WAL: an
+    // immutable reader of the main file alone sees no `users` table.
+    let main_only_options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&target)
+        .create_if_missing(false)
+        .read_only(true)
+        .immutable(true);
+    let mut main_only = SqliteConnection::connect_with(&main_only_options)
+        .await
+        .unwrap();
+    let main_tables: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'users'",
+    )
+    .fetch_one(&mut main_only)
+    .await
+    .unwrap();
+    assert_eq!(main_tables, 0, "fixture table must live only in the WAL");
+    main_only.close().await.unwrap();
+
+    let bytes_before = std::fs::read(&target).unwrap();
+    let wal_before = std::fs::read(&target_wal).unwrap();
+    assert!(!wal_before.is_empty());
+    let shm_before = target_shm.as_ref().map(|p| std::fs::read(p).unwrap());
+    #[cfg(unix)]
+    let modes_before = {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode();
+        (mode(&target), mode(&target_wal))
+    };
+
+    let err = db::connect(&target)
+        .await
+        .expect_err("legacy WAL database must be rejected");
+    let message = err.to_string();
+    assert!(
+        message.contains("legacy Python") && message.contains("distinct"),
+        "{message}"
+    );
+
+    // Rejection is inert for the main file, the WAL sidecar, an existing SHM
+    // sidecar, and their permissions; no new sidecars are created.
+    assert_eq!(std::fs::read(&target).unwrap(), bytes_before);
+    assert_eq!(std::fs::read(&target_wal).unwrap(), wal_before);
+    if let (Some(path), Some(before)) = (&target_shm, &shm_before) {
+        assert_eq!(
+            &std::fs::read(path).unwrap(),
+            before,
+            "SHM must be unchanged"
+        );
+    }
+    assert!(!dir.path().join("legacy-wal.db-journal").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode();
+        assert_eq!(modes_before, (mode(&target), mode(&target_wal)));
+    }
+}
+
+#[tokio::test]
+async fn valid_rust_database_with_uncheckpointed_wal_is_accepted_and_data_is_visible() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("valid-source.db");
+    let target = dir.path().join("valid-wal.db");
+    let initial = db::connect(&source).await.unwrap();
+    initial.close().await;
+
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&source)
+        .create_if_missing(false)
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);
+    let mut conn = SqliteConnection::connect_with(&options).await.unwrap();
+    sqlx::query("PRAGMA wal_autocheckpoint = 0")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO users \
+         (id, username, password_hash, is_admin, is_active, created_at, updated_at) \
+         VALUES ('wal-user', 'waluser', 'not-a-real-hash', 0, 1, \
+                 '2026-12-22T00:00:00Z', '2026-12-22T00:00:00Z')",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let (target_wal, _) = copy_wal_database(&source, &target, false);
+    conn.close().await.unwrap();
+
+    // The new user is only in the WAL sidecar of the copied fixture.
+    let main_only_options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&target)
+        .create_if_missing(false)
+        .read_only(true)
+        .immutable(true);
+    let mut main_only = SqliteConnection::connect_with(&main_only_options)
+        .await
+        .unwrap();
+    let main_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE username = 'waluser'")
+            .fetch_one(&mut main_only)
+            .await
+            .unwrap();
+    assert_eq!(main_rows, 0, "inserted row must live only in the WAL");
+    main_only.close().await.unwrap();
+    assert!(!std::fs::read(&target_wal).unwrap().is_empty());
+
+    let pool = db::connect(&target)
+        .await
+        .expect("valid Rust database with committed WAL must be accepted");
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE username = 'waluser'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        rows, 1,
+        "committed WAL contents must not be ignored or lost"
+    );
+    let migrations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(migrations > 0);
+    pool.close().await;
 }

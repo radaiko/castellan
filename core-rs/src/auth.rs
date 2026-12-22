@@ -368,19 +368,20 @@ pub async fn revoke_user_api_tokens_conn(
 
 // --- cookies --------------------------------------------------------------
 
-pub fn read_session_token(headers: &HeaderMap) -> Option<String> {
-    // Accept either cookie name: `__Host-` when Secure is on, the plain name
-    // for local plain-HTTP development.
-    for wanted in [HOST_SESSION_COOKIE, SESSION_COOKIE] {
-        for value in headers.get_all(COOKIE) {
-            let Ok(raw) = value.to_str() else { continue };
-            for part in raw.split(';') {
-                if let Some((name, val)) = part.trim().split_once('=') {
-                    if name.trim() == wanted {
-                        let token = val.trim();
-                        if !token.is_empty() {
-                            return Some(token.to_string());
-                        }
+pub fn read_session_token(headers: &HeaderMap, secure: bool) -> Option<String> {
+    // Accept only the cookie name that matches the current configuration:
+    // `__Host-` when Secure is on (a compromised sibling subdomain must not be
+    // able to shadow it with a plain cookie), the plain name for local
+    // plain-HTTP development.
+    let wanted = session_cookie_name(secure);
+    for value in headers.get_all(COOKIE) {
+        let Ok(raw) = value.to_str() else { continue };
+        for part in raw.split(';') {
+            if let Some((name, val)) = part.trim().split_once('=') {
+                if name.trim() == wanted {
+                    let token = val.trim();
+                    if !token.is_empty() {
+                        return Some(token.to_string());
                     }
                 }
             }
@@ -424,7 +425,8 @@ impl FromRequestParts<AppState> for CurrentUser {
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
         let unauthorized = || AppError::Unauthorized("authentication required".to_string());
-        let token = read_session_token(&parts.headers).ok_or_else(unauthorized)?;
+        let token = read_session_token(&parts.headers, state.config.cookie_secure)
+            .ok_or_else(unauthorized)?;
         let (user, security_version) = user_and_security_for_session_token(&state.pool, &token)
             .await?
             .ok_or_else(unauthorized)?;
@@ -471,6 +473,11 @@ pub async fn bootstrap_admin(
     username: &str,
     password: &str,
 ) -> Result<bool, AppError> {
+    // Cheap fast path for the normal case where the store is already
+    // initialised. This is only a hint: the authoritative emptiness check is
+    // repeated inside the BEGIN IMMEDIATE transaction below, after the
+    // expensive password hash, so two concurrent first-run bootstraps cannot
+    // both create an admin.
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
         .fetch_one(pool)
         .await?;
@@ -482,6 +489,14 @@ pub async fn bootstrap_admin(
     let hash = hash_password(password.to_string()).await?;
     let id = uuid::Uuid::new_v4().to_string();
     let now = now_iso();
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+        .fetch_one(&mut *tx)
+        .await?;
+    if count > 0 {
+        tx.rollback().await?;
+        return Ok(false);
+    }
     sqlx::query(
         "INSERT INTO users (id, username, password_hash, is_admin, is_active, created_at, updated_at) \
          VALUES (?, ?, ?, 1, 1, ?, ?)",
@@ -491,8 +506,9 @@ pub async fn bootstrap_admin(
     .bind(&hash)
     .bind(&now)
     .bind(&now)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     tracing::info!(username = %normalized, "bootstrapped first admin user");
     Ok(true)
 }

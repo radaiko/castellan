@@ -144,7 +144,7 @@ pub async fn logout(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
-    if let Some(token) = auth::read_session_token(&headers) {
+    if let Some(token) = auth::read_session_token(&headers, state.config.cookie_secure) {
         auth::delete_session(&state.pool, &token).await?;
     }
     let mut resp = StatusCode::NO_CONTENT.into_response();

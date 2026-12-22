@@ -109,7 +109,16 @@ implementation; the Python M0 core above is legacy reference code.
   which mirror the area page), `GET /api/v1/sites/{id}/devices`,
   `GET/PUT /api/v1/sites/{id}/devices/{device_id}/groups`. Creating a site
   syncs it immediately; sync failures are stored in `status.error` while the
-  last-known inventory stays visible. Changing a site's `url` or `token_env`
+  last-known inventory stays visible. Creating the site and its status row is
+  committed before the sync starts; if a later sync attempt fails (including an
+  admin demotion or other authorization race after creation committed), the
+  create still returns `201` with a real read-back of the stored site/status
+  (`ok: false` when the sync did not commit) instead of misreporting a
+  post-commit authorization error. Creating a site does not retroactively
+  cancel an outbound read-only sync request already in flight, but all cached
+  inventory/status writes are re-authorized and revision-gated in their own
+  transaction, so a stale or demoted request cannot commit sync data. Changing
+  a site's `url` or `token_env`
   clears the old cached inventory/grants transactionally, resets counts and
   marks status `configuration changed; sync pending` (the revision bump also
   discards any in-flight sync for the old configuration).
@@ -203,8 +212,16 @@ implementation; the Python M0 core above is legacy reference code.
   `DELETE /api/v1/api-tokens/{id}` sets `revoked_at` (204; 404 if unknown).
   Tokens are revoked transactionally with self-service password change, admin
   password reset, account deactivation, reactivation and any admin-role
-  promotion/demotion (sessions are also invalidated per policy), so a token
-  cannot survive those security events. Token creation validates the owner and
+  promotion/demotion, so a token cannot survive those security events. Sessions
+  are deleted on self-service password change (keeping the caller's current
+  session), admin password reset (keeping the caller's own session only when
+  an admin resets their own password), account deactivation and user deletion;
+  admin-role promotion/demotion does **not** delete existing session rows or
+  log the user out. Privileges still change immediately because every request
+  reads the live active user/admin flag from committed state (and admin
+  mutations re-check it in their write transaction), so a promoted session can
+  use admin routes and a demoted session is fenced off from them without
+  needing to log in again. Token creation validates the owner and
   inserts the token inside the same `BEGIN IMMEDIATE` write transaction used by
   account changes (including password reset), so it serializes with demotion/
   deactivation/password-reset: the owner is checked against committed state.
@@ -280,7 +297,8 @@ implementation; the Python M0 core above is legacy reference code.
     `CASTELLAN_NO_LOOP=1` disables it. Syncs are serialized per site and capped
     at 4 concurrently (saturated manual syncs return 429; site creation checks
     for a free slot before writing anything, so a rejected create leaves no
-    site behind). Inventory
+    site behind; a committed create whose post-commit sync then loses an
+    authorization race still returns 201 with `ok: false` read-back). Inventory
     replacement is a single `BEGIN IMMEDIATE` transaction with batched
     inserts; each site has a revision counter, so an in-flight sync for an old
     configuration is discarded rather than overwriting newer status or
@@ -300,12 +318,16 @@ implementation; the Python M0 core above is legacy reference code.
   Python↔Rust migration or compatibility layer, and the Python core is not
   maintained.** Rust deployments must use a **distinct** `CASTELLAN_DB` path
   from any Python database. Before opening an existing non-empty database with
-  writable SQLite options (WAL mode/permissions), `db::connect` preflights the
-  file read-only/immutable and refuses a non-SQLite file or a SQLite database
-  that has schema tables but no Rust `_sqlx_migrations` history, with a clear
-  error leaving the file bytes, header, permissions and sidecars untouched (it
-  never attempts a destructive or half-applied migration). Back up and archive
-  a Python DB separately; do not reuse it as the Rust database.
+  writable SQLite options (WAL mode/permissions), `db::connect` preflights it by
+  copying the main file plus any `-wal`/`-journal` sidecars into a private
+  temporary directory and inspecting that copy with SQLite (so committed but
+  uncheckpointed WAL schema/rows are observed) without opening the original
+  writable, locking or checkpointing it. It refuses a non-SQLite file or a
+  SQLite database that has schema tables but no Rust `_sqlx_migrations`
+  history, with a clear error leaving the original file bytes, header,
+  permissions and sidecars untouched (it never attempts a destructive or
+  half-applied migration). Back up and archive a Python DB separately; do not
+  reuse it as the Rust database.
 - **Not in this slice yet**: fine-grained allow/deny RBAC policy engine, audit
   log, TOTP/passkeys, OIDC, Postgres, live data-bound dashboards, web UI. The
   Rust core intentionally has no root/UI route; there is no product frontend.

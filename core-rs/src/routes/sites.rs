@@ -121,9 +121,24 @@ pub async fn create_site(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    if let Some(gate) = &state.test_hooks.after_create_site_commit {
+        gate.pass().await;
+    }
 
-    let site = sync::sync_site_with_slot(&state, &id, slot, Some(&admin.0)).await?;
-    Ok((StatusCode::CREATED, Json(site)))
+    // Creation is already committed and is the authorization linearization
+    // point: never turn a post-commit sync failure (for example the admin was
+    // demoted while this request was in flight) into a failure of the create.
+    // The outbound sync request itself cannot be cancelled retroactively, but
+    // any sync write is still re-authorized/revision-gated inside its own
+    // transaction. Return an actual read-back of the stored site/status so the
+    // caller sees accurate sync state (ok=false if the sync did not commit).
+    match sync::sync_site_with_slot(&state, &id, slot, Some(&admin.0)).await {
+        Ok(site) => Ok((StatusCode::CREATED, Json(site))),
+        Err(sync_err) => match sync::load_site(&state, &id).await? {
+            Some(site) => Ok((StatusCode::CREATED, Json(site))),
+            None => Err(sync_err),
+        },
+    }
 }
 
 pub async fn get_site(

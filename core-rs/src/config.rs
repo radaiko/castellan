@@ -119,7 +119,13 @@ pub fn default_allowed_hosts(bind: SocketAddr) -> Vec<String> {
         "[::1]".to_string(),
     ];
     if !bind.ip().is_unspecified() {
-        let ip = bind.ip().to_string();
+        // Host headers and `split_host_port` represent IPv6 literals in
+        // brackets, so a concrete IPv6 bind address must be allowlisted in
+        // bracket form too (`[2001:db8::5]`, not `2001:db8::5`).
+        let ip = match bind.ip() {
+            IpAddr::V6(ip) => format!("[{ip}]"),
+            IpAddr::V4(ip) => ip.to_string(),
+        };
         if !hosts.iter().any(|h| h == &ip) {
             hosts.push(ip);
         }
@@ -382,6 +388,20 @@ mod tests {
         assert!(hosts.iter().any(|h| h == "127.0.0.1"));
         let hosts = default_allowed_hosts("10.0.0.5:8080".parse().unwrap());
         assert!(hosts.iter().any(|h| h == "10.0.0.5"));
+        // IPv6 binds are represented with brackets in Host/split_host_port so
+        // the default allowlist must contain the bracketed literal.
+        let hosts = default_allowed_hosts("[2001:db8::5]:8080".parse().unwrap());
+        assert!(hosts.iter().any(|h| h == "[2001:db8::5]"), "{hosts:?}");
+        assert!(!hosts.iter().any(|h| h == "2001:db8::5"));
+        let hosts = default_allowed_hosts("[::]:8080".parse().unwrap());
+        assert!(hosts.iter().any(|h| h == "[::1]"), "{hosts:?}");
+        assert!(!hosts.iter().any(|h| h == "[::]"));
+        let hosts = default_allowed_hosts("[::1]:8080".parse().unwrap());
+        assert_eq!(
+            hosts.iter().filter(|h| h.as_str() == "[::1]").count(),
+            1,
+            "{hosts:?}"
+        );
         assert_eq!(
             validate_allowed_host(" Castellan.Example. ").unwrap(),
             "castellan.example"

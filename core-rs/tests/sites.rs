@@ -361,7 +361,7 @@ async fn call(
 ) -> (StatusCode, HeaderMap, Value) {
     let mut builder = Request::builder().method(method).uri(path);
     if let Some(token) = cookie {
-        builder = builder.header(header::COOKIE, format!("castellan_session={token}"));
+        builder = builder.header(header::COOKIE, format!("__Host-castellan_session={token}"));
     }
     let request = match body {
         Some(value) => builder

@@ -66,6 +66,7 @@ pub struct TestHooks {
     pub after_password_change_verify: Option<Arc<TestGate>>,
     pub after_admin_extract: Option<Arc<TestGate>>,
     pub after_sync_authorize: Option<Arc<TestGate>>,
+    pub after_create_site_commit: Option<Arc<TestGate>>,
 }
 
 #[derive(Clone)]

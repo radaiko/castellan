@@ -33,6 +33,7 @@ async fn harness(
     login_gate: Option<Arc<TestGate>>,
     change_gate: Option<Arc<TestGate>>,
     admin_gate: Option<Arc<TestGate>>,
+    create_site_gate: Option<Arc<TestGate>>,
 ) -> Harness {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut config = Config::for_tests(dir.path().join("castellan-test.db"));
@@ -43,6 +44,7 @@ async fn harness(
     state.test_hooks.after_password_change_verify = change_gate;
     state.test_hooks.after_admin_extract = admin_gate.clone();
     state.test_hooks.after_sync_authorize = admin_gate;
+    state.test_hooks.after_create_site_commit = create_site_gate;
     let app = routes::router(state);
     Harness {
         app,
@@ -60,7 +62,7 @@ async fn call(
 ) -> (StatusCode, HeaderMap, Value) {
     let mut builder = Request::builder().method(method).uri(path);
     if let Some(token) = cookie {
-        builder = builder.header(header::COOKIE, format!("castellan_session={token}"));
+        builder = builder.header(header::COOKIE, format!("__Host-castellan_session={token}"));
     }
     let request = match body {
         Some(value) => builder
@@ -164,7 +166,7 @@ async fn create_group(h: &Harness, admin_cookie: &str, name: &str) -> String {
 #[tokio::test]
 async fn old_password_login_verifying_before_admin_reset_is_rejected_after_reset() {
     let gate = TestGate::new();
-    let h = harness(Some(gate.clone()), None, None).await;
+    let h = harness(Some(gate.clone()), None, None, None).await;
     let admin = bootstrap_admin(&h).await;
     let bob_id = create_user(&h, &admin, "bob", USER_PASSWORD, false).await;
 
@@ -233,7 +235,7 @@ async fn old_password_login_verifying_before_admin_reset_is_rejected_after_reset
 #[tokio::test]
 async fn stale_self_password_change_cannot_overwrite_admin_reset() {
     let gate = TestGate::new();
-    let h = harness(None, Some(gate.clone()), None).await;
+    let h = harness(None, Some(gate.clone()), None, None).await;
     let admin = bootstrap_admin(&h).await;
     let bob_id = create_user(&h, &admin, "bob", USER_PASSWORD, false).await;
     let bob_cookie = login(&h, "bob", USER_PASSWORD).await;
@@ -324,7 +326,7 @@ async fn stale_self_password_change_cannot_overwrite_admin_reset() {
 #[tokio::test]
 async fn privileged_mutations_reject_admin_demoted_while_paused_after_extractor() {
     let gate = TestGate::new();
-    let h = harness(None, None, Some(gate.clone())).await;
+    let h = harness(None, None, Some(gate.clone()), None).await;
     let owner = bootstrap_admin(&h).await;
 
     // Two admins: `actor` is transiently demoted while one of its requests is
@@ -667,7 +669,7 @@ async fn privileged_mutations_reject_admin_demoted_while_paused_after_extractor(
 #[tokio::test]
 async fn sync_writes_reject_admin_demoted_after_precheck() {
     let gate = TestGate::new();
-    let h = harness(None, None, Some(gate.clone())).await;
+    let h = harness(None, None, Some(gate.clone()), None).await;
     let owner = bootstrap_admin(&h).await;
     let actor_id = create_user(&h, &owner, "actor", USER_PASSWORD, true).await;
     let actor = login(&h, "actor", USER_PASSWORD).await;
@@ -732,6 +734,115 @@ async fn sync_writes_reject_admin_demoted_after_precheck() {
             .await
             .unwrap();
     assert_eq!(site_ok, 0);
+    assert_eq!(error, None);
+    assert_eq!(last_seen, None);
+}
+
+#[tokio::test]
+async fn create_site_reports_committed_creation_when_sync_loses_admin_race() {
+    let gate = TestGate::new();
+    let h = harness(None, None, None, Some(gate.clone())).await;
+    let owner = bootstrap_admin(&h).await;
+    let actor_id = create_user(&h, &owner, "actor", USER_PASSWORD, true).await;
+    let actor = login(&h, "actor", USER_PASSWORD).await;
+
+    gate.arm();
+    let app = h.app.clone();
+    let cookie = actor.clone();
+    let target = tokio::spawn(async move {
+        call(
+            &app,
+            Method::POST,
+            "/api/v1/sites",
+            Some(&cookie),
+            Some(json!({
+                "name": "race-created-site",
+                "url": "http://127.0.0.1:1",
+                "token_env": "TEST_HA_TOKEN"
+            })),
+        )
+        .await
+    });
+    // Pause after the create transaction committed, before the handler sync.
+    wait_gate(&gate).await;
+
+    let committed: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM sites WHERE name = 'race-created-site'")
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(committed, 1, "site must already be committed at the gate");
+
+    let (status, _, _) = call(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/users/{actor_id}"),
+        Some(&owner),
+        Some(json!({ "is_admin": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    gate.release();
+
+    let (status, _, created) = target.await.expect("create site task");
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "committed creation must not become a post-commit authorization error: {created}"
+    );
+    assert_eq!(created["name"], json!("race-created-site"));
+    assert_eq!(created["ok"], json!(false), "sync must not claim success");
+    let id = created["id"].as_str().expect("site id").to_string();
+
+    // Read-back via REST and SQL confirms the committed site/status remained
+    // and accurately records an unsynced site rather than an error response.
+    let (status, _, read_back) = call(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{id}"),
+        Some(&owner),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(read_back, created);
+
+    let (site_rows, status_rows, ok, error, last_seen): (
+        i64,
+        i64,
+        i64,
+        Option<String>,
+        Option<String>,
+    ) = (
+        sqlx::query_scalar("SELECT COUNT(*) FROM sites WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap(),
+        sqlx::query_scalar("SELECT COUNT(*) FROM site_status WHERE site_id = ?")
+            .bind(&id)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap(),
+        sqlx::query_scalar("SELECT ok FROM site_status WHERE site_id = ?")
+            .bind(&id)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap(),
+        sqlx::query_scalar("SELECT error FROM site_status WHERE site_id = ?")
+            .bind(&id)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap(),
+        sqlx::query_scalar("SELECT last_seen_at FROM site_status WHERE site_id = ?")
+            .bind(&id)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(site_rows, 1);
+    assert_eq!(status_rows, 1);
+    assert_eq!(ok, 0);
     assert_eq!(error, None);
     assert_eq!(last_seen, None);
 }
