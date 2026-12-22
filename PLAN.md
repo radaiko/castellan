@@ -166,7 +166,7 @@ All IDs are UUIDs; HA identifiers (entity_id, device_id, area_id, config_entry_i
 
 1. ~~Licence~~ — decided: all-rights-reserved review-only notice, public GitHub repo (not open source).
 2. ~~Backend language: Python/FastAPI vs Go single-binary~~ — decided: Rust (axum + sqlx; SQLite for single-site, Postgres later) in `core-rs/`. The Python M0 core remains for now and is to be ported/retired.
-3. Connector first: agentless only, or start directly with HA custom integration + add-on?
+3. ~~Connector first: agentless only, or start directly with HA custom integration + add-on?~~ — decided: Mode A agentless read-only first (M0/M1, no changes to Home Assistant; restricted users must not be able to reach HA directly — documented precondition). Mode B add-on/proxy comes with RBAC enforcement in M1+/M2. Site tokens stay `token_env` (env-var name only, read at sync) until a UI-managed encrypted-token store is deliberately designed.
 4. Is Core single-fleet self-hosted only, or multi-tenant SaaS capable from day one?
 5. How much HA custom-card compatibility is worth the sandbox/security work?
 6. Push infrastructure: self-hosted UnifiedPush/ntfy vs APNs/FCM relay.
