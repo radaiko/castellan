@@ -305,6 +305,7 @@ fn embedded_ui_has_no_inline_script_or_unsafe_rendering() {
     assert!(html.contains("sandbox=\"allow-scripts\""));
     assert!(js.contains("read:inventory"));
     assert!(js.contains("write:dashboards"));
+    assert!(js.contains("write:buckets"));
     assert!(js.contains("errorValue.message"));
     assert!(!js.contains("window.confirm("));
     assert!(!js.contains("confirm("));

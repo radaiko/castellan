@@ -13,8 +13,9 @@ patches only with a copyright-assignment CLA (not yet written).
   reads must remain GET + WebSocket registry reads. The only allowed state-changing
   HA call is the allowlisted dashboard action endpoint (`switch`/`light`/`fan`/
   `input_boolean`, `toggle`/`turn_on`/`turn_off`), which requires a present device
-  and live re-authorization of the exact session/user, admin status, and direct
-  bucket `interacter` role before the call; it then reads state back.
+  and live re-authorization of the exact session/user, admin status, and effective
+  bucket `interacter` role (direct user grant or via group membership, highest
+  role wins) before the call; it then reads state back.
 - **Verify by read-back.** A successful call/HTTP 200 is not proof: re-read the
   stored status/entity cache and report observed values.
 - **Licence header:** new files inherit `LICENSE`; third-party code stays in

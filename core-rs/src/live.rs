@@ -1,8 +1,9 @@
 //! Live values and restricted actions for sandboxed HTML dashboards.
 //!
 //! Permission filtering happens in the server: only entities the current user
-//! can see are included in the live snapshot, and actions require direct
-//! interacter access to the entity's present device bucket (or an admin).
+//! can see are included in the live snapshot, and actions require effective
+//! interacter access to the entity's present device bucket (direct user role
+//! or a group role for a group the user belongs to, or an admin).
 //! Tokens come from the encrypted site token store (or a legacy allowlisted
 //! environment variable) and are never logged or exposed. Source-available,
 //! All Rights Reserved (see LICENSE).
@@ -237,33 +238,51 @@ async fn entity_accesses(
     site_id: Option<&str>,
     entity_id: &str,
 ) -> Result<Vec<ResolvedAccess>, AppError> {
+    let role_case = "CASE \
+        WHEN EXISTS (SELECT 1 FROM bucket_user_roles bur \
+                     WHERE bur.bucket_id = d.bucket_id AND bur.user_id = ? AND bur.role = 'interacter') \
+          OR EXISTS (SELECT 1 FROM bucket_group_roles bgr \
+                     JOIN group_members gm ON gm.group_id = bgr.group_id \
+                     WHERE bgr.bucket_id = d.bucket_id AND gm.user_id = ? AND bgr.role = 'interacter') \
+        THEN 'interacter' \
+        WHEN EXISTS (SELECT 1 FROM bucket_user_roles bur \
+                     WHERE bur.bucket_id = d.bucket_id AND bur.user_id = ?) \
+          OR EXISTS (SELECT 1 FROM bucket_group_roles bgr \
+                     JOIN group_members gm ON gm.group_id = bgr.group_id \
+                     WHERE bgr.bucket_id = d.bucket_id AND gm.user_id = ?) \
+        THEN 'viewer' \
+        ELSE NULL END AS role";
     let rows = if let Some(site_id) = site_id {
-        sqlx::query(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT e.site_id AS site_id, e.entity_id AS entity_id, e.domain AS domain, \
                     e.friendly_name AS friendly_name, e.state AS cached_state, \
                     e.last_updated AS last_updated, d.device_id AS present_device_id, \
-                    d.absent AS absent, bur.role AS role \
+                    d.absent AS absent, {role_case} \
              FROM entities e \
              LEFT JOIN devices d ON d.site_id = e.site_id AND d.device_id = e.device_id \
-             LEFT JOIN bucket_user_roles bur ON bur.bucket_id = d.bucket_id AND bur.user_id = ? \
-             WHERE e.site_id = ? AND e.entity_id = ?",
-        )
+             WHERE e.site_id = ? AND e.entity_id = ?"
+        )))
+        .bind(&user.id)
+        .bind(&user.id)
+        .bind(&user.id)
         .bind(&user.id)
         .bind(site_id)
         .bind(entity_id)
         .fetch_all(&mut *conn)
         .await?
     } else {
-        sqlx::query(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT e.site_id AS site_id, e.entity_id AS entity_id, e.domain AS domain, \
                     e.friendly_name AS friendly_name, e.state AS cached_state, \
                     e.last_updated AS last_updated, d.device_id AS present_device_id, \
-                    d.absent AS absent, bur.role AS role \
+                    d.absent AS absent, {role_case} \
              FROM entities e \
              LEFT JOIN devices d ON d.site_id = e.site_id AND d.device_id = e.device_id \
-             LEFT JOIN bucket_user_roles bur ON bur.bucket_id = d.bucket_id AND bur.user_id = ? \
-             WHERE e.entity_id = ? ORDER BY e.site_id",
-        )
+             WHERE e.entity_id = ? ORDER BY e.site_id"
+        )))
+        .bind(&user.id)
+        .bind(&user.id)
+        .bind(&user.id)
         .bind(&user.id)
         .bind(entity_id)
         .fetch_all(&mut *conn)

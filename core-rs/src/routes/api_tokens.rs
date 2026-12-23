@@ -101,15 +101,16 @@ pub async fn create_token(
                 .to_string(),
         ));
     }
-    if scopes
-        .iter()
-        .any(|s| s == api_tokens::SCOPE_WRITE_DASHBOARDS)
-        && owner_is_admin == 0
-    {
-        tx.rollback().await?;
-        return Err(AppError::Unprocessable(
-            "write:dashboards requires an admin token owner".to_string(),
-        ));
+    for required in [
+        api_tokens::SCOPE_WRITE_DASHBOARDS,
+        api_tokens::SCOPE_WRITE_BUCKETS,
+    ] {
+        if scopes.iter().any(|s| s == required) && owner_is_admin == 0 {
+            tx.rollback().await?;
+            return Err(AppError::Unprocessable(format!(
+                "{required} requires an admin token owner"
+            )));
+        }
     }
 
     sqlx::query(

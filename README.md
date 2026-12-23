@@ -134,12 +134,18 @@ The core is a Rust service (axum + sqlx/SQLite).
     all inventory/bucket assignments so overlapping HA device IDs on a
     replacement instance cannot transfer access.
   - Visibility is fail closed. Admins see all present devices, entities and
-    areas. A non-admin sees a device only when they hold a direct
-    `bucket_user_roles(bucket_id, user_id, role)` row with `viewer` (read-only)
-    or `interacter` (control) for that device's bucket and the device is present
-    (`absent = 0`). Roles are explicit per bucket and do not inherit from parent
-    buckets. The system `Unassigned` bucket behaves like any other bucket for
-    role assignment: granting a user a role on `Unassigned` exposes every
+    areas. A non-admin sees a device only when they hold an **effective** role
+    for that device's bucket and the device is present (`absent = 0`). The
+    effective role is the highest of their direct
+    `bucket_user_roles(bucket_id, user_id, role)` row and any
+    `bucket_group_roles(bucket_id, group_id, role)` row for a group they belong
+    to via `group_members`: `interacter` (control) > `viewer` (read-only) >
+    none; there is no deny role. Roles are explicit per bucket and do not
+    inherit from parent buckets. Group roles and memberships are re-evaluated on
+    every request and action authorization, so adding/removing a member, adding
+    or downgrading a group role, or deleting a group/bucket takes effect
+    immediately. The system `Unassigned` bucket behaves like any other bucket for
+    role assignment: granting a user or group a role on `Unassigned` exposes every
     present device currently in that bucket (potentially across sites). Entities
     with no `device_id` are admin-only. Sites are listed/readable only when they
     have at least one visible present device (authorisation is part of the same
@@ -148,17 +154,24 @@ The core is a Rust service (axum + sqlx/SQLite).
     `token_env`, error, HA metadata or aggregate counts, and totals never include
     invisible/absent devices. Entity and area reads are filtered to visible
     devices/areas (floors to floors of visible areas).
-  - Bucket APIs are admin-only: `GET/POST /api/v1/buckets`,
+  - Bucket APIs are admin-only: `GET/POST /api/v1/buckets` (list entries include
+    `roles` and `group_roles: [{group_id, name, description, role}]`),
     `PATCH/DELETE /api/v1/buckets/{id}`, `PUT/DELETE
     /api/v1/buckets/{id}/users/{user_id}` with `{"role":"viewer"|"interacter"}`,
-    and `GET/PUT /api/v1/sites/{id}/devices/{device_id}/bucket` with
-    `{"bucket_id":"<bucket-id>"}`. Assigning an existing present device changes
-    visibility immediately. Non-system buckets can only be deleted when empty
-    and without children; deleting a user cascades their bucket roles, and
-    deleting a site removes its devices. All list endpoints accept `limit`
-    (1–500, default 100) and
+    `PUT/DELETE /api/v1/buckets/{id}/groups/{group_id}` with the same body and
+    response shape including `bucket_id`/`group_id`/`role`, and
+    `GET/PUT /api/v1/sites/{id}/devices/{device_id}/bucket` with
+    `{"bucket_id":"<bucket-id>"}`. Group-role writes live-revalidate an active
+    admin session inside the same `BEGIN IMMEDIATE` transaction and read the
+    stored role back before committing. Assigning an existing present device
+    changes visibility immediately. Non-system buckets can only be deleted when
+    empty and without children; deleting a user removes their direct roles,
+    deleting a group or bucket cascades its group-role rows (group deletion and
+    membership deletion immediately revoke access), and deleting a site removes
+    its devices. All list endpoints accept `limit` (1–500, default 100) and
     `offset`; counts and rows are read in one transaction for
-    snapshot-consistent pages. Groups no longer grant device access.
+    snapshot-consistent pages. Group membership by itself grants no device
+    access; a group grants access only through an explicit bucket group role.
 - **Dashboards** (`/api/v1/dashboards`): global across sites; admin-only
   authoring, editing, deletion and sharing. Non-admins see a dashboard when a
   group they belong to is granted it, or when it is free-for-all
@@ -258,8 +271,9 @@ The core is a Rust service (axum + sqlx/SQLite).
     specify `site_id`. An invalid `site_id` is rejected 422. The resolved site is included in the
     result. The server re-checks the live principal (session/account/admin/
     bucket role/device presence) in a fresh `BEGIN IMMEDIATE` transaction just
-    before the outbound call: a viewer or non-admin without a direct
-    `interacter` role on the entity's present-device bucket is rejected with
+    before the outbound call: a viewer or non-admin without an effective
+    `interacter` role (direct user role or a group role through membership) on
+    the entity's present-device bucket is rejected with
     403 without calling HA; entities without a present device are not
     controllable even by admins. After the allowlisted HA service call, the
     server reads the entity state back from HA and returns the observed state
@@ -270,9 +284,11 @@ The core is a Rust service (axum + sqlx/SQLite).
 - **Scoped API tokens** (admin-only `/api/v1/api-tokens`): tokens are random
   `cst_` + 64 hex characters; only their SHA-256 hash is stored. The plaintext is
   returned exactly once in the `POST` response and never listed or logged.
-  `POST` takes `{user_id, name, scopes}`; allowed scopes are `read:inventory` and
-  `write:dashboards` (deduplicated, non-empty); `write:dashboards` requires an
-  admin token owner (422 otherwise). `GET` lists paginated metadata only
+  `POST` takes `{user_id, name, scopes}`; allowed scopes are `read:inventory`,
+  `write:dashboards` and `write:buckets` (deduplicated, non-empty);
+  `write:dashboards` and `write:buckets` require an admin token owner (422
+  otherwise). `write:buckets` gates the admin MCP bucket mutation tools;
+  `list_buckets` requires `read:inventory` and an admin token owner. `GET` lists paginated metadata only
   (`limit`, `offset`, `total`, `tokens: [{id,user_id,name,scopes,created_at,last_used_at,revoked_at}]`);
   `DELETE /api/v1/api-tokens/{id}` sets `revoked_at` (204; 404 if unknown).
   Tokens are revoked transactionally with self-service password change, admin
@@ -313,9 +329,11 @@ The core is a Rust service (axum + sqlx/SQLite).
   unknown methods and unknown tools return JSON-RPC errors. Authentication
   runs only after the full request body has been read, so a stalled upload
   cannot hold an authorization that is revoked while it waits; reads are
-  authorized at that post-body live check, and privileged dashboard writes
-  re-check the live token, active owner, admin requirement and scope inside
-  the same `BEGIN IMMEDIATE` transaction as the mutation. Linearization: either
+  authorized at that post-body live check, and privileged dashboard and bucket
+  writes re-check the live token, active owner, admin requirement and exact
+  required scope inside the same `BEGIN IMMEDIATE` transaction as the mutation
+  (REST admin bucket mutations likewise re-check the live admin session in
+  their write transaction). Linearization: either
   the write commits before a concurrent revocation/demotion, or the revocation
   wins and the write is rejected; a revocation committed before the post-body
   check rejects the whole request with 401. If a later batch item's live
@@ -341,6 +359,15 @@ The core is a Rust service (axum + sqlx/SQLite).
     concurrency (stale `expected_revision` returns an error instead of
     overwriting) and explicit disclosure acknowledgement as REST. `is_public`
     defaults to false on create; omitting it on update leaves it unchanged.
+  - `list_buckets` — `read:inventory` + admin token owner; paginated bucket
+    views including direct `roles` and `group_roles`.
+  - `create_bucket` (`name`, optional `parent_id`), `update_bucket` (`id`,
+    optional `name`, `parent_id` or `clear_parent`) and `set_device_bucket`
+    (`site_id`, `device_id`, `bucket_id`) — `write:buckets` + admin token owner;
+    share validation, live transactional token/owner/scope revalidation,
+    stored-result read-back and REST response shapes. `set_device_bucket`
+    returns the stored `bucket_id`/`bucket_name` read back from the database.
+    There is no `delete_bucket` MCP tool; bucket deletion stays REST-only.
 - **Connector** (agentless; sync is read-only): GET `/api/config` and
   `/api/states` over REST plus WebSocket registry reads (`config/entity_registry/list`,
   `device_registry/list`, `area_registry/list`, `floor_registry/list`).
@@ -428,6 +455,16 @@ The core is a Rust service (axum + sqlx/SQLite).
     work). A formerly owning site's deletion after upgrade no longer deletes its
     dashboards. Back up the database before upgrading; the schema change is
     one-way unless you restore that backup.
+  - **Migration 0009 (bucket group roles)**: adds
+    `bucket_group_roles(bucket_id, group_id, role)` (role `viewer|interacter`,
+    composite primary key, group index, both foreign keys `ON DELETE CASCADE`).
+    Existing databases, sessions, dashboards, bucket user roles and device
+    assignments are unaffected; there are no automatic group bucket grants, so
+    visibility is unchanged until an admin explicitly assigns a group role.
+    Group deletion and bucket deletion cascade their group-role rows; user
+    deletion removes direct roles and membership deletion stops group grants.
+    Back up the database before upgrading; the schema change is one-way unless
+    you restore that backup.
 - **Not in this slice yet**: fine-grained allow/deny RBAC policy engine, audit
   log, TOTP/passkeys, OIDC, Postgres. Dashboard HTML still carries arbitrary
   admin-authored content; live bindings/actions exist through the
@@ -710,7 +747,8 @@ Tokens and Account subtabs):
   blocks network, form and frame access; the runtime renders server-filtered
   live values for bound entities (`data-castellan-entity` elements, optionally
   site-qualified as `site_id:domain.object_id`) and enables allowlisted action
-  controls only for admins or direct `interacter` bucket roles, posting actions
+  controls only for admins or an effective direct-or-group `interacter` bucket
+  role, posting actions
   to the parent app for the server-checked
   `POST /api/v1/dashboards/{id}/actions` endpoint (with `site_id` when the
   binding is site-qualified). The UI polls live values every 10 seconds while
@@ -742,15 +780,20 @@ Tokens and Account subtabs):
   their bucket roles.
 - **Buckets** (admin) — create/rename/reparent/delete buckets (tree view,
   depth limit, system `Unassigned` protected), assign explicit `viewer` or
-  `interacter` roles to users per bucket, and remove roles; roles never inherit
-  from parent buckets. Non-admins do not see this tab.
+  `interacter` roles to users and to groups per bucket, and remove them (the
+  stored roles are read back after save/remove). A user's effective role is the
+  highest of their direct and group roles; roles never inherit from parent
+  buckets. Group selectors load all groups (paginated via `fetchAll`), and
+  non-admins do not see this tab.
 - **Users & Groups** (admin) — paginated users list, create user, activate/
   deactivate, promote/demote admin, delete; groups list, create/delete group,
   add/remove members with the required disclosure acknowledgement for groups
-  that have shared dashboards (read back after changes). Groups are for
-  dashboard sharing only, not device visibility.
+  that have shared dashboards (read back after changes). Group membership alone
+  grants no device access; groups grant bucket access only through explicit
+  bucket group roles.
 - **API Tokens** (admin) — list metadata, create a token for a selected user
-  with `read:inventory` / `write:dashboards` scopes, revoke tokens. The
+  with `read:inventory` / `write:dashboards` / `write:buckets` scopes, revoke
+  tokens. `write:dashboards` and `write:buckets` require an admin token owner. The
   plaintext token is shown exactly once in a transient, labelled field with a
   Copy button and a clear warning; it is never logged, stored in
   `localStorage`/`sessionStorage`, or kept in JS state, and is cleared on
@@ -763,8 +806,8 @@ server-filtered live-binding layer, not a permission-filtered view of Home
 Assistant as a whole: static content copied into the HTML remains visible to
 any group granted the dashboard, regardless of device bucket roles, and no AI
 model is built in. Live values are filtered to entities the viewer can see
-through present-device bucket roles (or admin), and actions require a direct
-`interacter` role or admin and a present device. Dashboard markup is
+through present-device bucket roles (or admin), and actions require an
+effective direct-or-group `interacter` role or admin and a present device. Dashboard markup is
 allowlist-sanitized, the iframe is opaque-origin sandboxed and live transport
 uses a one-shot handshake and dedicated MessagePort. The CSP restricts scripts
 to the trusted runtime and blocks network/embedding capabilities, not the static
@@ -773,8 +816,8 @@ admin-only; treat dashboard HTML and sharing as sensitive.
 
 **MCP setup**: use the UI **Settings → API Tokens** section (or
 `POST /api/v1/api-tokens`) to
-create a token with `read:inventory` (and `write:dashboards` if the token owner
-is an admin), copy the plaintext token once, and configure your MCP client to
+create a token with `read:inventory` (and `write:dashboards` or `write:buckets`
+if the token owner is an admin), copy the plaintext token once, and configure your MCP client to
 call `POST /mcp` with `Authorization: Bearer <token>` and
 `Content-Type: application/json` (stateless streamable HTTP, JSON-RPC 2.0;
 `initialize`, `ping`, `tools/list`, `tools/call`). Revoke the token from the
@@ -797,9 +840,10 @@ names).
 | GET | `/api/v1/sites/{id}/devices` | paginated visible present devices with area/floor names (admins see bucket_id/bucket_name); optional `q`, `area_id`, `floor_id`, `bucket_id` filters |
 | GET | `/api/v1/sites/{id}/devices/{device_id}/bucket` | current device bucket (admin) |
 | PUT | `/api/v1/sites/{id}/devices/{device_id}/bucket` | assign device bucket `{bucket_id}` (admin; absent device rejected 422) |
-| GET/POST | `/api/v1/buckets` | list buckets with roles/device counts / create bucket (admin) |
+| GET/POST | `/api/v1/buckets` | list buckets with `roles`, `group_roles` and device counts / create bucket (admin) |
 | PATCH/DELETE | `/api/v1/buckets/{id}` | rename/reparent / delete empty non-system bucket (admin) |
-| PUT/DELETE | `/api/v1/buckets/{id}/users/{user_id}` | set `{role: viewer\|interacter}` / remove bucket role (admin) |
+| PUT/DELETE | `/api/v1/buckets/{id}/users/{user_id}` | set `{role: viewer\|interacter}` / remove direct bucket role (admin) |
+| PUT/DELETE | `/api/v1/buckets/{id}/groups/{group_id}` | set `{role: viewer\|interacter}` / remove group bucket role (admin; live admin reauth in transaction, read-back stored role) |
 | GET | `/api/v1/sites/{id}/entities` | paginated visible cached entities (`domain`, `q`, `area_id`, `limit`, `offset`) |
 | GET | `/api/v1/sites/{id}/areas` | paginated visible areas + floors (independent `area_limit`/`area_offset`, `floor_limit`/`floor_offset`; legacy `limit`/`offset` still accepted) |
 | DELETE | `/api/v1/sites/{id}` | remove site and cache (admin; cascades devices/bucket assignments) |
@@ -828,13 +872,16 @@ curl -s -b cookies.txt -X POST localhost:8080/api/v1/sites \
   -H 'content-type: application/json' \
   -d '{"name":"Home","url":"http://10.0.0.11:8123","token_env":"HA_HOME_TOKEN"}'
 
-# Create a bucket, grant a user viewer role, move one device into it, then
-# read the assignment and inventory back.
+# Create a bucket, grant a user viewer role and a group interacter role, move
+# one device into it, then read the assignment and inventory back.
 curl -s -b cookies.txt -X POST localhost:8080/api/v1/buckets \
   -H 'content-type: application/json' -d '{"name":"Family"}'
 curl -s -b cookies.txt -X PUT \
   "localhost:8080/api/v1/buckets/$BUCKET_ID/users/$USER_ID" \
   -H 'content-type: application/json' -d '{"role":"viewer"}'
+curl -s -b cookies.txt -X PUT \
+  "localhost:8080/api/v1/buckets/$BUCKET_ID/groups/$GROUP_ID" \
+  -H 'content-type: application/json' -d '{"role":"interacter"}'
 curl -s -b cookies.txt -X PUT \
   "localhost:8080/api/v1/sites/$SITE_ID/devices/$DEVICE_ID/bucket" \
   -H 'content-type: application/json' -d '{"bucket_id":"'"$BUCKET_ID"'"}'
@@ -856,7 +903,7 @@ curl -s -i -b cookies.txt "localhost:8080/api/v1/dashboards/$DASH_ID/html"
 curl -s -b cookies.txt -X POST localhost:8080/api/v1/api-tokens \
   -H 'content-type: application/json' \
   -d '{"user_id":"'"$ADMIN_USER_ID"'","name":"ai", \
-       "scopes":["read:inventory","write:dashboards"]}'
+       "scopes":["read:inventory","write:dashboards","write:buckets"]}'
 curl -s -X POST localhost:8080/mcp -H "authorization: Bearer $API_TOKEN" \
   -H 'content-type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/call", \
@@ -866,6 +913,14 @@ curl -s -X POST localhost:8080/mcp -H "authorization: Bearer $API_TOKEN" \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_dashboard", \
        "arguments":{"site_id":"'"$SITE_ID"'","name":"AI","html":"<h1>AI</h1>", \
        "group_ids":["'"$GROUP_ID"'"],"acknowledge_data_disclosure":true}}}'
+curl -s -X POST localhost:8080/mcp -H "authorization: Bearer $API_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_buckets", \
+       "arguments":{}}}'
+curl -s -X POST localhost:8080/mcp -H "authorization: Bearer $API_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"create_bucket", \
+       "arguments":{"name":"AI bucket","parent_id":"'"$BUCKET_ID"'"}}}'
 ```
 
 ## Layout

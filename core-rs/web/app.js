@@ -47,6 +47,7 @@
     selectedGroupName: "",
     buckets: [],
     bucketUsers: [],
+    bucketGroups: [],
     dashboardLiveTimer: null,
     dashboardLiveInFlight: false,
     dashboardLiveGeneration: 0,
@@ -3631,6 +3632,9 @@
     if (byId("scope-write").checked) {
       scopes.push("write:dashboards");
     }
+    if (byId("scope-write-buckets") && byId("scope-write-buckets").checked) {
+      scopes.push("write:buckets");
+    }
     if (!userId) {
       showFormError("token-error", "Select a token owner.");
       return;
@@ -3964,6 +3968,15 @@
     return String(userId);
   }
 
+  function bucketGroupName(groupId) {
+    for (let i = 0; i < state.bucketGroups.length; i += 1) {
+      if (String(state.bucketGroups[i].id) === String(groupId)) {
+        return state.bucketGroups[i].name || String(groupId);
+      }
+    }
+    return String(groupId);
+  }
+
   function populateBucketParentSelect() {
     const select = byId("bucket-parent");
     if (!select) {
@@ -4094,6 +4107,100 @@
         roleForm.appendChild(saveRole);
         rolesBox.appendChild(roleForm);
       }
+
+      const groupRoles = Array.isArray(bucket.group_roles) ? bucket.group_roles : [];
+      rolesBox.appendChild(make("h4", null, "Group roles (not inherited)"));
+      if (!groupRoles.length) {
+        rolesBox.appendChild(make("p", { class: "muted" }, "No group has access to this bucket."));
+      } else {
+        groupRoles.forEach(function (assignment) {
+          const row = make("div", { class: "bucket-role-row" });
+          const groupLabel = (assignment.name || bucketGroupName(assignment.group_id)) + " (" + assignment.role + ")";
+          row.appendChild(make("span", null, groupLabel));
+          const removeButton = makeButton("Remove role", "btn", async function () {
+            if (!beginBusy(removeButton, "Removing")) {
+              return;
+            }
+            try {
+              await api("/api/v1/buckets/" + encodeURIComponent(bucketId) + "/groups/" + encodeURIComponent(assignment.group_id), { method: "DELETE" });
+              const buckets = await refreshBucketsFromServer();
+              let stillPresent = false;
+              buckets.forEach(function (entry) {
+                if (String(entry.id) !== bucketId) {
+                  return;
+                }
+                (entry.group_roles || []).forEach(function (entryRole) {
+                  if (String(entryRole.group_id) === String(assignment.group_id)) {
+                    stillPresent = true;
+                  }
+                });
+              });
+              if (stillPresent) {
+                throw new Error("Removed group role was still returned by read-back.");
+              }
+              notify("Group role removed and verified by read-back.", "success");
+            } catch (err) {
+              endBusy(removeButton);
+              handleActionError(err);
+            }
+          }, { "aria-label": "Remove group role from " + (assignment.name || bucketGroupName(assignment.group_id)) + " on " + (bucket.name || "bucket") });
+          row.appendChild(removeButton);
+          rolesBox.appendChild(row);
+        });
+      }
+      if (!state.bucketGroups.length) {
+        rolesBox.appendChild(make("p", { class: "muted" }, "No groups exist yet."));
+      } else {
+        const groupRoleForm = make("div", { class: "bucket-role-form" });
+        const groupField = make("div", { class: "field" });
+        const groupSelectId = "bucket-group-role-group-" + bucketId.replace(/[^a-zA-Z0-9_-]/g, "_");
+        groupField.appendChild(make("label", { for: groupSelectId }, "Group"));
+        const groupSelect = make("select", { id: groupSelectId, required: true });
+        state.bucketGroups.forEach(function (group) {
+          groupSelect.appendChild(make("option", { value: String(group.id) }, group.name || String(group.id)));
+        });
+        groupField.appendChild(groupSelect);
+        groupRoleForm.appendChild(groupField);
+        const groupRoleField = make("div", { class: "field" });
+        const groupRoleSelectId = "bucket-group-role-role-" + bucketId.replace(/[^a-zA-Z0-9_-]/g, "_");
+        groupRoleField.appendChild(make("label", { for: groupRoleSelectId }, "Group role"));
+        const groupRoleSelect = make("select", { id: groupRoleSelectId, required: true });
+        groupRoleSelect.appendChild(make("option", { value: "viewer" }, "viewer (see only)"));
+        groupRoleSelect.appendChild(make("option", { value: "interacter" }, "interacter (see and control)"));
+        groupRoleField.appendChild(groupRoleSelect);
+        groupRoleForm.appendChild(groupRoleField);
+        const saveGroupRole = makeButton("Save group role", "btn", async function () {
+          if (!beginBusy(saveGroupRole, "Saving")) {
+            return;
+          }
+          try {
+            const groupId = groupSelect.value;
+            const role = groupRoleSelect.value;
+            await api("/api/v1/buckets/" + encodeURIComponent(bucketId) + "/groups/" + encodeURIComponent(groupId), { method: "PUT", body: { role: role } });
+            const buckets = await refreshBucketsFromServer();
+            let found = false;
+            buckets.forEach(function (entry) {
+              if (String(entry.id) !== bucketId) {
+                return;
+              }
+              (entry.group_roles || []).forEach(function (entryRole) {
+                if (String(entryRole.group_id) === String(groupId) && entryRole.role === role) {
+                  found = true;
+                }
+              });
+            });
+            if (!found) {
+              throw new Error("Saved group role was not returned by read-back.");
+            }
+            notify("Group role saved and verified by read-back.", "success");
+          } catch (err) {
+            endBusy(saveGroupRole);
+            handleActionError(err);
+          }
+        });
+        groupRoleForm.appendChild(saveGroupRole);
+        rolesBox.appendChild(groupRoleForm);
+      }
       li.appendChild(rolesBox);
 
       const actions = make("div", { class: "actions" });
@@ -4190,10 +4297,15 @@
   }
 
   async function refreshBucketsFromServer() {
-    const data = await api("/api/v1/buckets");
+    const results = await Promise.all([
+      api("/api/v1/buckets"),
+      fetchAll("/api/v1/groups", "groups")
+    ]);
+    const data = results[0];
     if (!data || !Array.isArray(data.buckets)) {
       throw new Error("Unexpected response from server.");
     }
+    state.bucketGroups = results[1];
     state.buckets = data.buckets;
     populateBucketParentSelect();
     renderBuckets();
@@ -4204,13 +4316,15 @@
     await runListLoad("buckets", "buckets-list", 4, null, async function (isCurrent) {
       const results = await Promise.all([
         api("/api/v1/buckets"),
-        fetchAll("/api/v1/users", "users")
+        fetchAll("/api/v1/users", "users"),
+        fetchAll("/api/v1/groups", "groups")
       ]);
       if (!isCurrent()) {
         return true;
       }
       const bucketData = results[0];
       const users = results[1];
+      const groups = results[2];
       if (!bucketData || !Array.isArray(bucketData.buckets)) {
         throw new Error("Unexpected response from server.");
       }
@@ -4218,6 +4332,7 @@
         return true;
       }
       state.bucketUsers = users;
+      state.bucketGroups = groups;
       state.buckets = bucketData.buckets;
       populateBucketParentSelect();
       renderBuckets();

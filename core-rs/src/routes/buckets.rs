@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqliteConnection};
 
 use crate::auth::{self, AdminUser};
+use crate::dashboards::WriteAuth;
 use crate::error::{is_unique_violation, AppError};
 use crate::state::AppState;
 use crate::visibility;
@@ -26,7 +27,15 @@ pub struct BucketRoleView {
     pub role: String,
 }
 
-#[derive(Serialize, Debug)]
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct BucketGroupRoleView {
+    pub group_id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub role: String,
+}
+
+#[derive(Serialize, Debug, Clone)]
 pub struct BucketView {
     pub id: String,
     pub name: String,
@@ -35,6 +44,7 @@ pub struct BucketView {
     pub device_count: i64,
     pub child_count: i64,
     pub roles: Vec<BucketRoleView>,
+    pub group_roles: Vec<BucketGroupRoleView>,
 }
 
 #[derive(Deserialize)]
@@ -173,7 +183,10 @@ async fn validate_parent(
     Ok(())
 }
 
-async fn bucket_view(conn: &mut SqliteConnection, id: &str) -> Result<BucketView, AppError> {
+pub(crate) async fn bucket_view(
+    conn: &mut SqliteConnection,
+    id: &str,
+) -> Result<BucketView, AppError> {
     let row = sqlx::query(
         "SELECT b.id AS id, b.name AS name, b.parent_id AS parent_id, \
                 b.is_system AS is_system, \
@@ -205,6 +218,26 @@ async fn bucket_view(conn: &mut SqliteConnection, id: &str) -> Result<BucketView
             })
         })
         .collect::<Result<Vec<_>, sqlx::Error>>()?;
+    let group_role_rows = sqlx::query(
+        "SELECT bgr.group_id AS group_id, g.name AS name, g.description AS description, \
+                bgr.role AS role \
+         FROM bucket_group_roles bgr JOIN groups g ON g.id = bgr.group_id \
+         WHERE bgr.bucket_id = ? ORDER BY g.name",
+    )
+    .bind(id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let group_roles = group_role_rows
+        .iter()
+        .map(|r| {
+            Ok(BucketGroupRoleView {
+                group_id: r.try_get("group_id")?,
+                name: r.try_get("name")?,
+                description: r.try_get("description")?,
+                role: r.try_get("role")?,
+            })
+        })
+        .collect::<Result<Vec<_>, sqlx::Error>>()?;
     Ok(BucketView {
         id: row.try_get("id")?,
         name: row.try_get("name")?,
@@ -213,13 +246,13 @@ async fn bucket_view(conn: &mut SqliteConnection, id: &str) -> Result<BucketView
         device_count: row.try_get("device_count")?,
         child_count: row.try_get("child_count")?,
         roles,
+        group_roles,
     })
 }
 
-pub async fn list_buckets(
-    State(state): State<AppState>,
-    _admin: AdminUser,
-) -> Result<Json<serde_json::Value>, AppError> {
+/// All bucket views (including roles and group_roles), ordered by name. Shared
+/// by the admin REST listing and the MCP `list_buckets` tool.
+pub async fn list_bucket_views(state: &AppState) -> Result<Vec<BucketView>, AppError> {
     let mut tx = state.pool.begin().await?;
     let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM buckets ORDER BY name, id")
         .fetch_all(&mut *tx)
@@ -229,31 +262,26 @@ pub async fn list_buckets(
         buckets.push(bucket_view(&mut tx, &id).await?);
     }
     tx.commit().await?;
-    Ok(Json(serde_json::json!({
-        "total": buckets.len(),
-        "buckets": buckets,
-    })))
+    Ok(buckets)
 }
 
-pub async fn create_bucket(
-    State(state): State<AppState>,
-    admin: AdminUser,
-    Json(req): Json<CreateBucketRequest>,
-) -> Result<(StatusCode, Json<BucketView>), AppError> {
-    let name = validate_bucket_name(&req.name)?;
-    let parent_id = req
-        .parent_id
-        .as_deref()
+/// Create a bucket inside an immediate transaction, authorizing the session or
+/// API-token write credential live before any write.
+pub async fn create_bucket_authorized(
+    state: &AppState,
+    write_auth: &WriteAuth<'_>,
+    name: &str,
+    parent_id: Option<&str>,
+) -> Result<BucketView, AppError> {
+    let name = validate_bucket_name(name)?;
+    let parent_id = parent_id
         .map(str::trim)
         .filter(|p| !p.is_empty())
         .map(str::to_string);
     let id = uuid::Uuid::new_v4().to_string();
     let now = auth::now_iso();
     let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
-    if let Err(err) = auth::authorize_admin_in_tx(&mut tx, &admin.0).await {
-        tx.rollback().await?;
-        return Err(err);
-    }
+    crate::dashboards::authorize_write_in_tx(&mut tx, Some(write_auth)).await?;
     validate_parent(&mut tx, None, parent_id.as_deref()).await?;
     let result = sqlx::query(
         "INSERT INTO buckets (id, name, parent_id, is_system, created_at, updated_at) \
@@ -269,35 +297,30 @@ pub async fn create_bucket(
     match result {
         Ok(_) => {}
         Err(err) if is_unique_violation(&err) => {
-            tx.rollback().await?;
             return Err(AppError::Conflict("bucket name already exists".to_string()));
         }
         Err(err) => return Err(err.into()),
     }
     let view = bucket_view(&mut tx, &id).await?;
     tx.commit().await?;
-    Ok((StatusCode::CREATED, Json(view)))
+    Ok(view)
 }
 
-pub async fn update_bucket(
-    State(state): State<AppState>,
-    admin: AdminUser,
-    Path(id): Path<String>,
-    Json(req): Json<UpdateBucketRequest>,
-) -> Result<Json<BucketView>, AppError> {
+pub async fn update_bucket_authorized(
+    state: &AppState,
+    write_auth: &WriteAuth<'_>,
+    id: &str,
+    req: UpdateBucketRequest,
+) -> Result<BucketView, AppError> {
     if req.parent_id.is_some() && req.clear_parent {
         return Err(AppError::Unprocessable(
             "send either parent_id or clear_parent, not both".to_string(),
         ));
     }
     let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
-    if let Err(err) = auth::authorize_admin_in_tx(&mut tx, &admin.0).await {
-        tx.rollback().await?;
-        return Err(err);
-    }
-    let Some((_, existing_name, existing_parent, is_system)) = bucket_brief(&mut tx, &id).await?
+    crate::dashboards::authorize_write_in_tx(&mut tx, Some(write_auth)).await?;
+    let Some((_, existing_name, existing_parent, is_system)) = bucket_brief(&mut tx, id).await?
     else {
-        tx.rollback().await?;
         return Err(AppError::NotFound("bucket not found".to_string()));
     };
     let name = match &req.name {
@@ -318,32 +341,85 @@ pub async fn update_bucket(
         existing_parent.clone()
     };
     if is_system && (name != existing_name || parent_change) {
-        tx.rollback().await?;
         return Err(AppError::Unprocessable(
             "the system Unassigned bucket cannot be renamed or reparented".to_string(),
         ));
     }
     if parent_change {
-        validate_parent(&mut tx, Some(&id), new_parent.as_deref()).await?;
+        validate_parent(&mut tx, Some(id), new_parent.as_deref()).await?;
     }
     let result =
         sqlx::query("UPDATE buckets SET name = ?, parent_id = ?, updated_at = ? WHERE id = ?")
             .bind(&name)
             .bind(&new_parent)
             .bind(auth::now_iso())
-            .bind(&id)
+            .bind(id)
             .execute(&mut *tx)
             .await;
     match result {
         Ok(_) => {}
         Err(err) if is_unique_violation(&err) => {
-            tx.rollback().await?;
             return Err(AppError::Conflict("bucket name already exists".to_string()));
         }
         Err(err) => return Err(err.into()),
     }
-    let view = bucket_view(&mut tx, &id).await?;
+    let view = bucket_view(&mut tx, id).await?;
     tx.commit().await?;
+    Ok(view)
+}
+
+/// Assign a device to a bucket inside an immediate transaction, authorizing
+/// the credential live and returning the stored (read-back) assignment.
+pub async fn set_device_bucket_authorized(
+    state: &AppState,
+    write_auth: &WriteAuth<'_>,
+    site_id: &str,
+    device_id: &str,
+    bucket_id: &str,
+) -> Result<(String, String), AppError> {
+    let bucket_id = bucket_id.trim();
+    if bucket_id.is_empty() {
+        return Err(AppError::Unprocessable("bucket_id is required".to_string()));
+    }
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    crate::dashboards::authorize_write_in_tx(&mut tx, Some(write_auth)).await?;
+    let stored = visibility::set_device_bucket(&mut tx, site_id, device_id, bucket_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("device not found".to_string()))?;
+    tx.commit().await?;
+    Ok(stored)
+}
+
+pub async fn list_buckets(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let buckets = list_bucket_views(&state).await?;
+    Ok(Json(serde_json::json!({
+        "total": buckets.len(),
+        "buckets": buckets,
+    })))
+}
+
+pub async fn create_bucket(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    Json(req): Json<CreateBucketRequest>,
+) -> Result<(StatusCode, Json<BucketView>), AppError> {
+    let write_auth = WriteAuth::session(&admin.0);
+    let view =
+        create_bucket_authorized(&state, &write_auth, &req.name, req.parent_id.as_deref()).await?;
+    Ok((StatusCode::CREATED, Json(view)))
+}
+
+pub async fn update_bucket(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateBucketRequest>,
+) -> Result<Json<BucketView>, AppError> {
+    let write_auth = WriteAuth::session(&admin.0);
+    let view = update_bucket_authorized(&state, &write_auth, &id, req).await?;
     Ok(Json(view))
 }
 
@@ -488,25 +564,110 @@ pub async fn put_device_bucket(
     Path((site_id, device_id)): Path<(String, String)>,
     Json(req): Json<DeviceBucketRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let bucket_id = req.bucket_id.trim();
-    if bucket_id.is_empty() {
-        return Err(AppError::Unprocessable("bucket_id is required".to_string()));
-    }
-    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
-    if let Err(err) = auth::authorize_admin_in_tx(&mut tx, &admin.0).await {
-        tx.rollback().await?;
-        return Err(err);
-    }
-    let stored = visibility::set_device_bucket(&mut tx, &site_id, &device_id, bucket_id)
-        .await?
-        .ok_or_else(|| AppError::NotFound("device not found".to_string()))?;
-    tx.commit().await?;
+    let write_auth = WriteAuth::session(&admin.0);
+    let stored =
+        set_device_bucket_authorized(&state, &write_auth, &site_id, &device_id, &req.bucket_id)
+            .await?;
     Ok(Json(serde_json::json!({
         "site_id": site_id,
         "device_id": device_id,
         "bucket_id": stored.0,
         "bucket_name": stored.1,
     })))
+}
+
+/// Assign/update a group's role on a bucket (admin-only, live admin check
+/// inside the write transaction).
+pub async fn put_bucket_group_role(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    Path((bucket_id, group_id)): Path<(String, String)>,
+    Json(req): Json<RoleRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let role = validate_role(&req.role)?;
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    if let Err(err) = auth::authorize_admin_in_tx(&mut tx, &admin.0).await {
+        tx.rollback().await?;
+        return Err(err);
+    }
+    if bucket_brief(&mut tx, &bucket_id).await?.is_none() {
+        tx.rollback().await?;
+        return Err(AppError::NotFound("bucket not found".to_string()));
+    }
+    let group_exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM groups WHERE id = ?")
+        .bind(&group_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if group_exists.is_none() {
+        tx.rollback().await?;
+        return Err(AppError::NotFound("group not found".to_string()));
+    }
+    sqlx::query(
+        "INSERT INTO bucket_group_roles (bucket_id, group_id, role) VALUES (?, ?, ?) \
+         ON CONFLICT(bucket_id, group_id) DO UPDATE SET role = excluded.role",
+    )
+    .bind(&bucket_id)
+    .bind(&group_id)
+    .bind(role)
+    .execute(&mut *tx)
+    .await?;
+    let stored: String = sqlx::query_scalar(
+        "SELECT role FROM bucket_group_roles WHERE bucket_id = ? AND group_id = ?",
+    )
+    .bind(&bucket_id)
+    .bind(&group_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if stored != role {
+        tx.rollback().await?;
+        return Err(AppError::Internal(
+            "stored bucket group role did not match the requested role".to_string(),
+        ));
+    }
+    tx.commit().await?;
+    Ok(Json(serde_json::json!({
+        "bucket_id": bucket_id,
+        "group_id": group_id,
+        "role": stored,
+    })))
+}
+
+pub async fn delete_bucket_group_role(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    Path((bucket_id, group_id)): Path<(String, String)>,
+) -> Result<StatusCode, AppError> {
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    if let Err(err) = auth::authorize_admin_in_tx(&mut tx, &admin.0).await {
+        tx.rollback().await?;
+        return Err(err);
+    }
+    if bucket_brief(&mut tx, &bucket_id).await?.is_none() {
+        tx.rollback().await?;
+        return Err(AppError::NotFound("bucket not found".to_string()));
+    }
+    let group_exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM groups WHERE id = ?")
+        .bind(&group_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if group_exists.is_none() {
+        tx.rollback().await?;
+        return Err(AppError::NotFound("group not found".to_string()));
+    }
+    let removed =
+        sqlx::query("DELETE FROM bucket_group_roles WHERE bucket_id = ? AND group_id = ?")
+            .bind(&bucket_id)
+            .bind(&group_id)
+            .execute(&mut *tx)
+            .await?;
+    if removed.rows_affected() == 0 {
+        tx.rollback().await?;
+        return Err(AppError::NotFound(
+            "group role assignment not found".to_string(),
+        ));
+    }
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]

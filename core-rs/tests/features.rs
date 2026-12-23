@@ -520,6 +520,24 @@ async fn set_bucket_role(
     (status, body)
 }
 
+async fn set_bucket_group_role(
+    h: &Harness,
+    admin: &str,
+    bucket_id: &str,
+    group_id: &str,
+    role: &str,
+) -> (StatusCode, Value) {
+    let (status, _, body) = call(
+        &h.app,
+        Method::PUT,
+        &format!("/api/v1/buckets/{bucket_id}/groups/{group_id}"),
+        Some(admin),
+        Some(json!({ "role": role })),
+    )
+    .await;
+    (status, body)
+}
+
 async fn set_device_bucket(
     h: &Harness,
     admin: &str,
@@ -4199,7 +4217,7 @@ async fn mcp_initialize_lifecycle_and_jsonrpc_response_messages() {
     let (status, _, bytes) = call_bearer(&w.h.app, Some(&token), &tools_list.to_string()).await;
     assert_eq!(status, StatusCode::OK);
     let list: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 12);
 
     // Valid JSON-RPC response messages (replies to server requests) are
     // accepted with 202 and no body, alone or in a batch.
@@ -6239,4 +6257,948 @@ async fn dashboard_actions_are_narrowed_to_actual_html_bindings() {
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(service_calls(&w.mock).len(), 1);
+}
+
+#[tokio::test]
+async fn bucket_group_roles_inventory_precedence_union_and_immediate_revocation() {
+    let _env = ENV_LOCK.lock().await;
+    std::env::set_var(ENV_NAME, HA_TOKEN);
+    let w = setup_world().await;
+
+    let alice_devices = |cookie: String| {
+        let app = w.h.app.clone();
+        let site = w.site1.clone();
+        async move {
+            let (status, _, body) = call(
+                &app,
+                Method::GET,
+                &format!("/api/v1/sites/{site}/devices"),
+                Some(&cookie),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body
+        }
+    };
+
+    // Alice's direct viewer role on bucket_a exposes dev1 only, not bucket_b.
+    let before = alice_devices(w.alice_cookie.clone()).await;
+    assert_eq!(before["total"], 1, "{before}");
+    assert_eq!(before["devices"][0]["device_id"], "dev1");
+
+    // Group viewer role on bucket_b extends her visibility to dev2 while the
+    // direct role is untouched.
+    let (status, body) =
+        set_bucket_group_role(&w.h, &w.admin_cookie, &w.bucket_b, &w.group_a, "viewer").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["bucket_id"], w.bucket_b.as_str());
+    assert_eq!(body["group_id"], w.group_a.as_str());
+    assert_eq!(body["role"], "viewer");
+    let with_group = alice_devices(w.alice_cookie.clone()).await;
+    assert_eq!(with_group["total"], 2, "{with_group}");
+    let ids: Vec<&str> = with_group["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["device_id"].as_str().unwrap())
+        .collect();
+    assert!(
+        ids.contains(&"dev1") && ids.contains(&"dev2"),
+        "{with_group}"
+    );
+
+    // Device filters/totals, entities, areas and floors all apply the same
+    // effective access rule.
+    let (status, _, filtered) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/devices?bucket_id={}", w.site1, w.bucket_b),
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{filtered}");
+    assert_eq!(filtered["total"], 1, "{filtered}");
+    assert_eq!(filtered["devices"][0]["device_id"], "dev2");
+    let (status, _, entities) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/entities", w.site1),
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{entities}");
+    assert_eq!(entities["total"], 2, "{entities}");
+    let (status, _, areas) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/areas", w.site1),
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{areas}");
+    assert_eq!(areas["areas"].as_array().unwrap().len(), 2, "{areas}");
+    assert_eq!(areas["floors"].as_array().unwrap().len(), 1, "{areas}");
+
+    // Admin bucket listing exposes group_roles alongside direct roles.
+    let (_, _, buckets) = call(
+        &w.h.app,
+        Method::GET,
+        "/api/v1/buckets",
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    let bucket_b = buckets["buckets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["id"] == w.bucket_b.as_str())
+        .unwrap();
+    assert_eq!(bucket_b["roles"][0]["user_id"], w.bob_id.as_str());
+    assert_eq!(bucket_b["group_roles"].as_array().unwrap().len(), 1);
+    assert_eq!(bucket_b["group_roles"][0]["group_id"], w.group_a.as_str());
+    assert_eq!(bucket_b["group_roles"][0]["name"], "Group A");
+    assert_eq!(bucket_b["group_roles"][0]["description"], "feature group");
+    assert_eq!(bucket_b["group_roles"][0]["role"], "viewer");
+
+    // Union of roles from different groups plus the direct role: replacing the
+    // direct bucket_a role with a group_a role gives Alice both buckets through
+    // two separate groups.
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::DELETE,
+        &format!("/api/v1/buckets/{}/users/{}", w.bucket_a, w.alice_id),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) =
+        set_bucket_group_role(&w.h, &w.admin_cookie, &w.bucket_a, &w.group_a, "viewer").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    add_member(&w.h, &w.admin_cookie, &w.group_b, &w.alice_id).await;
+    let (status, body) =
+        set_bucket_group_role(&w.h, &w.admin_cookie, &w.bucket_b, &w.group_b, "viewer").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::DELETE,
+        &format!("/api/v1/buckets/{}/groups/{}", w.bucket_b, w.group_a),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let union = alice_devices(w.alice_cookie.clone()).await;
+    assert_eq!(union["total"], 2, "{union}");
+
+    // Removing Alice from group_b immediately hides dev2 while group_a still
+    // grants dev1.
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::DELETE,
+        &format!("/api/v1/groups/{}/members/{}", w.group_b, w.alice_id),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let after_membership = alice_devices(w.alice_cookie.clone()).await;
+    assert_eq!(after_membership["total"], 1, "{after_membership}");
+    assert_eq!(after_membership["devices"][0]["device_id"], "dev1");
+
+    // Removing the group role revokes access immediately; no direct roles left.
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::DELETE,
+        &format!("/api/v1/buckets/{}/groups/{}", w.bucket_a, w.group_a),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, _, empty_sites) = call(
+        &w.h.app,
+        Method::GET,
+        "/api/v1/sites",
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(empty_sites["total"], 0, "{empty_sites}");
+
+    // Group role on bucket_b via group_a (Alice is still a member): visible.
+    let (status, body) =
+        set_bucket_group_role(&w.h, &w.admin_cookie, &w.bucket_b, &w.group_a, "viewer").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let via_group = alice_devices(w.alice_cookie.clone()).await;
+    assert_eq!(via_group["total"], 1, "{via_group}");
+    assert_eq!(via_group["devices"][0]["device_id"], "dev2");
+
+    // Deleting the group cascades its bucket role and revokes access.
+    let temp_group = create_group(&w.h, &w.admin_cookie, "Temp Bucket Group").await;
+    add_member(&w.h, &w.admin_cookie, &temp_group, &w.alice_id).await;
+    let (status, body) = set_bucket_group_role(
+        &w.h,
+        &w.admin_cookie,
+        &w.bucket_b,
+        &temp_group,
+        "interacter",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(alice_devices(w.alice_cookie.clone()).await["total"], 1);
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::DELETE,
+        &format!("/api/v1/groups/{temp_group}"),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    // group_a's role still grants dev2; delete it too to confirm the temp group
+    // was the only extra grant.
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::DELETE,
+        &format!("/api/v1/buckets/{}/groups/{}", w.bucket_b, w.group_a),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, _, final_sites) = call(
+        &w.h.app,
+        Method::GET,
+        "/api/v1/sites",
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(final_sites["total"], 0, "{final_sites}");
+}
+
+#[tokio::test]
+async fn bucket_group_role_endpoints_admin_only_validation_and_unknown_refs() {
+    let _env = ENV_LOCK.lock().await;
+    std::env::set_var(ENV_NAME, HA_TOKEN);
+    let w = setup_world().await;
+
+    // Non-admin callers cannot read or mutate group bucket roles.
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::PUT,
+        &format!("/api/v1/buckets/{}/groups/{}", w.bucket_b, w.group_a),
+        Some(&w.alice_cookie),
+        Some(json!({ "role": "viewer" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::DELETE,
+        &format!("/api/v1/buckets/{}/groups/{}", w.bucket_b, w.group_a),
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Role validation.
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::PUT,
+        &format!("/api/v1/buckets/{}/groups/{}", w.bucket_b, w.group_a),
+        Some(&w.admin_cookie),
+        Some(json!({ "role": "admin" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    // Unknown bucket/group references are 404.
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::PUT,
+        &format!("/api/v1/buckets/missing-bucket/groups/{}", w.group_a),
+        Some(&w.admin_cookie),
+        Some(json!({ "role": "viewer" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::PUT,
+        &format!("/api/v1/buckets/{}/groups/missing-group", w.bucket_b),
+        Some(&w.admin_cookie),
+        Some(json!({ "role": "viewer" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::DELETE,
+        &format!("/api/v1/buckets/{}/groups/missing-group", w.bucket_b),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::DELETE,
+        "/api/v1/buckets/missing-bucket/groups/whatever",
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Save, update (upsert) and read back through the admin bucket view.
+    let (status, body) =
+        set_bucket_group_role(&w.h, &w.admin_cookie, &w.bucket_b, &w.group_a, "viewer").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["role"], "viewer");
+    let (status, body) =
+        set_bucket_group_role(&w.h, &w.admin_cookie, &w.bucket_b, &w.group_a, "interacter").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["role"], "interacter");
+    let (_, _, buckets) = call(
+        &w.h.app,
+        Method::GET,
+        "/api/v1/buckets",
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    let bucket_b = buckets["buckets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["id"] == w.bucket_b.as_str())
+        .unwrap();
+    assert_eq!(bucket_b["group_roles"].as_array().unwrap().len(), 1);
+    assert_eq!(bucket_b["group_roles"][0]["role"], "interacter");
+    // Existing direct user role contract is preserved.
+    assert_eq!(bucket_b["roles"][0]["user_id"], w.bob_id.as_str());
+    assert_eq!(bucket_b["roles"][0]["role"], "viewer");
+
+    // Delete and second delete 404 (group exists, assignment does not).
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::DELETE,
+        &format!("/api/v1/buckets/{}/groups/{}", w.bucket_b, w.group_a),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, buckets) = call(
+        &w.h.app,
+        Method::GET,
+        "/api/v1/buckets",
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{buckets}");
+    let bucket_b = buckets["buckets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["id"] == w.bucket_b.as_str())
+        .unwrap();
+    assert_eq!(
+        bucket_b["group_roles"].as_array().unwrap().len(),
+        0,
+        "deleted group role must be absent on read-back: {buckets}"
+    );
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::DELETE,
+        &format!("/api/v1/buckets/{}/groups/{}", w.bucket_b, w.group_a),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn group_roles_apply_to_live_values_precedence_and_dashboard_actions() {
+    let _env = ENV_LOCK.lock().await;
+    std::env::set_var(ENV_NAME, HA_TOKEN);
+    let w = setup_world().await;
+    let site_prefix = format!("{}:", w.site1);
+    let html = format!(
+        r#"<span data-castellan-entity="{site_prefix}light.hallway"></span>
+        <span data-castellan-entity="{site_prefix}sensor.temp"></span>
+        <button data-castellan-entity="{site_prefix}light.hallway" data-castellan-action="toggle">Toggle</button>"#
+    );
+    let (status, _, made) = call(
+        &w.h.app,
+        Method::POST,
+        "/api/v1/dashboards",
+        Some(&w.admin_cookie),
+        Some(json!({
+            "name": "Group role board",
+            "html": html,
+            "group_ids": [w.group_b.clone()],
+            "acknowledge_data_disclosure": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let dash_id = made["id"].as_str().unwrap().to_string();
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::PUT,
+        &format!("/api/v1/groups/{}/members/{}", w.group_b, w.alice_id),
+        Some(&w.admin_cookie),
+        Some(json!({ "acknowledge_data_disclosure": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    async fn live(app: &Router, dash_id: &str, cookie: &str) -> Value {
+        let (status, _, body) = call(
+            app,
+            Method::GET,
+            &format!("/api/v1/dashboards/{dash_id}/live"),
+            Some(cookie),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    }
+
+    let light_key = format!("{site_prefix}light.hallway");
+    let temp_key = format!("{site_prefix}sensor.temp");
+
+    // Alice is a direct viewer on bucket_a (light.hallway) and nothing on
+    // bucket_b (sensor.temp).
+    let initial = live(&w.h.app, &dash_id, &w.alice_cookie).await;
+    assert_eq!(initial["entities"].as_object().unwrap().len(), 1);
+    assert_eq!(initial["entities"][&light_key]["can_control"], false);
+
+    // Direct viewer + group interacter on bucket_b -> sensor.temp is present
+    // and controllable (max role wins); light stays view-only.
+    let (_, _) = set_bucket_role(&w.h, &w.admin_cookie, &w.bucket_b, &w.alice_id, "viewer").await;
+    let (status, body) =
+        set_bucket_group_role(&w.h, &w.admin_cookie, &w.bucket_b, &w.group_a, "interacter").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let elevated = live(&w.h.app, &dash_id, &w.alice_cookie).await;
+    assert_eq!(elevated["entities"].as_object().unwrap().len(), 2);
+    assert_eq!(elevated["entities"][&temp_key]["state"], "21.5");
+    assert_eq!(elevated["entities"][&temp_key]["can_control"], true);
+    assert_eq!(elevated["entities"][&light_key]["can_control"], false);
+
+    // Reverse precedence: direct interacter + group viewer on bucket_b ->
+    // sensor.temp remains controllable.
+    let (_, _) = set_bucket_role(
+        &w.h,
+        &w.admin_cookie,
+        &w.bucket_b,
+        &w.alice_id,
+        "interacter",
+    )
+    .await;
+    let (_, _) =
+        set_bucket_group_role(&w.h, &w.admin_cookie, &w.bucket_b, &w.group_a, "viewer").await;
+    let reverse = live(&w.h.app, &dash_id, &w.alice_cookie).await;
+    assert_eq!(reverse["entities"][&temp_key]["can_control"], true);
+
+    // Group interacter on bucket_a lets Alice toggle light.hallway even though
+    // her direct role on bucket_a is viewer only.
+    let (status, body) =
+        set_bucket_group_role(&w.h, &w.admin_cookie, &w.bucket_a, &w.group_a, "interacter").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, result) = call(
+        &w.h.app,
+        Method::POST,
+        &format!("/api/v1/dashboards/{dash_id}/actions"),
+        Some(&w.alice_cookie),
+        Some(json!({ "site_id": w.site1, "entity_id": "light.hallway", "action": "toggle" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["read_back"], true);
+    let calls = w.mock.mock.lock().unwrap().service_calls.clone();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+
+    // Downgrading the group role to viewer revokes control before any HA call.
+    let (status, body) =
+        set_bucket_group_role(&w.h, &w.admin_cookie, &w.bucket_a, &w.group_a, "viewer").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, result) = call(
+        &w.h.app,
+        Method::POST,
+        &format!("/api/v1/dashboards/{dash_id}/actions"),
+        Some(&w.alice_cookie),
+        Some(json!({ "site_id": w.site1, "entity_id": "light.hallway", "action": "toggle" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{result}");
+    assert_eq!(w.mock.mock.lock().unwrap().service_calls.len(), 1);
+
+    // Restore interacter, then remove Alice from the group: action denied with
+    // no HA call and live snapshot loses control.
+    let (_, _) =
+        set_bucket_group_role(&w.h, &w.admin_cookie, &w.bucket_a, &w.group_a, "interacter").await;
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::DELETE,
+        &format!("/api/v1/groups/{}/members/{}", w.group_a, w.alice_id),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, _, result) = call(
+        &w.h.app,
+        Method::POST,
+        &format!("/api/v1/dashboards/{dash_id}/actions"),
+        Some(&w.alice_cookie),
+        Some(json!({ "site_id": w.site1, "entity_id": "light.hallway", "action": "toggle" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{result}");
+    assert_eq!(w.mock.mock.lock().unwrap().service_calls.len(), 1);
+    let after_removal = live(&w.h.app, &dash_id, &w.alice_cookie).await;
+    assert_eq!(after_removal["entities"][&light_key]["can_control"], false);
+}
+
+#[tokio::test]
+async fn mcp_bucket_tools_scope_admin_revocation_readback_and_rest_equivalence() {
+    let _env = ENV_LOCK.lock().await;
+    std::env::set_var(ENV_NAME, HA_TOKEN);
+    let w = setup_world().await;
+
+    // Scope validation: write:buckets requires an admin owner.
+    let (status, body) = create_token(&w.h, &w.admin_cookie, &w.alice_id, &["write:buckets"]).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    let (status, created) = create_token(
+        &w.h,
+        &w.admin_cookie,
+        &w.admin_id,
+        &["read:inventory", "write:buckets"],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(
+        created["scopes"],
+        json!(["read:inventory", "write:buckets"])
+    );
+    let token = created["token"].as_str().unwrap().to_string();
+
+    // Seed a group role via REST so list_buckets proves group_roles are exposed.
+    let (status, body) =
+        set_bucket_group_role(&w.h, &w.admin_cookie, &w.bucket_b, &w.group_a, "viewer").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let listed = mcp_tool(&w.h.app, &token, "list_buckets", json!({})).await;
+    let listed = tool_text(&listed);
+    assert!(listed["total"].as_i64().unwrap() >= 3, "{listed}");
+    let bucket_b = listed["buckets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["id"] == w.bucket_b.as_str())
+        .unwrap();
+    assert_eq!(bucket_b["roles"][0]["user_id"], w.bob_id.as_str());
+    assert_eq!(bucket_b["group_roles"][0]["group_id"], w.group_a.as_str());
+    assert_eq!(bucket_b["group_roles"][0]["name"], "Group A");
+    assert_eq!(bucket_b["group_roles"][0]["role"], "viewer");
+
+    // create_bucket via MCP, verified by REST read-back.
+    let made = mcp_tool(
+        &w.h.app,
+        &token,
+        "create_bucket",
+        json!({ "name": "MCP Bucket", "parent_id": w.bucket_a }),
+    )
+    .await;
+    let made = tool_text(&made);
+    let new_id = made["id"].as_str().unwrap().to_string();
+    assert_eq!(made["name"], "MCP Bucket");
+    assert_eq!(made["parent_id"], w.bucket_a.as_str());
+    assert_eq!(made["roles"].as_array().unwrap().len(), 0);
+    assert_eq!(made["group_roles"].as_array().unwrap().len(), 0);
+    let (_, _, rest_buckets) = call(
+        &w.h.app,
+        Method::GET,
+        "/api/v1/buckets",
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    let rest_bucket = rest_buckets["buckets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["id"] == new_id.as_str())
+        .expect("MCP-created bucket returned by REST");
+    assert_eq!(rest_bucket["name"], "MCP Bucket");
+    assert_eq!(rest_bucket["parent_id"], w.bucket_a.as_str());
+
+    // update_bucket: rename and reparent, then clear_parent; both read back.
+    let updated = mcp_tool(
+        &w.h.app,
+        &token,
+        "update_bucket",
+        json!({ "id": new_id, "name": "MCP Renamed", "parent_id": w.bucket_b }),
+    )
+    .await;
+    let updated = tool_text(&updated);
+    assert_eq!(updated["name"], "MCP Renamed");
+    assert_eq!(updated["parent_id"], w.bucket_b.as_str());
+    let cleared = mcp_tool(
+        &w.h.app,
+        &token,
+        "update_bucket",
+        json!({ "id": new_id, "clear_parent": true }),
+    )
+    .await;
+    let cleared = tool_text(&cleared);
+    assert_eq!(cleared["name"], "MCP Renamed");
+    assert!(cleared["parent_id"].is_null(), "{cleared}");
+
+    // set_device_bucket via MCP: response is the stored assignment, matching
+    // REST GET and REST PUT equivalents.
+    let moved = mcp_tool(
+        &w.h.app,
+        &token,
+        "set_device_bucket",
+        json!({ "site_id": w.site1, "device_id": "dev3", "bucket_id": new_id }),
+    )
+    .await;
+    let moved = tool_text(&moved);
+    assert_eq!(moved["site_id"], w.site1.as_str());
+    assert_eq!(moved["device_id"], "dev3");
+    assert_eq!(moved["bucket_id"], new_id.as_str());
+    assert_eq!(moved["bucket_name"], "MCP Renamed");
+    let (status, _, rest_read) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/devices/dev3/bucket", w.site1),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rest_read}");
+    assert_eq!(rest_read["bucket_id"], new_id.as_str());
+    assert_eq!(rest_read["bucket_name"], "MCP Renamed");
+    let (status, _, rest_put) = call(
+        &w.h.app,
+        Method::PUT,
+        &format!("/api/v1/sites/{}/devices/dev3/bucket", w.site1),
+        Some(&w.admin_cookie),
+        Some(json!({ "bucket_id": w.bucket_b })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rest_put}");
+    assert_eq!(rest_put["bucket_id"], w.bucket_b.as_str());
+    assert_eq!(rest_put["bucket_name"], "Group B");
+    let rest_put_moved = mcp_tool(
+        &w.h.app,
+        &token,
+        "set_device_bucket",
+        json!({ "site_id": w.site1, "device_id": "dev3", "bucket_id": new_id }),
+    )
+    .await;
+    assert_eq!(tool_text(&rest_put_moved)["bucket_id"], new_id.as_str());
+
+    // Scope enforcement: a write:dashboards token cannot call bucket write tools.
+    let (status, dash_token) =
+        create_token(&w.h, &w.admin_cookie, &w.admin_id, &["write:dashboards"]).await;
+    assert_eq!(status, StatusCode::CREATED, "{dash_token}");
+    let dash_token = dash_token["token"].as_str().unwrap().to_string();
+    let denied = mcp_tool(
+        &w.h.app,
+        &dash_token,
+        "create_bucket",
+        json!({ "name": "Should Not Exist" }),
+    )
+    .await;
+    assert_eq!(denied["isError"], true, "{denied}");
+    assert!(
+        denied["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("missing required scope: write:buckets"),
+        "{denied}"
+    );
+
+    // Admin-owner enforcement: a non-admin read token cannot list buckets.
+    let (status, alice_read) =
+        create_token(&w.h, &w.admin_cookie, &w.alice_id, &["read:inventory"]).await;
+    assert_eq!(status, StatusCode::CREATED, "{alice_read}");
+    let alice_read = alice_read["token"].as_str().unwrap().to_string();
+    let denied_list = mcp_tool(&w.h.app, &alice_read, "list_buckets", json!({})).await;
+    assert_eq!(denied_list["isError"], true, "{denied_list}");
+    assert!(
+        denied_list["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("admin token owner required"),
+        "{denied_list}"
+    );
+
+    // Revocation: revoking the write:buckets token blocks the next MCP write.
+    let (status, revocable) =
+        create_token(&w.h, &w.admin_cookie, &w.admin_id, &["write:buckets"]).await;
+    assert_eq!(status, StatusCode::CREATED, "{revocable}");
+    let revocable_token = revocable["token"].as_str().unwrap().to_string();
+    let revocable_id = revocable["id"].as_str().unwrap().to_string();
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::DELETE,
+        &format!("/api/v1/api-tokens/{revocable_id}"),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let blocked = json!({
+        "jsonrpc": "2.0",
+        "id": 21,
+        "method": "tools/call",
+        "params": { "name": "create_bucket", "arguments": { "name": "Revoked Write" } }
+    });
+    let (status, _, _) = call_bearer(&w.h.app, Some(&revocable_token), &blocked.to_string()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let exists: Option<String> =
+        sqlx::query_scalar("SELECT id FROM buckets WHERE name = 'Revoked Write'")
+            .fetch_optional(&w.h.pool)
+            .await
+            .unwrap();
+    assert!(exists.is_none());
+
+    // Live owner demotion inside the write transaction: even an unrevoked
+    // write:buckets token whose owner is demoted cannot create a bucket.
+    let (status, demotable) =
+        create_token(&w.h, &w.admin_cookie, &w.admin_id, &["write:buckets"]).await;
+    assert_eq!(status, StatusCode::CREATED, "{demotable}");
+    let demoted_hash = auth::sha256_hex(demotable["token"].as_str().unwrap());
+    sqlx::query("UPDATE users SET is_admin = 0 WHERE id = ?")
+        .bind(&w.admin_id)
+        .execute(&w.h.pool)
+        .await
+        .unwrap();
+    let state = AppState::new(
+        w.h.pool.clone(),
+        Config::for_tests(w.h._dir.path().join("x.db")),
+    );
+    let demoted_auth = castellan_core::dashboards::WriteAuth::token(
+        &demoted_hash,
+        castellan_core::api_tokens::SCOPE_WRITE_BUCKETS,
+        true,
+    );
+    let err = castellan_core::routes::buckets::create_bucket_authorized(
+        &state,
+        &demoted_auth,
+        "Demoted Write",
+        None,
+    )
+    .await
+    .expect_err("demoted token owner must not create buckets");
+    assert!(
+        matches!(err, castellan_core::error::AppError::Forbidden(_)),
+        "{err:?}"
+    );
+    let exists: Option<String> =
+        sqlx::query_scalar("SELECT id FROM buckets WHERE name = 'Demoted Write'")
+            .fetch_optional(&w.h.pool)
+            .await
+            .unwrap();
+    assert!(exists.is_none());
+    sqlx::query("UPDATE users SET is_admin = 1 WHERE id = ?")
+        .bind(&w.admin_id)
+        .execute(&w.h.pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn bucket_group_roles_null_group_description_lists_via_rest_and_mcp() {
+    let _env = ENV_LOCK.lock().await;
+    std::env::set_var(ENV_NAME, HA_TOKEN);
+    let w = setup_world().await;
+
+    // Create a group with no description so groups.description is actually NULL.
+    let (status, _, created) = call(
+        &w.h.app,
+        Method::POST,
+        "/api/v1/groups",
+        Some(&w.admin_cookie),
+        Some(json!({ "name": "Null Description Group" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert!(created["description"].is_null(), "{created}");
+    let group_id = created["id"].as_str().unwrap().to_string();
+    let stored_null: Option<i64> =
+        sqlx::query_scalar("SELECT description IS NULL FROM groups WHERE id = ?")
+            .bind(&group_id)
+            .fetch_one(&w.h.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored_null, Some(1), "description must be stored as NULL");
+
+    let (status, body) =
+        set_bucket_group_role(&w.h, &w.admin_cookie, &w.bucket_b, &group_id, "viewer").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // REST bucket listing must serialize the nullable description and not fail.
+    let (status, _, buckets) = call(
+        &w.h.app,
+        Method::GET,
+        "/api/v1/buckets",
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{buckets}");
+    let bucket_b = buckets["buckets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["id"] == w.bucket_b.as_str())
+        .unwrap();
+    assert_eq!(bucket_b["group_roles"][0]["group_id"], group_id.as_str());
+    assert_eq!(bucket_b["group_roles"][0]["name"], "Null Description Group");
+    assert!(
+        bucket_b["group_roles"][0]["description"].is_null(),
+        "{buckets}"
+    );
+    assert_eq!(bucket_b["group_roles"][0]["role"], "viewer");
+
+    // MCP list_buckets uses the same view and must succeed with a NULL description.
+    let (status, created_token) =
+        create_token(&w.h, &w.admin_cookie, &w.admin_id, &["read:inventory"]).await;
+    assert_eq!(status, StatusCode::CREATED, "{created_token}");
+    let token = created_token["token"].as_str().unwrap().to_string();
+    let listed = mcp_tool(&w.h.app, &token, "list_buckets", json!({})).await;
+    let listed = tool_text(&listed);
+    let bucket_b = listed["buckets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["id"] == w.bucket_b.as_str())
+        .unwrap();
+    assert_eq!(bucket_b["group_roles"][0]["group_id"], group_id.as_str());
+    assert!(
+        bucket_b["group_roles"][0]["description"].is_null(),
+        "{listed}"
+    );
+    assert_eq!(bucket_b["group_roles"][0]["role"], "viewer");
+}
+
+#[tokio::test]
+async fn bucket_group_roles_do_not_inherit_parent_child_and_delete_reads_back() {
+    let _env = ENV_LOCK.lock().await;
+    std::env::set_var(ENV_NAME, HA_TOKEN);
+    let w = setup_world().await;
+
+    let parent = create_bucket(&w.h, &w.admin_cookie, "Group Parent", None).await;
+    let child = create_bucket(&w.h, &w.admin_cookie, "Group Child", Some(&parent)).await;
+    let (status, body) = set_device_bucket(&w.h, &w.admin_cookie, &w.site1, "dev1", &parent).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = set_device_bucket(&w.h, &w.admin_cookie, &w.site1, "dev3", &child).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Remove Alice's direct role so only group roles can grant visibility.
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::DELETE,
+        &format!("/api/v1/buckets/{}/users/{}", w.bucket_a, w.alice_id),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let alice_device_ids = || {
+        let app = w.h.app.clone();
+        let site = w.site1.clone();
+        let cookie = w.alice_cookie.clone();
+        async move {
+            let (status, _, body) = call(
+                &app,
+                Method::GET,
+                &format!("/api/v1/sites/{site}/devices"),
+                Some(&cookie),
+                None,
+            )
+            .await;
+            if status == StatusCode::NOT_FOUND {
+                return Vec::new();
+            }
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["devices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|d| d["device_id"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        }
+    };
+
+    // Group role on the parent grants dev1 only; the child's dev3 is not inherited.
+    let (status, body) =
+        set_bucket_group_role(&w.h, &w.admin_cookie, &parent, &w.group_a, "viewer").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(alice_device_ids().await, vec!["dev1"]);
+
+    // Moving the group role to the child grants dev3 only; the parent's dev1 is
+    // not inherited upward either.
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::DELETE,
+        &format!("/api/v1/buckets/{}/groups/{}", parent, w.group_a),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) =
+        set_bucket_group_role(&w.h, &w.admin_cookie, &child, &w.group_a, "viewer").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(alice_device_ids().await, vec!["dev3"]);
+
+    // Delete the child group role and verify removal by read-back and device list.
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::DELETE,
+        &format!("/api/v1/buckets/{}/groups/{}", child, w.group_a),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, buckets) = call(
+        &w.h.app,
+        Method::GET,
+        "/api/v1/buckets",
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{buckets}");
+    let child_view = buckets["buckets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["id"] == child.as_str())
+        .unwrap();
+    assert!(
+        child_view["group_roles"].as_array().unwrap().is_empty(),
+        "{buckets}"
+    );
+    assert!(alice_device_ids().await.is_empty());
 }

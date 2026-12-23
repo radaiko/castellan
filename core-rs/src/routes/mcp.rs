@@ -14,7 +14,9 @@ use axum::Json;
 use serde_json::{json, Value};
 use sqlx::Row;
 
-use crate::api_tokens::{self, ApiTokenAuth, SCOPE_READ_INVENTORY, SCOPE_WRITE_DASHBOARDS};
+use crate::api_tokens::{
+    self, ApiTokenAuth, SCOPE_READ_INVENTORY, SCOPE_WRITE_BUCKETS, SCOPE_WRITE_DASHBOARDS,
+};
 use crate::dashboards::{self, CreateDashboardInput, UpdateDashboardInput, WriteAuth};
 use crate::error::AppError;
 use crate::state::AppState;
@@ -101,9 +103,13 @@ fn require_scope(auth: &ApiTokenAuth, scope: &str) -> Result<(), String> {
 }
 
 fn require_write_admin(auth: &ApiTokenAuth) -> Result<(), String> {
-    require_scope(auth, SCOPE_WRITE_DASHBOARDS)?;
+    require_write_admin_scoped(auth, SCOPE_WRITE_DASHBOARDS)
+}
+
+fn require_write_admin_scoped(auth: &ApiTokenAuth, scope: &str) -> Result<(), String> {
+    require_scope(auth, scope)?;
     if !auth.user.is_admin {
-        return Err("admin token owner required for write:dashboards".to_string());
+        return Err(format!("admin token owner required for {scope}"));
     }
     Ok(())
 }
@@ -257,6 +263,60 @@ fn tools_definition() -> Value {
                     "limit": { "type": "integer" },
                     "offset": { "type": "integer" }
                 },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "list_buckets",
+            "description": "List buckets with their direct user roles and group roles (requires read:inventory and an admin token owner).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "integer" },
+                    "offset": { "type": "integer" }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "create_bucket",
+            "description": "Create a bucket, optionally under a parent bucket (requires write:buckets and an admin token owner). Bucket roles never inherit from parent buckets.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "parent_id": { "type": "string" }
+                },
+                "required": ["name"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "update_bucket",
+            "description": "Update a bucket's name and/or parent bucket (requires write:buckets and an admin token owner). Send at most one of parent_id or clear_parent=true.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "name": { "type": "string" },
+                    "parent_id": { "type": "string" },
+                    "clear_parent": { "type": "boolean" }
+                },
+                "required": ["id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "set_device_bucket",
+            "description": "Assign or move a device to a bucket (requires write:buckets and an admin token owner). Returns the stored assignment read back from the database.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "site_id": { "type": "string" },
+                    "device_id": { "type": "string" },
+                    "bucket_id": { "type": "string" }
+                },
+                "required": ["site_id", "device_id", "bucket_id"],
                 "additionalProperties": false
             }
         },
@@ -487,6 +547,95 @@ async fn call_tool(
                 "dashboards": dashboards,
             })))
         }
+        "list_buckets" => {
+            require_scope(auth, SCOPE_READ_INVENTORY)?;
+            if !auth.user.is_admin {
+                return Err("admin token owner required for list_buckets"
+                    .to_string()
+                    .into());
+            }
+            let limit = optional_i64(args, "limit")?;
+            let offset = optional_i64(args, "offset")?;
+            let (limit, offset) =
+                visibility::validate_page(limit, offset).map_err(app_error_message)?;
+            let all = crate::routes::buckets::list_bucket_views(state)
+                .await
+                .map_err(app_error_message)?;
+            let total = all.len();
+            let buckets: Vec<_> = all
+                .into_iter()
+                .skip(offset as usize)
+                .take(limit as usize)
+                .collect();
+            Ok(tool_success(json!({
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+                "buckets": buckets,
+            })))
+        }
+        "create_bucket" => {
+            require_write_admin_scoped(auth, SCOPE_WRITE_BUCKETS)?;
+            let name = required_string(args, "name")?;
+            let parent_id = optional_string(args, "parent_id")?;
+            let write_auth = WriteAuth::token(&auth.token_hash, SCOPE_WRITE_BUCKETS, true);
+            let view = crate::routes::buckets::create_bucket_authorized(
+                state,
+                &write_auth,
+                &name,
+                parent_id.as_deref(),
+            )
+            .await
+            .map_err(map_dashboard_write_error)?;
+            Ok(tool_success(
+                serde_json::to_value(view).unwrap_or(Value::Null),
+            ))
+        }
+        "update_bucket" => {
+            require_write_admin_scoped(auth, SCOPE_WRITE_BUCKETS)?;
+            let id = required_string(args, "id")?;
+            let name = optional_string(args, "name")?;
+            let parent_id = optional_string(args, "parent_id")?;
+            let clear_parent = optional_bool(args, "clear_parent")?;
+            let write_auth = WriteAuth::token(&auth.token_hash, SCOPE_WRITE_BUCKETS, true);
+            let view = crate::routes::buckets::update_bucket_authorized(
+                state,
+                &write_auth,
+                &id,
+                crate::routes::buckets::UpdateBucketRequest {
+                    name,
+                    parent_id,
+                    clear_parent,
+                },
+            )
+            .await
+            .map_err(map_dashboard_write_error)?;
+            Ok(tool_success(
+                serde_json::to_value(view).unwrap_or(Value::Null),
+            ))
+        }
+        "set_device_bucket" => {
+            require_write_admin_scoped(auth, SCOPE_WRITE_BUCKETS)?;
+            let site_id = required_string(args, "site_id")?;
+            let device_id = required_string(args, "device_id")?;
+            let bucket_id = required_string(args, "bucket_id")?;
+            let write_auth = WriteAuth::token(&auth.token_hash, SCOPE_WRITE_BUCKETS, true);
+            let stored = crate::routes::buckets::set_device_bucket_authorized(
+                state,
+                &write_auth,
+                &site_id,
+                &device_id,
+                &bucket_id,
+            )
+            .await
+            .map_err(map_dashboard_write_error)?;
+            Ok(tool_success(json!({
+                "site_id": site_id,
+                "device_id": device_id,
+                "bucket_id": stored.0,
+                "bucket_name": stored.1,
+            })))
+        }
         "create_dashboard" => {
             require_write_admin(auth)?;
             if args.get("site_id").is_some() {
@@ -572,12 +721,16 @@ fn map_dashboard_write_error(err: AppError) -> CallFailure {
     }
 }
 
-const TOOL_NAMES: [&str; 8] = [
+const TOOL_NAMES: [&str; 12] = [
     "list_sites",
     "list_devices",
     "list_entities",
     "list_areas",
     "list_groups",
+    "list_buckets",
+    "create_bucket",
+    "update_bucket",
+    "set_device_bucket",
     "list_dashboards",
     "create_dashboard",
     "update_dashboard",
@@ -655,7 +808,16 @@ fn is_write_tool_call(request: &Value) -> bool {
             .get("params")
             .and_then(|params| params.get("name"))
             .and_then(Value::as_str)
-            .is_some_and(|name| matches!(name, "create_dashboard" | "update_dashboard"))
+            .is_some_and(|name| {
+                matches!(
+                    name,
+                    "create_dashboard"
+                        | "update_dashboard"
+                        | "create_bucket"
+                        | "update_bucket"
+                        | "set_device_bucket"
+                )
+            })
 }
 
 /// Validate the advertised MCP initialize lifecycle. The server advertises a
