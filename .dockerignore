@@ -12,8 +12,6 @@ secrets/
 *.pem
 *.key
 *.crt
-core
-web
 core-rs/target
 *.db
 *.db-shm

@@ -25,12 +25,14 @@ patches only with a copyright-assignment CLA (not yet written).
 ## Dev checks
 
 ```bash
-python3 -m venv .venv && . .venv/bin/activate
-pip install -e '.[dev]'
-pytest -q
-
 cd core-rs
 cargo test
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 ```
+
+The optional real-browser tests under `core-rs/web/test_*_browser.py` are
+Python/Playwright scripts (not part of CI): after `cargo build` in `core-rs`,
+run them with `python3 -m venv .venv && . .venv/bin/activate && pip install
+pytest playwright && playwright install chromium && pytest -q
+core-rs/web/`.

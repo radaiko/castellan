@@ -87,8 +87,8 @@ export HA_HOME_TOKEN=...                    # read from your environment
 
 Open `http://localhost:8080/` and create the first administrator in the setup
 form. `./target/release/castellan create-admin --username owner` remains
-available for headless setup. Do not point `CASTELLAN_DB` at a legacy Python
-database; Rust deployments need their own database path.
+available for headless setup. Use a fresh `CASTELLAN_DB` path for each
+deployment.
 
 ## 2. Navigate
 
@@ -182,8 +182,6 @@ Back up the Castellan database (and any `-wal`/`-shm` sidecars while stopped)
 before upgrading; the migration is one-way unless you restore that backup. After
 starting the upgraded service, create buckets, assign devices from
 **Unassigned**, grant `viewer`/`interacter` roles, and verify each user's view.
-A legacy Python database is still incompatible with the Rust core and must not
-be reused as the Rust database.
 
 ## 5. Dashboards
 
