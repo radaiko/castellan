@@ -2,21 +2,28 @@
 
 Castellan is a self-hosted control plane and front door for one or more
 unmodified Home Assistant instances. This guide covers installation, first
-login, managing Home Assistant sites, users and groups, device visibility,
-static dashboards, API tokens and the MCP endpoint.
+login, managing Home Assistant sites, buckets and device visibility, users and
+groups, live-bound dashboards, API tokens and the MCP endpoint.
 
-> **Status:** the dashboard HTML is static, admin-authored content. There is no
-> live data channel and no built-in AI model. Dashboard scripts are disabled by
-> the server CSP. Treat dashboard HTML as potentially sensitive: it can contain
-> copied privileged Home Assistant data.
+> **Status:** dashboards are admin-authored HTML with optional server-filtered
+> live bindings and a small allowlist of actions. Dashboard scripts are blocked
+> by the server CSP except for a server-injected trusted runtime; the runtime
+> cannot fetch the network. There is no built-in AI model. Static HTML copied
+> into a dashboard is **not** filtered by device permissions, so treat
+> dashboard HTML and its group sharing as potentially sensitive. Markup is
+> allowlist-sanitized and live values/actions are permission-checked and
+> isolated, but copied literal content remains visible to every group member.
 
 ## Requirements
 
 - A Linux host with Docker Compose v2.24+ or Podman Compose (or the Rust
   toolchain for local development).
 - One or more reachable Home Assistant instances and long-lived HA access
-  tokens. Castellan reads HA state and registries; it does **not** call services
-  that change state.
+  tokens. Normal sync reads HA state and registries and does **not** call
+  services that change state. Live dashboard actions can call a narrow
+  allowlist of HA services (`toggle`, `turn_on`, `turn_off` on `switch`,
+  `light`, `fan` or `input_boolean` entities) for admins or users with an
+  explicit `interacter` role on the entity's bucket; see section 5.
 - For production: a TLS-terminating reverse proxy in front of Castellan on a
   private network. The Compose service binds to `127.0.0.1:8080` only.
 
@@ -86,7 +93,8 @@ database; Rust deployments need their own database path.
 The UI has two primary pages in a collapsible left sidebar:
 
 - **Dashboards** — view, create, edit, share and delete dashboards.
-- **Settings** — Sites & Devices, Users & Groups, API Tokens and Account.
+- **Settings** — Sites & Devices, Buckets (admin), Users & Groups, API Tokens
+  and Account.
 
 On desktop, use the chevron in the sidebar header to collapse it to an icon
 rail. On narrow screens, open the sidebar with the hamburger button; close it
@@ -119,35 +127,93 @@ Existing inventory remains available if a later sync fails.
 
 ## 4. Users, groups and device visibility
 
-Access is group-based. Admin users manage everything; regular users see only
-what their groups allow.
+Device visibility is **bucket-based**. Groups are used for dashboard sharing;
+they do not grant device access. Admin users manage everything and can see and
+control all present devices; regular users see only present devices in buckets
+where they have a direct role.
 
-1. **Settings → Users & Groups** is admin-only.
-2. Create a group (for example `viewers`).
-3. Create a user, set a password (10-256 characters), and optionally mark the
-   user as an administrator. Inactive users cannot sign in.
-4. Add the user to the group. If a group is already shared with dashboards, a
-   disclosure acknowledgement is required before expanding membership because
-   that can expose dashboard data.
-5. In **Sites & Devices**, select a site, choose **View devices**, then assign
-   individual devices to the appropriate groups.
+1. **Settings → Users & Groups** (admin-only): create a user, set a password
+   (10-256 characters), and optionally mark the user as an administrator.
+   Inactive users cannot sign in. Create groups for dashboard sharing and add
+   members as needed. If a group is already shared with dashboards, a disclosure
+   acknowledgement is required before expanding membership because that can
+   expose dashboard data.
+2. **Settings → Buckets** (admin-only): create buckets and optionally nest them
+   under a parent (up to 8 levels). The built-in system **Unassigned** bucket
+   always exists and cannot be renamed, reparented or deleted.
+3. Give each user an explicit role on the relevant bucket:
+   - **viewer** — can see bucket devices and read live dashboard values;
+   - **interacter** — can also control them through allowlisted dashboard
+     actions.
+   Roles never inherit from parent buckets: a role on a parent bucket does not
+   grant access to devices in child buckets. A user with no role on a device's
+   bucket cannot see it. A role on **Unassigned** exposes every present device
+   currently in that bucket, potentially across all sites — assign it
+   deliberately.
+4. In **Sites & Devices**, select a site, choose **View devices**, then use
+   **Change bucket** to move a device to the appropriate bucket. New devices
+   start in **Unassigned**; each device belongs to exactly one bucket. Absent
+   devices are hidden and cannot be assigned, and a returning absent device is
+   reset to **Unassigned** before it becomes visible again, so assign it
+   explicitly after it returns. Moving a device changes visibility immediately.
+5. If a group is already shared with dashboards, expanding its membership
+   requires a dashboard-disclosure acknowledgement because dashboard HTML can
+   contain copied data.
 
-Regular users see only granted devices and their related site/area metadata;
-admin endpoints remain hidden and server-enforced. Removing a group member or
-changing roles takes effect immediately for existing sessions.
+Regular users see only devices with a direct bucket role and their related
+site/area metadata; bucket roles and role removal take effect immediately, and
+admin endpoints remain hidden and server-enforced. Entities without a device
+are admin-only.
+
+### Upgrading an existing database to buckets
+
+When the Rust core opens a pre-bucket database it applies migration 0006. **This
+is destructive for existing device access:** every existing device (present and
+absent, across all sites) is moved into **Unassigned**, the old group-device
+grant table is deleted, and old group grants are **not** converted into bucket
+roles. Regular users therefore lose all device access until you assign devices
+and grant explicit bucket roles. Existing users, groups/memberships, sites,
+inventory and dashboards/sharing are preserved, but group membership no longer
+grants device visibility.
+
+Back up the Castellan database (and any `-wal`/`-shm` sidecars while stopped)
+before upgrading; the migration is one-way unless you restore that backup. After
+starting the upgraded service, create buckets, assign devices from
+**Unassigned**, grant `viewer`/`interacter` roles, and verify each user's view.
+A legacy Python database is still incompatible with the Rust core and must not
+be reused as the Rust database.
 
 ## 5. Dashboards
 
-Dashboards are static HTML documents authored by administrators and optionally
-shared with groups.
+Dashboards are admin-authored HTML documents, optionally shared with groups,
+with optional live bindings to Home Assistant entities. Live binding values and
+actions are filtered by the server per viewer, but **static HTML in the
+dashboard is not filtered by device permissions**.
 
 - Open **Dashboards → New dashboard**.
-- Choose the site and enter a name, an optional slug and HTML.
+- Choose the site, enter a name, an optional slug and HTML.
+- **Live bindings (optional):** add `data-castellan-entity="domain.object_id"`
+  to an element to display that entity's state. Optionally add
+  `data-castellan-field` (`state` is the default; also `friendly_name`,
+  `last_updated` or `attributes.<key>`). Add
+  `data-castellan-action="toggle|turn_on|turn_off"` to a control element for
+  allowlisted `switch`, `light`, `fan` or `input_boolean` entities. Up to 64
+  distinct valid entity ids are bound per dashboard.
+- The server includes live values only for bound entities the current viewer can
+  see through a present-device bucket role (admins can see all bound entities;
+  entities without a device stay read-only even for admins). Hidden or absent
+  entities are omitted, and action controls are enabled only for admins or users
+  with a direct `interacter` role on that entity's bucket.
+- An allowed action is re-checked by the server, sent to Home Assistant, and its
+  state is read back and shown. The dashboard frame updates live values in place about every 10 seconds while open. These actions change Home Assistant state; normal sync remains
+  read-only.
 - If you change HTML or sharing on a dashboard that is already shared, confirm
   the data-disclosure warning: dashboard HTML can contain copied privileged
-  data and is not live Home Assistant data.
-- Choose **View** to render the dashboard in a same-origin sandbox. Scripts,
-  network access, form submissions and framing are blocked.
+  data, visible to any group granted the dashboard regardless of its device
+  bucket roles.
+- Choose **View** to render the dashboard in a same-origin sandbox. Arbitrary
+  dashboard scripts, network access, form submissions and framing are blocked;
+  only the server-injected trusted runtime runs, and it cannot fetch the network.
 - **Edit** sends only changed fields and includes the loaded revision. If
   someone else changed the dashboard first, Castellan shows a conflict and
   offers **Reload latest** so you can merge your changes deliberately.
@@ -155,7 +221,9 @@ shared with groups.
   use press-and-hold confirmation to avoid accidental clicks.
 
 Share dashboards only with groups that should see the information embedded in
-the HTML. Dashboard group access is separate from device access.
+the HTML. Dashboard group access is separate from bucket/device access. Treat
+dashboard HTML and sharing as sensitive; copied literal content is not
+permission-filtered, even though live bindings and actions are.
 
 ## 6. API tokens and MCP
 
@@ -187,7 +255,10 @@ environment-variable names only.
 - Sessions are server-side, `HttpOnly` and `SameSite=Strict`; the cookie is
   `Secure` by default (disable only for plain-HTTP localhost testing).
 - Use HTTPS in front of Castellan and restrict port 8080 to localhost.
-- Home Assistant access is read-only: GET and WebSocket registry reads only.
+- Home Assistant sync access is read-only: GET and WebSocket registry reads only.
+  The only state-changing path is the allowlisted live-dashboard action endpoint
+  (interacter or admin, present device), which calls the HA service and reads
+  state back.
 - Never place HA tokens, API tokens or passwords in screenshots, logs, git or
   chat.
 
@@ -203,7 +274,10 @@ environment-variable names only.
 | Site sync fails | HA URL reachable, token valid, token env name allowlisted |
 | Admin controls disappear | Your account was demoted/deactivated; sign in again |
 | Dashboard update shows conflict | Reload latest, merge changes, save with the new revision |
-| User sees no devices | Assign devices to one of the user's groups |
+| User sees no devices | Assign the device to a bucket and give the user a direct `viewer`/`interacter` role on that bucket; roles do not inherit; check the device is present (not absent) |
+| User lost devices after upgrade | Migration 0006 moved all devices to Unassigned and deleted old group grants; reassign buckets and roles |
 | User cannot see a dashboard | Grant the dashboard to a group the user belongs to |
+| User can see a dashboard but cannot control | Give the user an `interacter` role on the entity's present-device bucket (viewer is read-only) |
+| User sees unexpected live values/controls | Check bucket roles and roles on Unassigned; a role there exposes every present device in Unassigned |
 | Login locked after failures | Wait for the throttle window; the in-process throttle is per username/instance |
 | `/healthz` fails | Check `docker compose ps` / SQLite volume and container logs |

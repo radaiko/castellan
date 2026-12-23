@@ -1,0 +1,346 @@
+/* Behavioral tests for the sandboxed dashboard runtime (run: node --test core-rs/web/dashboard-runtime.test.js). */
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const CHANNEL = "0123456789abcdef0123456789abcdef";
+const runtimeSource = fs.readFileSync(path.join(__dirname, "dashboard-runtime.js"), "utf8");
+
+function makeElement(tag, attrs, text) {
+  const attributes = Object.assign({}, attrs || {});
+  return {
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    textContent: text || "",
+    disabled: false,
+    parentNode: null,
+    hasAttribute(name) {
+      return Object.prototype.hasOwnProperty.call(attributes, name);
+    },
+    getAttribute(name) {
+      return this.hasAttribute(name) ? attributes[name] : null;
+    },
+    setAttribute(name, value) {
+      attributes[name] = String(value);
+    },
+    removeAttribute(name) {
+      delete attributes[name];
+    }
+  };
+}
+
+function makePort(peer) {
+  return {
+    peer: peer || null,
+    onmessage: null,
+    started: false,
+    closed: false,
+    postMessage(data) {
+      if (this.peer && typeof this.peer.onmessage === "function") {
+        this.peer.onmessage({ data });
+      }
+    },
+    start() {
+      this.started = true;
+    },
+    close() {
+      this.closed = true;
+    }
+  };
+}
+
+function createRuntime(entities) {
+  const textNode = makeElement("span", {
+    "data-castellan-entity": "sensor.temp",
+    "data-castellan-field": "state"
+  }, "loading");
+  const buttonNode = makeElement("button", {
+    "data-castellan-entity": "light.hallway",
+    "data-castellan-action": "toggle"
+  }, "Toggle");
+  const viewerButton = makeElement("button", {
+    "data-castellan-entity": "sensor.temp",
+    "data-castellan-action": "toggle"
+  }, "Viewer");
+  buttonNode.disabled = true;
+  viewerButton.disabled = true;
+  const messageNode = makeElement("p", { "data-castellan-message-for": "light.hallway" }, "");
+
+  const listeners = { click: [], message: [], DOMContentLoaded: [] };
+  const docListeners = { click: [], message: [], DOMContentLoaded: [] };
+  const sent = [];
+  const actions = [];
+  const parent = {
+    postMessage(data, targetOrigin, transfer) {
+      sent.push({ data, targetOrigin, transfer: transfer || [] });
+    }
+  };
+  let counter = 0;
+
+  const document = {
+    readyState: "complete",
+    hidden: false,
+    addEventListener(type, fn) {
+      if (!docListeners[type]) docListeners[type] = [];
+      docListeners[type].push(fn);
+    },
+    querySelectorAll(selector) {
+      if (selector === "[data-castellan-entity]") return [textNode, buttonNode, viewerButton];
+      if (selector === "[data-castellan-message-for]") return [messageNode];
+      return [];
+    }
+  };
+
+  const window = {
+    __CASTELLAN_LIVE__: { entities: entities || {} },
+    location: { hash: "#castellan-channel=" + CHANNEL },
+    parent,
+    crypto: {
+      getRandomValues(bytes) {
+        for (let i = 0; i < bytes.length; i += 1) {
+          counter += 1;
+          bytes[i] = counter & 0xff;
+        }
+        return bytes;
+      }
+    },
+    addEventListener(type, fn) {
+      if (!listeners[type]) listeners[type] = [];
+      listeners[type].push(fn);
+    }
+  };
+
+  let lastChannel = null;
+  class MessageChannel {
+    constructor() {
+      this.port1 = makePort();
+      this.port2 = makePort();
+      this.port1.peer = this.port2;
+      this.port2.peer = this.port1;
+      lastChannel = this;
+    }
+  }
+
+  const context = vm.createContext({ window, document, Uint8Array, MessageChannel });
+  vm.runInContext(runtimeSource, context);
+
+  const hello = sent.find((item) => item.data && item.data.type === "castellan:hello");
+  assert.ok(hello, "runtime must send a hello handshake");
+  assert.equal(hello.targetOrigin, "*", "hello only targets the parent window");
+  assert.equal(hello.data.channel, CHANNEL);
+  assert.equal(hello.transfer.length, 1, "hello must transfer exactly one MessagePort");
+  const parentPort = hello.transfer[0];
+  parentPort.onmessage = function (event) {
+    actions.push(event.data);
+  };
+  parentPort.start();
+
+  return {
+    textNode,
+    buttonNode,
+    viewerButton,
+    messageNode,
+    sent,
+    actions,
+    hello,
+    parentPort,
+    framePort: lastChannel.port2,
+    doc: document,
+    win: window,
+    parent,
+    listeners,
+    docListeners,
+    click(node) {
+      let prevented = false;
+      const event = {
+        target: node,
+        preventDefault() {
+          prevented = true;
+        }
+      };
+      for (const fn of docListeners.click) fn(event);
+      return prevented;
+    },
+    // Parent -> runtime traffic goes over the transferred port only.
+    sendUpdate(data) {
+      parentPort.postMessage(data);
+    },
+    sendResult(data) {
+      parentPort.postMessage(data);
+    },
+    // Simulate a compromised document trying window.postMessage at the runtime:
+    // the runtime has no window message listener at all.
+    windowMessage(source, data) {
+      for (const fn of listeners.message) fn({ source, data });
+    }
+  };
+}
+
+test("runtime handshakes with a secret channel and dedicated MessagePort only", () => {
+  const env = createRuntime({});
+  assert.equal(env.sent.length, 1, "only the hello message uses window postMessage");
+  assert.equal(env.listeners.message.length, 0, "runtime must not trust window messages");
+  assert.equal(env.docListeners.message.length, 0);
+  env.windowMessage(env.win.parent, {
+    type: "castellan:update",
+    channel: CHANNEL,
+    entities: { "sensor.temp": { state: "forged" } }
+  });
+  assert.notEqual(env.textNode.textContent, "forged");
+});
+
+test("runtime does not connect when MessageChannel is unavailable", () => {
+  // Evaluate the runtime in a context without MessageChannel; it must fail
+  // closed (no window-level fallback, actions disabled).
+  const textNode = makeElement("span", {
+    "data-castellan-entity": "sensor.temp",
+    "data-castellan-field": "state"
+  }, "loading");
+  const buttonNode = makeElement("button", {
+    "data-castellan-entity": "light.hallway",
+    "data-castellan-action": "toggle"
+  }, "Toggle");
+  const sent = [];
+  const listeners = { click: [], message: [] };
+  const document = {
+    readyState: "complete",
+    addEventListener(type, fn) {
+      (listeners[type] = listeners[type] || []).push(fn);
+    },
+    querySelectorAll(selector) {
+      if (selector === "[data-castellan-entity]") return [textNode, buttonNode];
+      if (selector === "[data-castellan-message-for]") return [];
+      return [];
+    }
+  };
+  const window = {
+    __CASTELLAN_LIVE__: {
+      entities: {
+        "sensor.temp": { state: "21", can_control: false, attributes: {} },
+        "light.hallway": { state: "on", can_control: true, attributes: {} }
+      }
+    },
+    location: { hash: "#castellan-channel=" + CHANNEL },
+    parent: {
+      postMessage(data) {
+        sent.push(data);
+      }
+    },
+    addEventListener(type, fn) {
+      (listeners[type] = listeners[type] || []).push(fn);
+    }
+  };
+  const context = vm.createContext({ window, document, Uint8Array });
+  vm.runInContext(runtimeSource, context);
+  assert.equal(sent.length, 0, "no insecure fallback handshake");
+  assert.equal(textNode.textContent, "21");
+  assert.equal(buttonNode.disabled, false);
+  for (const fn of listeners.click) {
+    fn({ target: buttonNode, preventDefault() {} });
+  }
+  assert.equal(buttonNode.getAttribute("aria-busy"), null);
+});
+
+test("renders initial snapshot, enforces can_control and accepts port updates", () => {
+  const env = createRuntime({
+    "sensor.temp": { state: "21.5", can_control: false, attributes: {} },
+    "light.hallway": { state: "on", can_control: true, attributes: { brightness: 180 } }
+  });
+  assert.equal(env.textNode.textContent, "21.5");
+  assert.equal(env.buttonNode.disabled, false);
+  assert.equal(env.viewerButton.disabled, true);
+  assert.equal(env.textNode.getAttribute("aria-disabled"), null);
+  assert.equal(env.viewerButton.getAttribute("aria-disabled"), "true");
+
+  env.sendUpdate({
+    type: "castellan:update",
+    entities: {
+      "sensor.temp": { state: "22.0", can_control: false, attributes: {} },
+      "light.hallway": { state: "off", can_control: true, attributes: {} }
+    }
+  });
+  assert.equal(env.textNode.textContent, "22.0");
+
+  // A malformed payload over the trusted port is ignored.
+  env.sendUpdate({ type: "castellan:update", entities: [] });
+  assert.equal(env.textNode.textContent, "22.0");
+});
+
+test("click sends action over the MessagePort and waits for read-back result", () => {
+  const env = createRuntime({
+    "sensor.temp": { state: "21.5", can_control: false, attributes: {} },
+    "light.hallway": { state: "on", can_control: true, attributes: {} }
+  });
+
+  const prevented = env.click(env.buttonNode);
+  assert.equal(prevented, true);
+  assert.equal(env.actions.length, 1);
+  const out = env.actions[0];
+  assert.equal(out.type, "castellan:action");
+  assert.equal(out.entity_id, "light.hallway");
+  assert.equal(out.action, "toggle");
+  assert.match(out.request_id, /^[A-Za-z0-9_-]{8,80}$/);
+  assert.equal(Object.prototype.hasOwnProperty.call(out, "channel"), false, "channel stays out of payloads");
+  assert.equal(env.buttonNode.getAttribute("aria-busy"), "true");
+  assert.equal(env.messageNode.textContent, "Sending action...");
+
+  // A second click on the busy button is ignored, but a poll update arrives
+  // while busy and must not clear the pending action state or its message.
+  env.click(env.buttonNode);
+  assert.equal(env.actions.length, 1);
+  env.sendUpdate({
+    type: "castellan:update",
+    entities: {
+      "sensor.temp": { state: "21.6", can_control: false, attributes: {} },
+      "light.hallway": { state: "on", can_control: true, attributes: {} }
+    }
+  });
+  assert.equal(env.buttonNode.getAttribute("aria-busy"), "true");
+  assert.equal(env.messageNode.textContent, "Sending action...");
+
+  env.sendResult({
+    type: "castellan:action-result",
+    request_id: out.request_id,
+    entity_id: "light.hallway",
+    action: "toggle",
+    ok: true,
+    state: "off",
+    attributes: {},
+    can_control: true,
+    read_back: true
+    , verified: false
+  });
+  assert.equal(env.buttonNode.hasAttribute("aria-busy"), false);
+  assert.equal(env.buttonNode.disabled, false);
+  assert.equal(env.messageNode.textContent, "Observed state: off");
+
+  // Failure clears busy and displays the server error message.
+  env.click(env.buttonNode);
+  assert.equal(env.actions.length, 2);
+  const second = env.actions[1];
+  assert.notEqual(second.request_id, out.request_id);
+  env.sendResult({
+    type: "castellan:action-result",
+    request_id: second.request_id,
+    entity_id: "light.hallway",
+    action: "toggle",
+    ok: false,
+    message: "Another action is still in progress."
+  });
+  assert.equal(env.buttonNode.hasAttribute("aria-busy"), false);
+  assert.equal(env.messageNode.textContent, "Another action is still in progress.");
+});
+
+test("viewer controls are disabled and do not send network actions", () => {
+  const env = createRuntime({
+    "sensor.temp": { state: "21.5", can_control: false, attributes: {} },
+    "light.hallway": { state: "on", can_control: true, attributes: {} }
+  });
+  assert.equal(env.viewerButton.disabled, true);
+  env.click(env.viewerButton);
+  assert.equal(env.actions.length, 0);
+});

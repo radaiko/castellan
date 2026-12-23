@@ -2,6 +2,7 @@
 
 pub mod api_tokens;
 pub mod auth;
+pub mod buckets;
 pub mod dashboards;
 pub mod groups;
 pub mod mcp;
@@ -187,8 +188,20 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/sites/{id}/areas", get(sites::list_areas))
         .route("/api/v1/sites/{id}/devices", get(sites::list_devices))
         .route(
-            "/api/v1/sites/{id}/devices/{device_id}/groups",
-            get(sites::get_device_groups).put(sites::put_device_groups),
+            "/api/v1/sites/{id}/devices/{device_id}/bucket",
+            get(buckets::get_device_bucket).put(buckets::put_device_bucket),
+        )
+        .route(
+            "/api/v1/buckets",
+            get(buckets::list_buckets).post(buckets::create_bucket),
+        )
+        .route(
+            "/api/v1/buckets/{id}",
+            axum::routing::patch(buckets::update_bucket).delete(buckets::delete_bucket),
+        )
+        .route(
+            "/api/v1/buckets/{id}/users/{user_id}",
+            put(buckets::put_bucket_role).delete(buckets::delete_bucket_role),
         )
         .route(
             "/api/v1/dashboards",
@@ -207,6 +220,18 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/dashboards/{id}/html",
             get(dashboards::get_dashboard_html),
+        )
+        .route(
+            "/api/v1/dashboards/{id}/live",
+            get(dashboards::get_dashboard_live),
+        )
+        .route(
+            "/api/v1/dashboards/{id}/source",
+            get(dashboards::get_dashboard_source),
+        )
+        .route(
+            "/api/v1/dashboards/{id}/actions",
+            post(dashboards::dashboard_action),
         )
         .route(
             "/api/v1/api-tokens",

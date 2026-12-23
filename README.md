@@ -11,7 +11,7 @@ multiple unmodified Home Assistant instances: user/group permissions,
 permission-aware entity mirroring, custom dashboards/widgets, and fleet
 management (updates, backups, health).
 
-- User guide (installation, first admin, sites, users/groups, dashboards, API tokens and MCP): [docs/USER_GUIDE.md](docs/USER_GUIDE.md)
+- User guide (installation, first admin, sites, buckets and device visibility, users/groups, dashboards, API tokens and MCP): [docs/USER_GUIDE.md](docs/USER_GUIDE.md)
 - Planning document: [PLAN.md](PLAN.md)
 - Licence: [LICENSE](LICENSE) (All Rights Reserved, review-only notice)
 - Contributing (prior permission and copyright assignment required for outside patches): [CONTRIBUTING.md](CONTRIBUTING.md)
@@ -20,15 +20,17 @@ management (updates, backups, health).
 ## Current state
 
 The Rust core (`core-rs/`) is the product and owns identity (users, groups,
-sessions, group-based device visibility, HTML dashboards, scoped API tokens and
-an MCP endpoint) plus the M0 site registry and read-only Home Assistant
-connector. It also serves a minimal built-in admin/dashboard web UI from `/`
-(see **Built-in web UI** below). The original Python M0 core (`core/castellan/`)
-is legacy reference code and is not developed further.
+sessions, bucket-based device visibility with explicit per-bucket roles,
+sandboxed dashboards with optional live bindings and allowlisted actions, scoped
+API tokens and an MCP endpoint) plus the M0 site registry and Home Assistant
+connector (sync is read-only; the only state-changing path is the allowlisted
+live-dashboard action endpoint, which re-checks permissions and HA read-back).
+It also serves a minimal built-in admin/dashboard web UI from `/` (see
+**Built-in web UI** below). The original Python M0 core (`core/castellan/`) is
+legacy reference code and is not developed further.
 
-Not implemented yet (see `PLAN.md`): fine-grained RBAC policy engine,
-mirroring, fleet updates, Mode B proxy, mobile shells, live data-bound
-dashboards (dashboard HTML is deliberately static).
+Not implemented yet (see `PLAN.md`): fine-grained allow/deny RBAC policy engine,
+mirroring, fleet updates, Mode B proxy, mobile shells.
 
 ## Quick start (dev, legacy Python reference)
 
@@ -70,7 +72,7 @@ python -m castellan.cli sync
 python -m castellan.cli sites
 ```
 
-## Rust core (`core-rs/`) — identity, sites and read-only connector
+## Rust core (`core-rs/`) — identity, buckets, sites and connector (read-only sync)
 
 The core is a Rust service (axum + sqlx/SQLite). It is the only maintained
 implementation; the Python M0 core above is legacy reference code.
@@ -85,13 +87,14 @@ implementation; the Python M0 core above is legacy reference code.
   demoted (read-check-write in a `BEGIN IMMEDIATE` transaction, so concurrent
   admins cannot race it or overwrite each other's changes).
 - **Groups** (`/api/v1/groups`): CRUD plus `PUT/DELETE /{id}/members/{user_id}`;
-  deleting a user or group cascades membership. `PUT` on a group that currently
-  has any shared dashboard (`dashboard_group_access` rows) requires
-  `acknowledge_data_disclosure: true` in the JSON body, because adding a member
-  expands access to dashboard HTML that may contain copied privileged data;
-  without it the request is rejected (422) and no membership is written.
-  Removing members and adding to groups without shared dashboards still work
-  with no acknowledgement body.
+  deleting a user or group cascades membership. Groups are used for dashboard
+  sharing; they no longer grant device visibility (see Buckets below). `PUT` on
+  a group that currently has any shared dashboard (`dashboard_group_access`
+  rows) requires `acknowledge_data_disclosure: true` in the JSON body, because
+  adding a member expands access to dashboard HTML that may contain copied
+  privileged data; without it the request is rejected (422) and no membership
+  is written. Removing members and adding to groups without shared dashboards
+  still work with no acknowledgement body.
 - **Auth routes**: `POST /api/v1/auth/login`, `POST /api/v1/auth/logout`,
   `GET /api/v1/auth/me`, `POST /api/v1/auth/password` (self change, revokes
   other sessions). Everything except login/logout/healthz needs a session; all
@@ -114,7 +117,7 @@ implementation; the Python M0 core above is legacy reference code.
   `area_limit`, `area_offset`, `floor_limit`, `floor_offset`,
   `has_more_areas`, `has_more_floors` alongside the legacy `limit`/`offset`,
   which mirror the area page), `GET /api/v1/sites/{id}/devices`,
-  `GET/PUT /api/v1/sites/{id}/devices/{device_id}/groups`. Creating a site
+  `GET/PUT /api/v1/sites/{id}/devices/{device_id}/bucket`. Creating a site
   syncs it immediately; sync failures are stored in `status.error` while the
   last-known inventory stays visible. Creating the site and its status row is
   committed before the sync starts; if a later sync attempt fails (including an
@@ -126,57 +129,74 @@ implementation; the Python M0 core above is legacy reference code.
   inventory/status writes are re-authorized and revision-gated in their own
   transaction, so a stale or demoted request cannot commit sync data. Changing
   a site's `url` or `token_env`
-  clears the old cached inventory/grants transactionally, resets counts and
-  marks status `configuration changed; sync pending` (the revision bump also
-  discards any in-flight sync for the old configuration).
-- **Device inventory and visibility**:
+  clears the old cached inventory/bucket assignments transactionally, resets
+  counts and marks status `configuration changed; sync pending` (the revision
+  bump also discards any in-flight sync for the old configuration).
+- **Buckets and device visibility**:
   - The connector also reads `config/device_registry/list`; each cached entity
     stores its `device_id` (nullable). Devices are upserted during the same
-    revision-gated `BEGIN IMMEDIATE` sync transaction. Devices that disappear
-    from a successful registry read are retained with `absent = 1` and hidden
-    from inventory, visibility and all counts; an empty registry marks every
-    device absent (fail closed). Grants of continuously-present devices survive
-    resyncs; grants of an absent device are retained for admin inspection but
-    may only be cleared, never re-added. When the device reappears its old
-    grants are cleared before it becomes present, so a reassigned HA device ID
-    never silently inherits access; an admin must grant it explicitly again.
-    Malformed device/entity identifiers fail the sync and keep the old snapshot.
-    Changing a site's connection URL/`token_env` also clears all inventory and
-    device grants so overlapping HA device IDs on a replacement instance cannot
-    transfer access.
-  - Visibility is fail closed. Admins see all sites, devices, entities and
-    areas. A non-admin sees a device only when they are a member of a group
-    with a `device_group_access(site_id, device_id, group_id)` row for it and
-    the device is present (`absent = 0`). Entities with no `device_id` are
-    admin-only. Sites are listed/readable only when they have at least one
-    visible present device (authorisation is part of the same SQL read, not a
-    check-then-read); invisible or nonexistent sites return 404. Non-admin
-    site list/get responses are reduced to `{id, name, ok}` — no URL,
-    `token_env`, error, HA metadata or aggregate counts, and totals never
-    include ungranted/absent devices. Entity and area reads are filtered to
-    visible devices/areas (floors to floors of visible areas).
-  - `PUT /api/v1/sites/{id}/devices/{device_id}/groups` (admin-only) atomically
-    replaces a device's grants with `{"group_ids": ["<group-id>", ...]}`:
-    site/device/groups must exist, duplicates are removed, at most 100 groups,
-    `[]` clears all grants. `GET` returns the stored `group_ids`. An absent
-    device rejects non-empty grants (422) until it is present again. Deleting a
-    group or site cascades grants. All list endpoints accept `limit` (1–500,
-    default 100) and `offset`; counts and rows are read in one transaction for
-    snapshot-consistent pages.
+    revision-gated `BEGIN IMMEDIATE` sync transaction. Every device belongs to
+    exactly one row in `buckets` (enforced by a required `bucket_id` plus
+    insert/update triggers); new devices start in the built-in system
+    `Unassigned` bucket (`00000000-0000-0000-0000-000000000001`), which cannot
+    be renamed, reparented or deleted. Buckets form a tree (parent/child,
+    max depth 8); roles never inherit from ancestors.
+  - Devices that disappear from a successful registry read are retained with
+    `absent = 1` and hidden from inventory, visibility and all counts; an empty
+    registry marks every device absent (fail closed). Bucket assignments of
+    continuously-present devices survive resyncs; an absent device's bucket is
+    retained for admin inspection but it is never accessible, and assigning a
+    bucket to an absent device is rejected (422). When the device reappears its
+    bucket is reset to `Unassigned` before it becomes present, so a reassigned
+    HA device ID never silently inherits access; an admin must assign it
+    explicitly again. Malformed device/entity identifiers fail the sync and keep
+    the old snapshot. Changing a site's connection URL/`token_env` also clears
+    all inventory/bucket assignments so overlapping HA device IDs on a
+    replacement instance cannot transfer access.
+  - Visibility is fail closed. Admins see all present devices, entities and
+    areas. A non-admin sees a device only when they hold a direct
+    `bucket_user_roles(bucket_id, user_id, role)` row with `viewer` (read-only)
+    or `interacter` (control) for that device's bucket and the device is present
+    (`absent = 0`). Roles are explicit per bucket and do not inherit from parent
+    buckets. The system `Unassigned` bucket behaves like any other bucket for
+    role assignment: granting a user a role on `Unassigned` exposes every
+    present device currently in that bucket (potentially across sites). Entities
+    with no `device_id` are admin-only. Sites are listed/readable only when they
+    have at least one visible present device (authorisation is part of the same
+    SQL read, not a check-then-read); invisible or nonexistent sites return 404.
+    Non-admin site list/get responses are reduced to `{id, name, ok}` — no URL,
+    `token_env`, error, HA metadata or aggregate counts, and totals never include
+    invisible/absent devices. Entity and area reads are filtered to visible
+    devices/areas (floors to floors of visible areas).
+  - Bucket APIs are admin-only: `GET/POST /api/v1/buckets`,
+    `PATCH/DELETE /api/v1/buckets/{id}`, `PUT/DELETE
+    /api/v1/buckets/{id}/users/{user_id}` with `{"role":"viewer"|"interacter"}`,
+    and `GET/PUT /api/v1/sites/{id}/devices/{device_id}/bucket` with
+    `{"bucket_id":"<bucket-id>"}`. Assigning an existing present device changes
+    visibility immediately. Non-system buckets can only be deleted when empty
+    and without children; deleting a user cascades their bucket roles, and
+    deleting a site removes its devices. All list endpoints accept `limit`
+    (1–500, default 100) and
+    `offset`; counts and rows are read in one transaction for
+    snapshot-consistent pages. Groups no longer grant device access.
 - **Dashboards** (`/api/v1/dashboards`): admin-only authoring, editing,
   deletion and group sharing; non-admins see a dashboard only when a group they
-  belong to is granted it. **A dashboard is an arbitrary, admin-authored static
-  HTML document, not a permission-filtered view of HA data.** It can contain
-  copied privileged HA data (including AI-generated content). Dashboard group
-  grants are independent of device grants, and viewing a dashboard returns the
-  whole HTML body regardless of which devices the viewer can see. Therefore
-  sharing with any group, changing the HTML of a dashboard that is already
-  shared, or expanding group membership of a group with shared dashboards (see
-  Groups above) requires `acknowledge_data_disclosure: true` from a trusted
-  admin; nothing is ever auto-shared. Static dashboards remain a possible
-  disclosure vector via content deliberately granted to a group, even without
-  scripts. Authoring/sharing of dashboards is deliberately restricted to
-  admins until a safe per-viewer data policy exists.
+  belong to is granted it. **A dashboard is an arbitrary, admin-authored HTML
+  document, not a permission-filtered view of HA data.** It can contain copied
+  privileged HA data (including AI-generated content). Dashboard group grants
+  are independent of device/bucket grants, and viewing a dashboard returns the
+  whole HTML body regardless of which devices the viewer can see. Live bindings
+  add server-filtered values and allowlisted actions on top of that document,
+  but they do not remove or filter static HTML content. Therefore sharing with
+  any group, changing the HTML of a dashboard that is already shared, or
+  expanding group membership of a group with shared dashboards (see Groups
+  above) requires `acknowledge_data_disclosure: true` from a trusted admin;
+  nothing is ever auto-shared. Static dashboard content remains a possible
+  disclosure vector via content deliberately granted to a group. Dashboard
+  markup is allowlist-sanitized and live values/actions are permission-checked
+  and isolated, but copied literal content in shared HTML is still visible to
+  every group member.
+  Authoring/sharing of dashboards is deliberately restricted to admins.
   - `POST /api/v1/dashboards` body
     `{site_id, name, html, slug?, group_ids?, acknowledge_data_disclosure?}`:
     site must exist, name 1–80 chars without control characters, slug
@@ -193,28 +213,54 @@ implementation; the Python M0 core above is legacy reference code.
     empty `slug` is rejected (422), while omitting `slug` leaves it unchanged.
     `DELETE` removes it; `PUT /api/v1/dashboards/{id}/groups` replaces grants
     with `{"group_ids": [...], "acknowledge_data_disclosure"?: bool}`.
-  - `GET /api/v1/dashboards/{id}/html` (auth, 404 if not visible) serves the raw
-    stored HTML unmodified with `Content-Type: text/html; charset=utf-8`,
+  - `GET /api/v1/dashboards/{id}/html` (auth, 404 if not visible) parses the
+    stored HTML with a spec-compliant HTML5 sanitizer (`ammonia`), keeping only
+    an explicit allowlist of presentation tags/attributes and the
+    `data-castellan-*` binding attributes. Scripts, links, meta refreshes,
+    forms, frames, objects, base tags, SVG/MathML, comments and event handlers
+    are removed; CSP also blocks network fetch and styles' external URLs. The
+    sanitized fragment is wrapped in a fresh server-owned document containing
+    only the server-injected trusted runtime and per-response nonce. Response
+    headers include `Content-Type: text/html; charset=utf-8`,
     `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`,
-    `X-Frame-Options: SAMEORIGIN` (only this route overrides the default `DENY`
-    so a same-origin Castellan page can embed it in an iframe) and CSP:
-    `sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; child-src 'none'; object-src 'none'; navigate-to 'none'; frame-ancestors 'self'`.
-    There is deliberately no `allow-same-origin`, and **scripts are disabled
-    entirely** (no `allow-scripts`/`script-src`): even sandboxed scripts could
-    copy data present in the HTML and navigate themselves to an attacker URL to
-    exfiltrate it. The opaque-origin sandbox plus `connect-src 'none'` and the
-    form/child-frame/frame/object/base directives keep dashboards **static**
-    HTML: they cannot fetch Castellan/HA APIs, submit forms, embed frames or
-    load plugins, or hold live dynamic data (future live dashboards need an
-    explicit safe data-channel design). The `navigate-to 'none'` directive is
-    retained as a forward-compatible extra but is **not broadly supported by
-    browsers and is not relied upon**: static HTML can still contain links or
-    meta refreshes that navigate the iframe itself (the sandbox prevents
-    top-level navigation), so every URL in a dashboard is deliberate static
-    content. The CSP does not restrict what data is already present in the HTML
-    and does not enforce underlying device permissions on viewers; a viewer of
-    a dashboard sees exactly the static content deliberately granted to their
-    group.
+    `X-Frame-Options: SAMEORIGIN` and CSP:
+    `sandbox allow-scripts; default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; img-src data:; font-src data:; media-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; child-src 'none'; object-src 'none'; worker-src 'none'; manifest-src 'none'; frame-ancestors 'self'`.
+    There is deliberately no `allow-same-origin`, so the document has an
+    opaque origin. Untrusted literal text in the HTML is shared with every
+    member of a granted group and is not permission-filtered; live bindings
+    are filtered per viewer. Legacy static HTML remains deliberate
+    admin-authored content and should not contain privileged copied data.
+  - **Live bindings and actions**: the server sanitizes HTML before extracting
+    plain quoted `data-castellan-entity` bindings (valid HA entity id grammar,
+    deduplicated, at most 64). `GET /api/v1/dashboards/{id}/live` (and the
+    `/html` response) includes values only for bound entities the current
+    viewer can see through a present-device bucket role (or admin); hidden,
+    absent and non-admin orphan entities are omitted. State/attributes are
+    bounded and sanitized; failed fetches degrade to cached state. Global
+    admission caps live requests at 8 and outbound HA state fetches at 16, with
+    429 backpressure, to bound fan-out. The built-in UI polls `/live` every 10
+    seconds only while the viewer is open and document visible, updating values
+    in place without reloading the iframe. The runtime and parent establish a
+    per-load handshake carrying a one-shot channel value and transfer a
+    dedicated `MessagePort`; it ignores replacement handshakes and never sends
+    live data to an unauthenticated or navigated document. Unsupported actions
+    are rejected.
+  - `POST /api/v1/dashboards/{id}/actions` body `{entity_id, action}` (auth;
+    dashboard must be visible to the caller or 404) is the only state-changing
+    HA path. `entity_id` must be a valid entity id whose domain maps to an
+    allowlisted entity type (`switch`, `light`, `fan`, `input_boolean`) and
+    `action` must be `toggle`, `turn_on` or `turn_off` (otherwise 422 before any
+    HA call). The server re-checks the live principal (session/account/admin/
+    bucket role/device presence) in a fresh `BEGIN IMMEDIATE` transaction just
+    before the outbound call: a viewer or non-admin without a direct
+    `interacter` role on the entity's present-device bucket is rejected with
+    403 without calling HA; entities without a present device are not
+    controllable even by admins. After the allowlisted HA service call, the
+    server reads the entity state back from HA and returns the observed state
+    with `read_back: true` and `verified: false` (a read-back proves only what
+    HA reported afterward, not causation). If read-back fails it reports an
+    internal error after the service call was sent; actions are not atomic with
+    a concurrent revocation committed after the pre-call check.
 - **Scoped API tokens** (admin-only `/api/v1/api-tokens`): tokens are random
   `cst_` + 64 hex characters; only their SHA-256 hash is stored. The plaintext is
   returned exactly once in the `POST` response and never listed or logged.
@@ -287,12 +333,15 @@ implementation; the Python M0 core above is legacy reference code.
     `write:dashboards` + admin token owner; same validation, optimistic
     concurrency (stale `expected_revision` returns an error instead of
     overwriting) and explicit disclosure acknowledgement as REST.
-- **Connector** (agentless, read-only): GET `/api/config` and `/api/states`
-  over REST plus WebSocket registry reads (`config/entity_registry/list`,
+- **Connector** (agentless; sync is read-only): GET `/api/config` and
+  `/api/states` over REST plus WebSocket registry reads (`config/entity_registry/list`,
   `device_registry/list`, `area_registry/list`, `floor_registry/list`).
   Status exposes HA version, location, entity/unavailable/area/floor counts and
   `last_seen_at`; cached entities carry friendly name, state, area and floor.
-  It never calls HA services and never writes.
+  Sync never calls HA services and never writes registries; the only
+  state-changing path in the connector module is the scoped dashboard action
+  `call_service` (§ Dashboards), which is restricted to allowlisted
+  toggle/turn_on/turn_off calls and followed by a state read-back.
   - **Secrets rule**: the DB stores only `token_env` (an env-var *name*). The
     token is read from the process environment at sync time, wrapped in a
     zeroizing buffer and dropped after the sync; it is never stored, logged or
@@ -316,8 +365,8 @@ implementation; the Python M0 core above is legacy reference code.
     replacement is a single `BEGIN IMMEDIATE` transaction with batched
     inserts; each site has a revision counter, so an in-flight sync for an old
     configuration is discarded rather than overwriting newer status or
-    inventory. Changing a site's URL or `token_env` clears inventory/grants
-    transactionally and marks status pending.
+    inventory. Changing a site's URL or `token_env` clears inventory/bucket
+    assignments transactionally and marks status pending.
 - **Config env**: `CASTELLAN_BIND` (default `0.0.0.0:8080`), `CASTELLAN_DB`
   (default `castellan.db`), `CASTELLAN_SESSION_TTL_HOURS` (168, max 720),
   `CASTELLAN_COOKIE_SECURE` (true), `CASTELLAN_SYNC_SECONDS` (60),
@@ -345,10 +394,23 @@ implementation; the Python M0 core above is legacy reference code.
   permissions and sidecars untouched (it never attempts a destructive or
   half-applied migration). Back up and archive a Python DB separately; do not
   reuse it as the Rust database.
+  - **Migration 0006 (buckets) operator risk**: upgrading an existing populated
+    Rust database is intentionally destructive for device access. 0006 creates
+    `buckets`/`bucket_user_roles`, moves **every** existing device (present and
+    absent, across all sites) into the system `Unassigned` bucket, and drops the
+    old `device_group_access` table. Old group-based device grants are not
+    converted into bucket roles, so non-admin users lose all device access until
+    an admin assigns devices/buckets and grants explicit `viewer` or
+    `interacter` roles. Existing users, groups/memberships, sites, inventory and
+    dashboard sharing are preserved, and old group membership no longer grants
+    device visibility. Back up the database (including any WAL/SHM sidecars if
+    you stop the service) before upgrading; migration 0006 itself is one-way
+    unless you restore that backup.
 - **Not in this slice yet**: fine-grained allow/deny RBAC policy engine, audit
-  log, TOTP/passkeys, OIDC, Postgres, live data-bound dashboards. Dashboard
-  HTML remains static, and the built-in UI is a minimal vanilla-JS admin shell
-  with no framework, live HA data or built-in AI model (see Built-in web UI).
+  log, TOTP/passkeys, OIDC, Postgres. Dashboard HTML still carries arbitrary
+  admin-authored content; live bindings/actions exist through the
+  nonce-protected trusted runtime, and the built-in UI is a minimal vanilla-JS
+  admin shell with no framework or built-in AI model (see Built-in web UI).
 - **Security hardening (post-review)**:
   - Per-username login throttle (10 failures / 15 min → HTTP 429 +
     `Retry-After`; unknown usernames tracked identically; success resets), same
@@ -380,7 +442,9 @@ implementation; the Python M0 core above is legacy reference code.
     devices and connection replacements fail
     closed rather than cascading or transferring grants; dashboard sharing and
     membership expansion of groups with shared dashboards require explicit
-    admin disclosure acknowledgement; dashboard scripts are disabled by CSP;
+    admin disclosure acknowledgement; arbitrary dashboard scripts are blocked by
+    CSP while the nonce-protected trusted runtime provides permission-filtered
+    live bindings and allowlisted actions;
     the JSON body limit (6 × 1,000,000 + 64 KiB) covers JSON-escaped
     maximum-size HTML.
   - Input length caps, sessions capped at 20 per user and expired ones pruned
@@ -596,33 +660,46 @@ section/list transitions, and a compact sticky mobile top bar with the
 hamburger; all motion is disabled or reduced under `prefers-reduced-motion`.
 
 What the UI supports (all management areas except Dashboards live under
-**Settings**, split into Sites & Devices, Users & Groups, API Tokens and
-Account subtabs):
+**Settings**, split into Sites & Devices, Buckets (admin), Users & Groups, API
+Tokens and Account subtabs):
 
 - **Dashboards** — list visible dashboards and view a selected dashboard in a
-  same-origin iframe pointing at `GET /api/v1/dashboards/{id}/html` (the server
-  CSP sandbox disables scripts and blocks network/form/frame access). Admins
-  can create/edit/delete metadata, HTML and group grants, choosing from visible
-  sites and all groups. Setting/changing groups or HTML on a shared dashboard
-  shows a clear warning that dashboard HTML can embed copied privileged data
-  and requires an explicit acknowledgement checkbox
-  (`acknowledge_data_disclosure`); sharing is never automatic. The edit form
-  sends only fields that actually changed (so a rename-only edit on a shared
-  dashboard does not trigger the HTML/group disclosure acknowledgement) and
-  sends the loaded `revision` as `expected_revision`; on a `409` conflict it
-  preserves the form and shows a **Reload latest** action to reload the current
-  version on request. The slug field notes that an existing slug cannot be
-  cleared. Backend errors are displayed.
+  same-origin iframe pointing at `GET /api/v1/dashboards/{id}/html`. The server
+  CSP sandbox allows only the nonce-protected trusted runtime and blocks network,
+  form and frame access; the runtime renders server-filtered live values for
+  bound entities (`data-castellan-entity` elements) and enables allowlisted
+  action controls only for admins or direct `interacter` bucket roles, posting
+  actions to the parent app for the server-checked
+  `POST /api/v1/dashboards/{id}/actions` endpoint. The UI polls live values every 10 seconds while viewing and shows the read-back state after an action.
+  Static HTML in the dashboard is still arbitrary admin-authored content and is
+  not filtered by device permissions. Admins can create/edit/delete metadata,
+  HTML and group grants, choosing from visible sites and all groups.
+  Setting/changing groups or HTML on a shared dashboard shows a clear warning
+  that dashboard HTML can embed copied privileged data and requires an explicit
+  acknowledgement checkbox (`acknowledge_data_disclosure`); sharing is never
+  automatic. The edit form sends only fields that actually changed (so a
+  rename-only edit on a shared dashboard does not trigger the HTML/group
+  disclosure acknowledgement) and sends the loaded `revision` as
+  `expected_revision`; on a `409` conflict it preserves the form and shows a
+  **Reload latest** action to reload the current version on request. The slug
+  field notes that an existing slug cannot be cleared. Backend errors are
+  displayed.
 - **Sites & Devices** — list visible sites (reduced `{id,name,ok}` for
   non-admins), admin create-site form (name, URL, `token_env` name — never a
   token), admin sync button, and selecting a site lists its visible devices.
-  Admins can edit device group grants (`GET/PUT
-  /api/v1/sites/{id}/devices/{device_id}/groups`) and the stored result is
-  read back after saving. Non-admins get a read-only filtered view.
+  Admins can move a device to a bucket (`GET/PUT
+  /api/v1/sites/{id}/devices/{device_id}/bucket`) and the stored assignment is
+  read back after saving. Non-admins get a read-only filtered view based on
+  their bucket roles.
+- **Buckets** (admin) — create/rename/reparent/delete buckets (tree view,
+  depth limit, system `Unassigned` protected), assign explicit `viewer` or
+  `interacter` roles to users per bucket, and remove roles; roles never inherit
+  from parent buckets. Non-admins do not see this tab.
 - **Users & Groups** (admin) — paginated users list, create user, activate/
   deactivate, promote/demote admin, delete; groups list, create/delete group,
   add/remove members with the required disclosure acknowledgement for groups
-  that have shared dashboards (read back after changes).
+  that have shared dashboards (read back after changes). Groups are for
+  dashboard sharing only, not device visibility.
 - **API Tokens** (admin) — list metadata, create a token for a selected user
   with `read:inventory` / `write:dashboards` scopes, revoke tokens. The
   plaintext token is shown exactly once in a transient, labelled field with a
@@ -632,12 +709,18 @@ Account subtabs):
 - **Account** — self-service password change (`POST /api/v1/auth/password`),
   which revokes other sessions and the user's API tokens.
 
-**Security scope**: the dashboard iframe is static HTML, not a live,
-permission-filtered view of Home Assistant: no live data channel and no AI
-model are built in. A dashboard can contain copied privileged data and is
-deliberately granted to groups by an admin; the sandbox CSP only disables
-scripts and network/embedding capabilities, not the content already present in
-the HTML. Dashboard authoring/sharing remains admin-only.
+**Security scope**: the dashboard iframe is admin-authored HTML with an optional
+server-filtered live-binding layer, not a permission-filtered view of Home
+Assistant as a whole: static content copied into the HTML remains visible to
+any group granted the dashboard, regardless of device bucket roles, and no AI
+model is built in. Live values are filtered to entities the viewer can see
+through present-device bucket roles (or admin), and actions require a direct
+`interacter` role or admin and a present device. Dashboard markup is
+allowlist-sanitized, the iframe is opaque-origin sandboxed and live transport
+uses a one-shot handshake and dedicated MessagePort. The CSP restricts scripts
+to the trusted runtime and blocks network/embedding capabilities, not the static
+content already present in the HTML. Dashboard authoring/sharing remains
+admin-only; treat dashboard HTML and sharing as sensitive.
 
 **MCP setup**: use the UI **Settings → API Tokens** section (or
 `POST /api/v1/api-tokens`) to
@@ -662,16 +745,20 @@ names).
 | POST | `/api/v1/sites` | add site `{name,url,token_env}` and sync it (admin) |
 | GET | `/api/v1/sites/{id}` | site + status (404 if not visible; admin sees all; non-admins reduced) |
 | POST | `/api/v1/sites/{id}/sync` | re-sync one site (admin) |
-| GET | `/api/v1/sites/{id}/devices` | paginated visible present devices with area/floor names |
-| GET | `/api/v1/sites/{id}/devices/{device_id}/groups` | device group grants (admin) |
-| PUT | `/api/v1/sites/{id}/devices/{device_id}/groups` | replace device grants `{group_ids}` (admin; absent device only accepts `[]`) |
+| GET | `/api/v1/sites/{id}/devices` | paginated visible present devices with area/floor names (admins see bucket_id/bucket_name) |
+| GET | `/api/v1/sites/{id}/devices/{device_id}/bucket` | current device bucket (admin) |
+| PUT | `/api/v1/sites/{id}/devices/{device_id}/bucket` | assign device bucket `{bucket_id}` (admin; absent device rejected 422) |
+| GET/POST | `/api/v1/buckets` | list buckets with roles/device counts / create bucket (admin) |
+| PATCH/DELETE | `/api/v1/buckets/{id}` | rename/reparent / delete empty non-system bucket (admin) |
+| PUT/DELETE | `/api/v1/buckets/{id}/users/{user_id}` | set `{role: viewer\|interacter}` / remove bucket role (admin) |
 | GET | `/api/v1/sites/{id}/entities` | paginated visible cached entities (`domain`, `q`, `area_id`, `limit`, `offset`) |
 | GET | `/api/v1/sites/{id}/areas` | paginated visible areas + floors (independent `area_limit`/`area_offset`, `floor_limit`/`floor_offset`; legacy `limit`/`offset` still accepted) |
-| DELETE | `/api/v1/sites/{id}` | remove site and cache (admin; cascades devices/grants) |
+| DELETE | `/api/v1/sites/{id}` | remove site and cache (admin; cascades devices/bucket assignments) |
 | GET/POST | `/api/v1/dashboards` | paginated visible metadata / create dashboard (admin; group sharing needs ack) |
 | GET/PATCH/DELETE | `/api/v1/dashboards/{id}` | metadata / update+bump revision (admin; requires `expected_revision`, 409 on stale) / delete (admin) |
 | PUT | `/api/v1/dashboards/{id}/groups` | replace dashboard grants `{group_ids, acknowledge_data_disclosure?}` (admin) |
-| GET | `/api/v1/dashboards/{id}/html` | raw static HTML with sandboxing CSP (404 if not visible; SAMEORIGIN) |
+| GET | `/api/v1/dashboards/{id}/html` | stored HTML plus nonce-protected live runtime with filtered config (404 if not visible; SAMEORIGIN) |
+| POST | `/api/v1/dashboards/{id}/actions` | allowlisted live action re-checked by bucket role, calls HA service and reads state back |
 | GET/POST | `/api/v1/api-tokens` | paginated token metadata / create token (admin; plaintext once) |
 | DELETE | `/api/v1/api-tokens/{id}` | revoke token (admin) |
 | POST | `/mcp` | scoped MCP JSON-RPC endpoint (`Authorization: Bearer <token>`) |
@@ -679,8 +766,9 @@ names).
 ### Devices, dashboards and MCP curl workflow
 
 No real tokens are shown here; replace `$SESSION`, `$API_TOKEN`, `$SITE_ID`,
-`$GROUP_ID`, `$DASH_ID` with your own values (session cookie from login; API
-token only exists in the create response).
+`$DEVICE_ID`, `$USER_ID`, `$BUCKET_ID`, `$GROUP_ID`, `$DASH_ID` with your own
+values (session cookie from login; API token only exists in the create
+response).
 
 ```bash
 # Admin login (cookie session) and create a site (syncs inventory).
@@ -691,12 +779,19 @@ curl -s -b cookies.txt -X POST localhost:8080/api/v1/sites \
   -H 'content-type: application/json' \
   -d '{"name":"Home","url":"http://10.0.0.11:8123","token_env":"HA_HOME_TOKEN"}'
 
-# Grant one device to a group, then read the inventory back.
+# Create a bucket, grant a user viewer role, move one device into it, then
+# read the assignment and inventory back.
+curl -s -b cookies.txt -X POST localhost:8080/api/v1/buckets \
+  -H 'content-type: application/json' -d '{"name":"Family"}'
 curl -s -b cookies.txt -X PUT \
-  "localhost:8080/api/v1/sites/$SITE_ID/devices/$DEVICE_ID/groups" \
-  -H 'content-type: application/json' -d '{"group_ids":["'"$GROUP_ID"'"]}'
+  "localhost:8080/api/v1/buckets/$BUCKET_ID/users/$USER_ID" \
+  -H 'content-type: application/json' -d '{"role":"viewer"}'
+curl -s -b cookies.txt -X PUT \
+  "localhost:8080/api/v1/sites/$SITE_ID/devices/$DEVICE_ID/bucket" \
+  -H 'content-type: application/json' -d '{"bucket_id":"'"$BUCKET_ID"'"}'
+curl -s -b cookies.txt \
+  "localhost:8080/api/v1/sites/$SITE_ID/devices/$DEVICE_ID/bucket"
 curl -s -b cookies.txt "localhost:8080/api/v1/sites/$SITE_ID/devices"
-curl -s -b cookies.txt "localhost:8080/api/v1/sites/$SITE_ID/entities"
 
 # Create a dashboard visible to that group (explicit disclosure ack required);
 # fetch metadata and sandboxed HTML.
@@ -727,7 +822,7 @@ curl -s -X POST localhost:8080/mcp -H "authorization: Bearer $API_TOKEN" \
 ## Layout
 
 ```
-core-rs/          Rust core: auth, users, groups, sites, read-only HA connector, deployment
+core-rs/          Rust core: auth, users, groups, buckets, sites, HA connector (read-only sync), live dashboards, deployment
 core-rs/web/      embedded built-in admin/dashboard UI (vanilla HTML/CSS/JS, no build step)
 core/castellan/   legacy Python M0 reference (not developed further; incompatible DB schema)
 web/              legacy Python-only minimal page (not served by the Rust core)

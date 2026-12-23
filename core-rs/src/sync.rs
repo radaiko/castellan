@@ -266,7 +266,7 @@ async fn insert_areas(
     Ok(())
 }
 
-async fn clear_returning_device_grants(
+async fn reset_returning_devices_to_unassigned(
     tx: &mut sqlx::Transaction<'_, Sqlite>,
     site_id: &str,
     devices: &[connector::Device],
@@ -277,16 +277,13 @@ async fn clear_returning_device_grants(
     let ids: Vec<&str> = devices.iter().map(|d| d.device_id.as_str()).collect();
     let ids_json = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_string());
     // A device that was absent and is now back could be a different physical
-    // device reassigned the old HA device_id. Clear its old grants before
-    // marking it present again: an admin must explicitly re-grant it.
+    // device reassigned the old HA device_id. Reset its bucket to Unassigned
+    // before marking it present again: an admin must explicitly re-assign it.
     sqlx::query(
-        "DELETE FROM device_group_access WHERE site_id = ? AND device_id IN ( \
-           SELECT d.device_id FROM devices d \
-           WHERE d.site_id = ? AND d.absent = 1 \
-             AND d.device_id IN (SELECT value FROM json_each(?)) \
-         )",
+        "UPDATE devices SET bucket_id = ? WHERE site_id = ? AND absent = 1 \
+           AND device_id IN (SELECT value FROM json_each(?))",
     )
-    .bind(site_id)
+    .bind(crate::visibility::UNASSIGNED_BUCKET_ID)
     .bind(site_id)
     .bind(ids_json)
     .execute(&mut **tx)
@@ -299,12 +296,12 @@ async fn insert_devices(
     site_id: &str,
     devices: &[connector::Device],
 ) -> Result<(), sqlx::Error> {
-    // Upsert (not INSERT OR REPLACE) so grants of devices that stay present
-    // survive a resync. Grants of a returning absent device were cleared by
-    // clear_returning_device_grants before this call.
+    // Upsert (not INSERT OR REPLACE) so a device's bucket survives a resync
+    // while it stays present. New devices start in the system Unassigned bucket.
+    // A returning absent device was reset to Unassigned before this call.
     for chunk in devices.chunks(INSERT_CHUNK) {
         let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
-            "INSERT INTO devices (site_id, device_id, name, manufacturer, model, area_id) ",
+            "INSERT INTO devices (site_id, device_id, name, manufacturer, model, area_id, bucket_id) ",
         );
         qb.push_values(chunk, |mut b, device| {
             b.push_bind(site_id)
@@ -312,7 +309,8 @@ async fn insert_devices(
                 .push_bind(&device.name)
                 .push_bind(&device.manufacturer)
                 .push_bind(&device.model)
-                .push_bind(&device.area_id);
+                .push_bind(&device.area_id)
+                .push_bind(crate::visibility::UNASSIGNED_BUCKET_ID);
         });
         qb.push(
             " ON CONFLICT(site_id, device_id) DO UPDATE SET \
@@ -332,9 +330,10 @@ async fn mark_missing_devices_absent(
 ) -> Result<(), sqlx::Error> {
     let ids: Vec<&str> = devices.iter().map(|d| d.device_id.as_str()).collect();
     let ids_json = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_string());
-    // Retain the row (and its grants) fail-closed instead of deleting. Even
-    // an empty/transient registry marks every device absent; the grants are
-    // never used while absent and are cleared when the device returns.
+    // Retain the row (and its bucket assignment for admin inspection)
+    // fail-closed instead of deleting. Even an empty/transient registry marks
+    // every device absent; assignments are never used while absent and are
+    // reset to Unassigned when the device returns.
     sqlx::query(
         "UPDATE devices SET absent = 1, absent_at = coalesce(absent_at, ?) \
          WHERE site_id = ? AND device_id NOT IN (SELECT value FROM json_each(?))",
@@ -415,7 +414,7 @@ async fn replace_inventory(
 
     insert_floors(&mut tx, site_id, &inventory.floors).await?;
     insert_areas(&mut tx, site_id, &inventory.areas).await?;
-    clear_returning_device_grants(&mut tx, site_id, &inventory.devices).await?;
+    reset_returning_devices_to_unassigned(&mut tx, site_id, &inventory.devices).await?;
     insert_devices(&mut tx, site_id, &inventory.devices).await?;
     mark_missing_devices_absent(&mut tx, site_id, &inventory.devices).await?;
     insert_entities(&mut tx, site_id, &inventory.entities).await?;

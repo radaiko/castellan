@@ -211,7 +211,7 @@ fn embedded_ui_has_no_inline_script_or_unsafe_rendering() {
     assert!(html.contains("<script src=\"/app.js\" defer></script>"));
     assert!(html.contains("<link rel=\"stylesheet\" href=\"/app.css\">"));
     assert!(html.contains("acknowledge"));
-    assert!(html.contains("Dashboard HTML (static; scripts are disabled)"));
+    assert!(html.contains("Dashboard HTML (live bindings supported; custom scripts are blocked)"));
     assert!(html.contains("never automatic"));
     assert!(html.contains("shown only once"));
     assert!(html.contains("Reload latest"));
@@ -283,6 +283,12 @@ fn embedded_ui_has_no_inline_script_or_unsafe_rendering() {
     assert!(js.contains("/api/v1/groups"));
     assert!(js.contains("/api/v1/users"));
     assert!(js.contains("/api/v1/api-tokens"));
+    assert!(js.contains("/api/v1/buckets"));
+    assert!(js.contains("castellan:action"));
+    assert!(js.contains("startDashboardLive"));
+    assert!(html.contains("id=\"tab-buckets\""));
+    assert!(html.contains("id=\"section-buckets\""));
+    assert!(html.contains("sandbox=\"allow-scripts\""));
     assert!(js.contains("read:inventory"));
     assert!(js.contains("write:dashboards"));
     assert!(js.contains("errorValue.message"));
@@ -500,7 +506,14 @@ fn app_shell_csp_denies_framing_while_dashboard_csp_allows_self() {
         shell.contains("frame-src 'self'"),
         "shell embeds dashboard iframe"
     );
-    let dashboard = castellan_core::routes::dashboards::DASHBOARD_CSP;
+    let dashboard = castellan_core::routes::dashboards::dashboard_csp("test-nonce");
+    assert!(
+        dashboard.contains("sandbox allow-scripts"),
+        "dashboard must run only the nonce-protected trusted runtime: {dashboard}"
+    );
+    assert!(dashboard.contains("script-src 'nonce-test-nonce'"));
+    assert!(!dashboard.contains("allow-same-origin"));
+    assert!(!dashboard.contains("script-src 'unsafe-inline'"));
     assert!(
         dashboard.contains("frame-ancestors 'self'"),
         "dashboard HTML must stay frameable by the same-origin shell: {dashboard}"
