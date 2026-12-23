@@ -363,11 +363,11 @@ def login_page(page, base_url: str, username: str, password: str) -> None:
     page.locator("#login-username").fill(username)
     page.locator("#login-password").fill(password)
     page.locator("#login-submit").click()
-    page.locator("#dashboard-tree .dashboard-tree-item").first.wait_for(timeout=15000)
+    page.locator("#dashboard-nav .dashboard-nav-item").first.wait_for(timeout=15000)
 
 
 def open_dashboard(page) -> Any:
-    page.locator("#dashboard-tree .dashboard-tree-item").first.click()
+    page.locator("#dashboard-nav .dashboard-nav-item").first.click()
     frame_element = page.locator("#dashboard-frame")
     frame_element.wait_for(state="visible", timeout=10000)
     deadline = time.time() + 10
@@ -440,17 +440,48 @@ def test_global_dashboard_ui_creates_free_for_all_with_disclosure_acknowledgemen
             timeout=15000
         )
 
-        # The main Dashboards page only shows the tree; opening a dashboard
-        # hides the tree for a full view and Back returns to it.
-        page.locator('[data-page="dashboards"]').click()
-        tree_item = page.locator("#dashboard-tree .dashboard-tree-item", has_text="Free Board")
-        tree_item.wait_for(state="visible", timeout=15000)
-        tree_item.click()
+        # The sidebar lists dashboards under Dashboards; selecting one opens it
+        # edge-to-edge with no outer header, metadata or technical notice.
+        nav_item = page.locator("#dashboard-nav .dashboard-nav-item", has_text="Free Board")
+        nav_item.wait_for(state="visible", timeout=15000)
+        nav_item.click()
         page.locator("#dashboard-viewer").wait_for(state="visible", timeout=10000)
-        assert not page.locator("#dashboard-browser").is_visible()
-        page.locator("#close-viewer-btn").click()
-        tree_item.wait_for(state="visible", timeout=10000)
+        assert page.locator("body").evaluate("el => el.classList.contains('is-dashboard-view')")
+        assert page.locator("#dashboard-placeholder").is_hidden()
+        assert not page.locator(".mobile-bar").is_visible()
+        assert page.evaluate("document.activeElement && document.activeElement.id") == "page-dashboards"
+        frame_title = page.locator("#dashboard-frame").get_attribute("title")
+        assert frame_title is not None and "Free Board" in frame_title
+        viewer_box = page.locator("#dashboard-viewer").bounding_box()
+        viewport = page.viewport_size
+        assert viewer_box is not None and viewport is not None
+        assert abs(viewer_box["height"] - viewport["height"]) <= 2
+        page.locator('[data-page="dashboards"]').click()
+        page.locator("#dashboard-placeholder").wait_for(state="visible", timeout=10000)
         assert page.locator("#dashboard-viewer").is_hidden()
+
+        # Narrow/tablet layout: the app header hides, a floating navigation
+        # button opens the drawer, and that button does not cover the drawer.
+        page.set_viewport_size({"width": 390, "height": 844})
+        page.locator("#menu-toggle").wait_for(state="visible", timeout=10000)
+        page.locator("#menu-toggle").click()
+        page.locator("#app-shell.is-drawer-open").wait_for(state="visible", timeout=10000)
+        page.locator("#dashboard-nav .dashboard-nav-item", has_text="Free Board").click()
+        page.locator("#dashboard-viewer").wait_for(state="visible", timeout=10000)
+        assert page.locator("body").evaluate("el => el.classList.contains('is-dashboard-view')")
+        assert not page.locator(".mobile-bar").is_visible()
+        assert page.locator("#dashboard-menu-btn").is_visible()
+        mobile_box = page.locator("#dashboard-viewer").bounding_box()
+        assert mobile_box is not None and abs(mobile_box["height"] - 844) <= 2
+        assert page.evaluate("document.activeElement && document.activeElement.id") == "page-dashboards"
+        page.locator("#dashboard-menu-btn").click()
+        page.locator("#app-shell.is-drawer-open").wait_for(state="visible", timeout=10000)
+        assert page.locator("#dashboard-menu-btn").is_hidden()
+        assert page.locator("#sidebar").is_visible()
+        page.locator('#sidebar [data-page="dashboards"]').click()
+        page.locator("#dashboard-placeholder").wait_for(state="visible", timeout=10000)
+        assert page.locator("#menu-toggle").is_visible()
+        page.set_viewport_size({"width": 1280, "height": 720})
 
         # Read back the persisted sharing mode through the REST API.
         client = stack.admin_client()
@@ -475,7 +506,7 @@ def test_global_dashboard_ui_creates_free_for_all_with_disclosure_acknowledgemen
         viewer_page.locator("#login-username").fill("freeviewer")
         viewer_page.locator("#login-password").fill("free viewer password 42")
         viewer_page.locator("#login-submit").click()
-        viewer_page.locator("#dashboard-tree .dashboard-tree-item", has_text="Free Board").wait_for(
+        viewer_page.locator("#dashboard-nav .dashboard-nav-item", has_text="Free Board").wait_for(
             timeout=15000
         )
         frame = open_dashboard(viewer_page)

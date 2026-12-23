@@ -79,15 +79,18 @@
         </button>
       </div>
       <nav id="sidebar-nav" class="sidebar-nav" aria-label="Primary">
-        <button type="button" class="side-nav-item is-active" data-page="dashboards" aria-current="page" aria-label="Dashboards" title="Dashboards">
-          <svg class="icon" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
-            <rect x="3" y="3" width="7" height="7"></rect>
-            <rect x="14" y="3" width="7" height="7"></rect>
-            <rect x="3" y="14" width="7" height="7"></rect>
-            <rect x="14" y="14" width="7" height="7"></rect>
-          </svg>
-          <span class="nav-label">Dashboards</span>
-        </button>
+        <div class="side-nav-group">
+          <button type="button" class="side-nav-item is-active" data-page="dashboards" aria-current="page" aria-label="Dashboards" title="Dashboards">
+            <svg class="icon" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <rect x="3" y="3" width="7" height="7"></rect>
+              <rect x="14" y="3" width="7" height="7"></rect>
+              <rect x="3" y="14" width="7" height="7"></rect>
+              <rect x="14" y="14" width="7" height="7"></rect>
+            </svg>
+            <span class="nav-label">Dashboards</span>
+          </button>
+          <div id="dashboard-nav" class="dashboard-nav"></div>
+        </div>
         <button type="button" class="side-nav-item" data-page="settings" aria-label="Settings" title="Settings">
           <svg class="icon" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
             <line x1="4" y1="6" x2="20" y2="6"></line>
@@ -131,25 +134,19 @@
         </button>
         <span class="brand">Castellan</span>
       </header>
+      <button id="dashboard-menu-btn" type="button" class="dashboard-menu-btn icon-btn" aria-label="Open navigation" aria-expanded="false" aria-controls="sidebar" title="Open navigation">
+        <svg class="icon" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+          <line x1="4" y1="7" x2="20" y2="7"></line>
+          <line x1="4" y1="12" x2="20" y2="12"></line>
+          <line x1="4" y1="17" x2="20" y2="17"></line>
+        </svg>
+      </button>
 
       <main id="app-main" class="app-main">
-        <section id="page-dashboards" class="app-page" aria-labelledby="dashboards-heading" tabindex="0">
-          <h1 id="dashboards-heading" class="page-heading">Dashboards</h1>
-          <p class="muted">Dashboards are global across all sites and are admin-authored HTML documents. Share them with selected groups or, in free-for-all mode, all active signed-in users. Live bindings are permission-filtered per user, but literal HTML can contain copied privileged data; share only deliberately. No built-in AI model is included.</p>
+        <section id="page-dashboards" class="app-page" aria-label="Dashboard" tabindex="0">
+          <p id="dashboard-placeholder" class="dashboard-placeholder muted">Select a dashboard from the sidebar.</p>
 
-          <div id="dashboard-browser">
-            <div id="dashboard-tree" class="dashboard-tree list-container"></div>
-          </div>
-
-          <div id="dashboard-viewer" class="viewer" hidden>
-            <div class="viewer-head">
-              <div>
-                <h2 id="viewer-title">Dashboard</h2>
-                <p id="viewer-meta" class="meta"></p>
-              </div>
-              <button id="close-viewer-btn" type="button" class="btn">Back to dashboards</button>
-            </div>
-            <p class="hint">Rendered in an opaque-origin sandboxed iframe. Custom scripts are blocked by CSP; links, meta refreshes, forms, frames, objects, external links and base tags are removed when served. Only the trusted Castellan runtime runs, and live values are filtered per user and update in place without reloading the iframe.</p>
+          <div id="dashboard-viewer" class="dashboard-viewer" hidden>
             <iframe id="dashboard-frame" class="dashboard-frame" title="Sandboxed dashboard content" sandbox="allow-scripts" referrerpolicy="no-referrer"></iframe>
           </div>
         </section>
@@ -240,7 +237,7 @@
 
               <section id="section-dashboards" class="panel settings-panel admin-only" role="tabpanel" aria-labelledby="dashboards-settings-heading" tabindex="0" hidden>
                 <h2 id="dashboards-settings-heading">Dashboards</h2>
-                <p class="muted">Create, edit and delete dashboards here. The Dashboards page only shows the dashboard tree and lets viewers open one dashboard in full view.</p>
+                <p class="muted">Create, edit and delete dashboards here. The sidebar shows visible dashboards under Dashboards; clicking one opens it edge-to-edge without the Castellan header or technical notices.</p>
 
                 <div id="dashboards-list" class="list-container"></div>
                 <div id="dashboards-pager" class="pager"></div>

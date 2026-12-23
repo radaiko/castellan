@@ -243,10 +243,12 @@ authenticated users, with optional live bindings to Home Assistant entities on
 any site. Live binding values and actions are filtered by the server per viewer,
 but **static HTML in the dashboard is not filtered by device permissions**.
 
-- Open **Settings → Dashboards → New dashboard**. The main **Dashboards** page
-  only shows visible dashboards as a collapsible tree; click one to open its
-  full view and **Back to dashboards** to return. Dashboard create/edit/delete
-  settings live in the normal Settings page.
+- Open **Settings → Dashboards → New dashboard**. The left navigation sidebar
+  lists visible dashboards under **Dashboards**; click one to open it
+  edge-to-edge in full view (on tablets/phones the app header hides and a
+  small floating navigation menu button opens the sidebar). Click **Dashboards**
+  to return to the placeholder. Dashboard create/edit/delete settings live in
+  the normal Settings page.
 - Enter a name, an optional slug, HTML and sharing settings. Free-for-all and
   selected-group sharing are mutually exclusive.
 - **Live bindings (optional):** add `data-castellan-entity="domain.object_id"`
@@ -288,10 +290,13 @@ but **static HTML in the dashboard is not filtered by device permissions**.
   Switching a dashboard to free-for-all, setting group grants, or editing shared
   HTML all require fresh acknowledgement through REST/MCP
   (`acknowledge_data_disclosure=true`).
-- Choose a dashboard in the tree to render it in full view inside a sandboxed
-  frame (CSP `sandbox allow-scripts` without same-origin). Arbitrary dashboard
-  scripts, network access, form submissions and framing are blocked; only the
-  server-injected trusted runtime runs, and it cannot fetch the network.
+- Choose a dashboard in the sidebar to render it edge-to-edge in full view
+  inside a sandboxed frame (CSP `sandbox allow-scripts` without same-origin).
+  Arbitrary dashboard scripts, network access, form submissions and framing are
+  blocked; only the server-injected trusted runtime runs, and it cannot fetch
+  the network. There is no outer title, metadata, technical notice or border
+  around the dashboard; use the sidebar (or the small floating navigation menu
+  button on narrow screens) to switch dashboards.
 - **Edit** and **Delete** live in **Settings → Dashboards**. **Edit** sends only
   changed fields and includes the loaded revision. If someone else changed the
   dashboard first, Castellan shows a conflict and offers **Reload latest** so
