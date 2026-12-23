@@ -107,7 +107,7 @@
       <main id="app-main" class="app-main">
         <section id="page-dashboards" class="app-page" aria-labelledby="dashboards-heading" tabindex="0">
           <h1 id="dashboards-heading" class="page-heading">Dashboards</h1>
-          <p class="muted">Dashboards are static admin-authored HTML documents. They can contain copied privileged data; share only deliberately. No live Home Assistant data or built-in AI model is included.</p>
+          <p class="muted">Dashboards are admin-authored HTML documents. Live bindings are permission-filtered per user, but literal HTML can contain copied privileged data; share only deliberately. No built-in AI model is included.</p>
 
           <div id="dashboards-list" class="list-container"></div>
           <div id="dashboards-pager" class="pager"></div>
@@ -120,8 +120,8 @@
               </div>
               <button id="close-viewer-btn" type="button" class="btn">Close</button>
             </div>
-            <p class="hint">Rendered in a same-origin sandboxed iframe: scripts are disabled by the server CSP.</p>
-            <iframe id="dashboard-frame" class="dashboard-frame" title="Sandboxed dashboard content" sandbox="" referrerpolicy="no-referrer"></iframe>
+            <p class="hint">Rendered in an opaque-origin sandboxed iframe. Custom scripts are blocked by CSP; links, meta refreshes, forms, frames, objects, external links and base tags are removed when served. Only the trusted Castellan runtime runs, and live values are filtered per user and update in place without reloading the iframe.</p>
+            <iframe id="dashboard-frame" class="dashboard-frame" title="Sandboxed dashboard content" sandbox="allow-scripts" referrerpolicy="no-referrer"></iframe>
           </div>
 
           <div id="dashboard-admin" class="panel-block admin-only" hidden>
@@ -149,13 +149,14 @@
                 </div>
               </div>
               <div class="field">
-                <label for="dashboard-html">Dashboard HTML (static; scripts are disabled)</label>
+                <label for="dashboard-html">Dashboard HTML (live bindings supported; custom scripts are blocked)</label>
                 <textarea id="dashboard-html" rows="12" spellcheck="false" required></textarea>
+                <p class="hint">Bind live text with data-castellan-entity="sensor.example" (optional data-castellan-field="attributes.brightness" or "state"). Bind controls with data-castellan-entity="switch.example" data-castellan-action="toggle" (also turn_on / turn_off for switch, light, fan, input_boolean). Readers see values; only role holders with interacter can control. Dashboard HTML is parsed and strictly allowlist-sanitized when served (scripts, event handlers, links with URLs, meta refreshes, frames, objects, forms and external resources are dropped); the editor keeps your original source. Live updates and actions use a dedicated channel-authenticated MessagePort, not opaque-origin window messages.</p>
               </div>
               <fieldset class="group-picker">
                 <legend>Share with groups</legend>
                 <div id="dashboard-groups" class="checkbox-list"></div>
-                <p id="dashboard-disclosure" class="warning">Warning: dashboard HTML is static admin-authored content and can embed copied privileged Home Assistant data. Sharing it with any group gives every member of that group access to the entire HTML, independent of device permissions. Sharing must be deliberate and is never automatic.</p>
+                <p id="dashboard-disclosure" class="warning">Warning: dashboard HTML is admin-authored content and can embed literal copied privileged Home Assistant data. Live bindings are permission-filtered per user, but literal text in the HTML is shared with every member of the group, independent of device permissions. Sharing must be deliberate and is never automatic.</p>
                 <label class="checkbox-label" for="dashboard-ack">
                   <input id="dashboard-ack" type="checkbox">
                   I acknowledge that sharing this dashboard HTML may disclose copied privileged data to the selected groups
@@ -175,12 +176,13 @@
 
         <section id="page-settings" class="app-page" aria-labelledby="settings-heading" tabindex="0" hidden>
           <h1 id="settings-heading" class="page-heading">Settings</h1>
-          <p class="muted">Manage sites and devices, users and groups, API tokens and your account.</p>
+          <p class="muted">Manage sites and devices, buckets, users and groups, API tokens and your account.</p>
 
           <div class="settings-layout">
             <div class="tabs settings-tabs" role="tablist" aria-label="Settings sections" aria-orientation="vertical">
               <span class="tab-pill" id="tab-pill" aria-hidden="true"></span>
               <button type="button" role="tab" id="tab-sites" class="nav-tab is-active" data-settings-tab="sites" aria-controls="section-sites" aria-selected="true" tabindex="0">Sites &amp; Devices</button>
+              <button type="button" role="tab" id="tab-buckets" class="nav-tab admin-only" data-settings-tab="buckets" aria-controls="section-buckets" aria-selected="false" tabindex="-1" hidden>Buckets</button>
               <button type="button" role="tab" id="tab-users" class="nav-tab admin-only" data-settings-tab="users" aria-controls="section-users" aria-selected="false" tabindex="-1" hidden>Users &amp; Groups</button>
               <button type="button" role="tab" id="tab-tokens" class="nav-tab admin-only" data-settings-tab="tokens" aria-controls="section-tokens" aria-selected="false" tabindex="-1" hidden>API Tokens</button>
               <button type="button" role="tab" id="tab-account" class="nav-tab" data-settings-tab="account" aria-controls="section-account" aria-selected="false" tabindex="-1">Account</button>
@@ -189,7 +191,7 @@
             <div class="settings-panels">
               <section id="section-sites" class="panel settings-panel" role="tabpanel" aria-labelledby="sites-heading" tabindex="0">
                 <h2 id="sites-heading">Sites &amp; Devices</h2>
-                <p class="muted">Visible sites and the devices you are allowed to see. Non-admin users see only devices granted to one of their groups.</p>
+                <p class="muted">Visible sites and the devices you are allowed to see. Non-admin users see only devices whose bucket has a direct viewer or interacter role for them; bucket roles never inherit.</p>
 
                 <div id="sites-list" class="list-container"></div>
                 <div id="sites-pager" class="pager"></div>
@@ -228,9 +230,45 @@
                 </div>
 
                 <h3 id="devices-title">Devices</h3>
-                <p class="hint">Select a site above to list its visible devices. Administrators can assign device access to groups and read the stored grants back.</p>
+                <p class="hint">Select a site above to list its visible devices. Administrators can move a device to a bucket and read the assignment back.</p>
                 <div id="devices-list" class="list-container"></div>
                 <div id="devices-pager" class="pager"></div>
+              </section>
+
+              <section id="section-buckets" class="panel settings-panel admin-only" role="tabpanel" aria-labelledby="buckets-heading" tabindex="0" hidden>
+                <h2 id="buckets-heading">Buckets</h2>
+                <p class="muted">Every device belongs to exactly one bucket. Assign viewer or interacter roles directly on each bucket; roles never inherit from parent buckets and users with no role cannot see that bucket's devices. Administrators see all present devices and entities; control still requires a present device (entity links without a device are read-only).</p>
+
+                <div class="panel-block">
+                  <div class="section-head">
+                    <h3>Create bucket</h3>
+                    <button id="bucket-toggle" type="button" class="btn primary disclosure-toggle" aria-expanded="false" aria-controls="bucket-form-body" data-closed-label="New bucket" data-open-label="Close form">New bucket</button>
+                  </div>
+                  <div id="bucket-form-body" class="disclosure">
+                    <div class="disclosure-inner">
+                      <form id="bucket-form">
+                        <div class="form-grid">
+                          <div class="field">
+                            <label for="bucket-name">Bucket name</label>
+                            <input id="bucket-name" type="text" maxlength="80" required>
+                          </div>
+                          <div class="field">
+                            <label for="bucket-parent">Parent bucket (optional)</label>
+                            <select id="bucket-parent"><option value="">No parent (top level)</option></select>
+                          </div>
+                        </div>
+                        <p id="bucket-error" class="form-error" role="alert" hidden></p>
+                        <div class="actions">
+                          <button id="bucket-submit" type="submit" class="btn primary">Create bucket</button>
+                        </div>
+                      </form>
+                    </div>
+                  </div>
+                </div>
+
+                <h3>Device buckets</h3>
+                <p class="hint">Buckets are shown as a tree. The built-in Unassigned bucket receives new and returning devices until an administrator assigns them explicitly.</p>
+                <div id="buckets-list" class="list-container"></div>
               </section>
 
               <section id="section-users" class="panel settings-panel" role="tabpanel" aria-labelledby="users-heading" tabindex="0" hidden>

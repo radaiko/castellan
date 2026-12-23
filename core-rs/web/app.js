@@ -5,8 +5,9 @@
   const PAGE_SIZE = 100;
   const OPTION_PAGE_SIZE = 500;
   const MAX_OPTION_PAGES = 50;
+  const DASHBOARD_LIVE_INTERVAL_MS = 10000;
   const PRIMARY_PAGES = ["dashboards", "settings"];
-  const SETTINGS_TABS = ["sites", "users", "tokens", "account"];
+  const SETTINGS_TABS = ["sites", "buckets", "users", "tokens", "account"];
   const MOBILE_QUERY = "(max-width: 900px)";
   const SAFE_PROPERTIES = {
     class: true,
@@ -43,6 +44,15 @@
     selectedSiteName: "",
     selectedGroupId: null,
     selectedGroupName: "",
+    buckets: [],
+    bucketUsers: [],
+    dashboardLiveTimer: null,
+    dashboardLiveInFlight: false,
+    dashboardLiveGeneration: 0,
+    dashboardLiveSnapshot: "",
+    dashboardChannel: "",
+    dashboardPort: null,
+    dashboardActionBusy: false,
     dashboardOriginal: null,
     dashboardEditGeneration: 0,
     deviceListGeneration: 0,
@@ -50,6 +60,7 @@
       dashboards: 0,
       sites: 0,
       devices: 0,
+      buckets: 0,
       users: 0,
       groups: 0,
       tokens: 0,
@@ -59,6 +70,7 @@
       dashboards: 0,
       sites: 0,
       devices: 0,
+      buckets: 0,
       users: 0,
       groups: 0,
       tokens: 0
@@ -342,7 +354,7 @@
 
   function clearAllFormErrors() {
     [
-      "dashboard-error", "site-error", "user-error", "group-error",
+      "dashboard-error", "site-error", "bucket-error", "user-error", "group-error",
       "token-error", "password-error", "add-member-error", "login-error"
     ].forEach(function (id) {
       clearFormError(id);
@@ -1263,7 +1275,141 @@
     }
   }
 
+  function stopDashboardLive() {
+    if (state.dashboardLiveTimer) {
+      clearInterval(state.dashboardLiveTimer);
+      state.dashboardLiveTimer = null;
+    }
+    state.dashboardLiveGeneration += 1;
+    state.dashboardLiveInFlight = false;
+    state.dashboardLiveSnapshot = "";
+    state.dashboardChannel = "";
+    if (state.dashboardPort) {
+      try {
+        state.dashboardPort.close();
+      } catch (err) {
+        // The port may already be closed by a destroyed frame.
+      }
+      state.dashboardPort = null;
+    }
+  }
+
+  function dashboardChannelToken() {
+    var bytes = new Uint8Array(16);
+    if (window.crypto && typeof window.crypto.getRandomValues === "function") {
+      window.crypto.getRandomValues(bytes);
+    } else {
+      for (var i = 0; i < bytes.length; i += 1) {
+        bytes[i] = Math.floor(Math.random() * 256);
+      }
+    }
+    var out = "";
+    for (var j = 0; j < bytes.length; j += 1) {
+      var hex = bytes[j].toString(16);
+      out += hex.length < 2 ? "0" + hex : hex;
+    }
+    return out;
+  }
+
+  function loadDashboardFrame() {
+    var frame = byId("dashboard-frame");
+    var id = state.selectedDashboardId;
+    if (!frame || !id) {
+      return;
+    }
+    var channel = dashboardChannelToken();
+    state.dashboardChannel = channel;
+    state.dashboardLiveSnapshot = "";
+    state.dashboardLiveInFlight = false;
+    frame.setAttribute("src", "/api/v1/dashboards/" + encodeURIComponent(id) + "/html#castellan-channel=" + channel);
+  }
+
+  function postDashboardMessage(payload) {
+    var port = state.dashboardPort;
+    if (!port || !state.dashboardChannel) {
+      return false;
+    }
+    // The dashboard iframe has an opaque origin, so parent -> frame updates
+    // and actions use the dedicated MessagePort created by the trusted
+    // runtime during the channel-authenticated handshake. No window-level
+    // postMessage and no wildcard origin are used, so a document that
+    // navigates the iframe later cannot receive snapshots or forge actions.
+    try {
+      port.postMessage(payload);
+      return true;
+    } catch (err) {
+      return false;
+    }
+  }
+
+  async function refreshDashboardLive() {
+    var id = state.selectedDashboardId;
+    var viewer = byId("dashboard-viewer");
+    if (!id || !viewer || viewer.hidden || state.activePage !== "dashboards") {
+      return;
+    }
+    if (typeof document.hidden === "boolean" && document.hidden) {
+      return;
+    }
+    if (state.dashboardLiveInFlight) {
+      return;
+    }
+    if (state.dashboardActionBusy) {
+      return;
+    }
+    var generation = state.dashboardLiveGeneration;
+    var channel = state.dashboardChannel;
+    if (!channel || !state.dashboardPort) {
+      return;
+    }
+    state.dashboardLiveInFlight = true;
+    try {
+      var data = await api("/api/v1/dashboards/" + encodeURIComponent(id) + "/live");
+      if (generation !== state.dashboardLiveGeneration || state.selectedDashboardId !== id) {
+        return;
+      }
+      if (!data || typeof data !== "object" || !data.entities || typeof data.entities !== "object" || Array.isArray(data.entities)) {
+        return;
+      }
+      var serialized;
+      try {
+        serialized = JSON.stringify(data.entities);
+      } catch (err) {
+        return;
+      }
+      if (serialized === state.dashboardLiveSnapshot) {
+        return;
+      }
+      if (postDashboardMessage({
+        type: "castellan:update",
+        entities: data.entities
+      })) {
+        state.dashboardLiveSnapshot = serialized;
+      }
+    } catch (err) {
+      if (err && err.status === 401) {
+        enterLoginView("Your session has expired. Please sign in again.", "error");
+        return;
+      }
+      // Transient poll failures are retried on the next interval without
+      // toasting or resetting the iframe.
+    } finally {
+      if (generation === state.dashboardLiveGeneration) {
+        state.dashboardLiveInFlight = false;
+      }
+    }
+  }
+
+  function startDashboardLive() {
+    stopDashboardLive();
+    loadDashboardFrame();
+    state.dashboardLiveTimer = setInterval(function () {
+      refreshDashboardLive();
+    }, DASHBOARD_LIVE_INTERVAL_MS);
+  }
+
   function closeDashboardViewer() {
+    stopDashboardLive();
     state.selectedDashboardId = null;
     const viewer = byId("dashboard-viewer");
     if (viewer) {
@@ -1284,6 +1430,7 @@
   }
 
   function clearAppContent() {
+    stopDashboardLive();
     state.dashboardEditGeneration += 1;
     bumpAllListGenerations();
     state.dashboardOriginal = null;
@@ -1291,7 +1438,7 @@
       endBusy(button);
     });
     ["dashboards-list", "dashboards-pager", "sites-list", "sites-pager",
-      "devices-list", "devices-pager", "users-list", "users-pager",
+      "devices-list", "devices-pager", "buckets-list", "users-list", "users-pager",
       "groups-list", "groups-pager", "group-members-list", "tokens-list",
       "tokens-pager", "dashboard-groups", "add-member-user", "token-user"].forEach(function (id) {
       clearNode(byId(id));
@@ -1340,6 +1487,7 @@
     }
     clearFormError("dashboard-error");
     clearFormError("site-error");
+    clearFormError("bucket-error");
     clearFormError("user-error");
     clearFormError("group-error");
     clearFormError("token-error");
@@ -1347,6 +1495,7 @@
     clearFormError("add-member-error");
     setDisclosure("dashboard-toggle", "dashboard-form-body", false, false);
     setDisclosure("site-toggle", "site-form-body", false, false);
+    setDisclosure("bucket-toggle", "bucket-form-body", false, false);
     setDisclosure("user-toggle", "user-form-body", false, false);
     setDisclosure("group-toggle", "group-form-body", false, false);
     setDisclosure("token-toggle", "token-form-body", false, false);
@@ -1730,14 +1879,142 @@
       }
       meta.textContent = parts.join(" | ");
     }
-    const frame = byId("dashboard-frame");
-    if (frame) {
-      frame.setAttribute("src", "/api/v1/dashboards/" + encodeURIComponent(item.id) + "/html");
-    }
     if (viewer) {
       viewer.hidden = false;
+      startDashboardLive();
       viewer.scrollIntoView({ block: "nearest" });
     }
+  }
+
+  function postDashboardActionResult(dashboardId, channel, payload) {
+    if (state.selectedDashboardId !== dashboardId || channel !== state.dashboardChannel) {
+      return false;
+    }
+    return postDashboardMessage(payload);
+  }
+
+  async function performDashboardAction(dashboardId, entityId, action, requestId, channel) {
+    if (state.dashboardActionBusy) {
+      postDashboardActionResult(dashboardId, channel, {
+        type: "castellan:action-result",
+        request_id: requestId,
+        entity_id: entityId,
+        action: action,
+        ok: false,
+        message: "Another action is still in progress. Wait for it to finish."
+      });
+      return;
+    }
+    state.dashboardActionBusy = true;
+    const label = action === "toggle" ? "toggled" : (action === "turn_on" ? "turned on" : "turned off");
+    try {
+      const result = await api("/api/v1/dashboards/" + encodeURIComponent(dashboardId) + "/actions", {
+        method: "POST",
+        body: { entity_id: entityId, action: action }
+      });
+      if (state.selectedDashboardId !== dashboardId) {
+        return;
+      }
+      postDashboardActionResult(dashboardId, channel, {
+        type: "castellan:action-result",
+        request_id: requestId,
+        entity_id: entityId,
+        action: action,
+        ok: true,
+        state: result && result.state !== undefined ? result.state : null,
+        attributes: result && result.attributes && typeof result.attributes === "object" ? result.attributes : null,
+        can_control: true,
+        read_back: !!(result && result.read_back === true),
+        verified: false,
+        message: "Action sent; Home Assistant reported state: " + String(result && result.state !== undefined && result.state !== null ? result.state : "")
+      });
+      notify("Action sent; read-back state (" + entityId + " " + label + "): " + String(result && result.state !== undefined && result.state !== null ? result.state : "unknown"), "success");
+      if (result && result.state !== undefined && result.state !== null) {
+        announce("Current state: " + String(result.state));
+      }
+    } catch (err) {
+      if (state.selectedDashboardId === dashboardId) {
+        postDashboardActionResult(dashboardId, channel, {
+          type: "castellan:action-result",
+          request_id: requestId,
+          entity_id: entityId,
+          action: action,
+          ok: false,
+          message: err && err.message ? err.message : "Action failed."
+        });
+      }
+      await handleActionError(err);
+    } finally {
+      state.dashboardActionBusy = false;
+    }
+  }
+
+  function onDashboardPortMessage(data) {
+    if (!data || typeof data !== "object" || data.type !== "castellan:action") {
+      return;
+    }
+    const dashboardId = state.selectedDashboardId;
+    const viewer = byId("dashboard-viewer");
+    if (!dashboardId || !viewer || viewer.hidden || state.activePage !== "dashboards") {
+      return;
+    }
+    if (!state.dashboardPort || !state.dashboardChannel) {
+      return;
+    }
+    const requestId = typeof data.request_id === "string" ? data.request_id : "";
+    if (!/^[A-Za-z0-9_-]{8,80}$/.test(requestId)) {
+      return;
+    }
+    const entityId = typeof data.entity_id === "string" ? data.entity_id : "";
+    const action = typeof data.action === "string" ? data.action : "";
+    if (!/^[a-z_][a-z0-9_]*\.[a-z0-9_]+$/.test(entityId) || ["toggle", "turn_on", "turn_off"].indexOf(action) === -1) {
+      return;
+    }
+    performDashboardAction(dashboardId, entityId, action, requestId, state.dashboardChannel);
+  }
+
+  function resetDashboardPort() {
+    if (state.dashboardPort) {
+      try {
+        state.dashboardPort.close();
+      } catch (err) {
+        // Port may already be closed.
+      }
+      state.dashboardPort = null;
+    }
+    state.dashboardLiveSnapshot = "";
+  }
+
+  function onDashboardHello(event) {
+    const data = event.data;
+    if (!data || typeof data !== "object" || data.type !== "castellan:hello") {
+      return;
+    }
+    // The per-load secret channel is the authenticator: it is generated by
+    // this parent, reaches only the initial trusted document, and is never
+    // sent back to a frame Window or included in snapshots. We deliberately
+    // do not authenticate on opaque origin or event.source, which a later
+    // navigation attacker document would also satisfy.
+    if (typeof data.channel !== "string" || !state.dashboardChannel || data.channel !== state.dashboardChannel) {
+      return;
+    }
+    if (state.dashboardPort) {
+      return;
+    }
+    const ports = event.ports;
+    if (!ports || ports.length !== 1 || !ports[0] || typeof ports[0].postMessage !== "function") {
+      return;
+    }
+    const port = ports[0];
+    state.dashboardPort = port;
+    state.dashboardLiveSnapshot = "";
+    port.onmessage = function (portEvent) {
+      onDashboardPortMessage(portEvent.data);
+    };
+    if (typeof port.start === "function") {
+      port.start();
+    }
+    refreshDashboardLive();
   }
 
   function sameStringSet(left, right) {
@@ -1759,7 +2036,7 @@
     state.dashboardEditGeneration = generation;
     const results = await Promise.all([
       api("/api/v1/dashboards/" + encodeURIComponent(id)),
-      api("/api/v1/dashboards/" + encodeURIComponent(id) + "/html", { expectText: true }),
+      api("/api/v1/dashboards/" + encodeURIComponent(id) + "/source"),
       fetchAll("/api/v1/sites", "sites"),
       fetchAll("/api/v1/groups", "groups")
     ]);
@@ -1767,7 +2044,7 @@
       return;
     }
     const detail = results[0];
-    const html = results[1];
+    const html = results[1] && typeof results[1].html === "string" ? results[1].html : "";
     const sites = results[2];
     const groups = results[3];
     if (!detail || detail.id !== id || typeof detail.revision !== "number") {
@@ -2110,18 +2387,21 @@
         if (device.floor_name) {
           details.push("Floor: " + device.floor_name);
         }
+        if (isAdmin() && device.bucket_name) {
+          details.push("Bucket: " + device.bucket_name);
+        }
         if (details.length) {
           li.appendChild(make("p", { class: "meta" }, details.join(" | ")));
         }
         const actions = make("div", { class: "actions" });
         if (isAdmin()) {
-          const panel = make("div", { class: "device-group-editor" });
-          const editButton = makeButton("Edit group access", "btn", async function () {
+          const panel = make("div", { class: "bucket-edit-panel", hidden: true });
+          const editButton = makeButton("Change bucket", "btn", async function () {
             if (!beginBusy(editButton, "Loading")) {
               return;
             }
             try {
-              await openDeviceGroupEditor(panel, siteId, deviceId, title);
+              await openDeviceBucketEditor(panel, siteId, deviceId, title);
             } finally {
               endBusy(editButton);
             }
@@ -2171,88 +2451,94 @@
     });
   }
 
-  function groupNameFor(groups, groupId) {
-    for (let i = 0; i < groups.length; i += 1) {
-      if (String(groups[i].id) === String(groupId)) {
-        return groups[i].name || String(groupId);
+  function bucketNameFor(buckets, bucketId) {
+    for (let i = 0; i < buckets.length; i += 1) {
+      if (String(buckets[i].id) === String(bucketId)) {
+        return buckets[i].name || String(bucketId);
       }
     }
-    return String(groupId);
+    return String(bucketId);
   }
 
-  function renderDeviceGroupEditor(panel, siteId, deviceId, deviceTitle, groups, currentIds, message) {
-    clearNode(panel);
-    const fieldset = make("fieldset", { class: "group-picker" });
-    fieldset.appendChild(make("legend", null, "Groups allowed to see " + deviceTitle));
-    const selected = {};
-    currentIds.forEach(function (id) {
-      selected[String(id)] = true;
-    });
-    if (!groups.length) {
-      fieldset.appendChild(make("p", { class: "muted" }, "No groups exist yet. Create groups in Users & Groups first."));
+  function bucketOptionLabel(buckets, bucket) {
+    const depth = Number(bucket.depth) || 1;
+    let prefix = "";
+    for (let i = 1; i < depth; i += 1) {
+      prefix += "\u2014 ";
     }
-    groups.forEach(function (group) {
-      const checkbox = make("input", { type: "checkbox", value: String(group.id) });
-      checkbox.checked = !!selected[String(group.id)];
-      fieldset.appendChild(make("label", { class: "checkbox-label" }, checkbox, " " + (group.name || "Unnamed group")));
+    return prefix + (bucket.name || "Unnamed bucket");
+  }
+
+  function renderDeviceBucketEditor(panel, siteId, deviceId, deviceTitle, buckets, currentBucketId, message) {
+    clearNode(panel);
+    panel.hidden = false;
+    const form = make("div", { class: "bucket-edit-form" });
+    const field = make("div", { class: "field" });
+    const labelId = "device-bucket-label-" + deviceId.replace(/[^a-zA-Z0-9_-]/g, "_");
+    field.appendChild(make("label", { for: labelId }, "Bucket for " + deviceTitle));
+    const select = make("select", { id: labelId, required: true });
+    buckets.forEach(function (bucket) {
+      const option = make("option", { value: String(bucket.id), selected: String(bucket.id) === String(currentBucketId) }, bucketOptionLabel(buckets, bucket));
+      select.appendChild(option);
     });
-    panel.appendChild(fieldset);
+    field.appendChild(select);
+    form.appendChild(field);
+    panel.appendChild(form);
     if (message) {
       panel.appendChild(make("p", { class: "status" }, message));
     }
     const actions = make("div", { class: "actions" });
-    const saveButton = makeButton("Save group access", "btn primary", function () {
-      const ids = [];
-      fieldset.querySelectorAll("input[type=checkbox]").forEach(function (checkbox) {
-        if (checkbox.checked) {
-          ids.push(checkbox.value);
-        }
-      });
+    const saveButton = makeButton("Save bucket", "btn primary", function () {
       if (!beginBusy(saveButton, "Saving")) {
         return;
       }
-      saveDeviceGroups(panel, siteId, deviceId, deviceTitle, groups, ids, saveButton);
+      saveDeviceBucket(panel, siteId, deviceId, deviceTitle, buckets, select.value, saveButton);
     });
     actions.appendChild(saveButton);
     actions.appendChild(makeButton("Cancel", "btn", function () {
       clearNode(panel);
+      panel.hidden = true;
     }));
     panel.appendChild(actions);
   }
 
-  async function openDeviceGroupEditor(panel, siteId, deviceId, deviceTitle) {
+  async function openDeviceBucketEditor(panel, siteId, deviceId, deviceTitle) {
     clearNode(panel);
-    panel.appendChild(make("p", { class: "status" }, "Loading group access..."));
+    panel.hidden = false;
+    panel.appendChild(make("p", { class: "status" }, "Loading buckets..."));
     try {
       const results = await Promise.all([
-        fetchAll("/api/v1/groups", "groups"),
-        api("/api/v1/sites/" + encodeURIComponent(siteId) + "/devices/" + encodeURIComponent(deviceId) + "/groups")
+        api("/api/v1/buckets"),
+        api("/api/v1/sites/" + encodeURIComponent(siteId) + "/devices/" + encodeURIComponent(deviceId) + "/bucket")
       ]);
-      const groups = results[0];
-      const grants = results[1];
-      renderDeviceGroupEditor(panel, siteId, deviceId, deviceTitle, groups, Array.isArray(grants.group_ids) ? grants.group_ids : [], "");
+      const buckets = results[0] && Array.isArray(results[0].buckets) ? results[0].buckets : null;
+      const current = results[1];
+      if (!buckets || !current) {
+        throw new Error("Unexpected response from server.");
+      }
+      const currentId = current.bucket_id ? String(current.bucket_id) : "";
+      renderDeviceBucketEditor(panel, siteId, deviceId, deviceTitle, buckets, currentId, "");
     } catch (err) {
       clearNode(panel);
-      panel.appendChild(make("p", { class: "status is-error" }, "Could not load group access."));
+      panel.hidden = false;
+      panel.appendChild(make("p", { class: "status is-error" }, "Could not load buckets."));
       handleActionError(err);
     }
   }
 
-  async function saveDeviceGroups(panel, siteId, deviceId, deviceTitle, groups, groupIds, saveButton) {
+  async function saveDeviceBucket(panel, siteId, deviceId, deviceTitle, buckets, bucketId, saveButton) {
     try {
-      const basePath = "/api/v1/sites/" + encodeURIComponent(siteId) + "/devices/" + encodeURIComponent(deviceId) + "/groups";
-      await api(basePath, { method: "PUT", body: { group_ids: groupIds } });
+      const basePath = "/api/v1/sites/" + encodeURIComponent(siteId) + "/devices/" + encodeURIComponent(deviceId) + "/bucket";
+      await api(basePath, { method: "PUT", body: { bucket_id: bucketId } });
       const readBack = await api(basePath);
-      const actual = Array.isArray(readBack.group_ids) ? readBack.group_ids : [];
-      const names = actual.map(function (id) {
-        return groupNameFor(groups, id);
-      });
-      const message = actual.length
-        ? "Saved. Current grants read back from server: " + names.join(", ") + "."
-        : "Saved. Current grants read back from server: no groups.";
+      const actual = readBack && readBack.bucket_id ? String(readBack.bucket_id) : "";
+      const message = "Saved. Current bucket read back from server: " + bucketNameFor(buckets, actual) + ".";
       endBusy(saveButton);
-      renderDeviceGroupEditor(panel, siteId, deviceId, deviceTitle, groups, actual, message);
-      notify("Device group access updated and verified by read-back.", "success");
+      renderDeviceBucketEditor(panel, siteId, deviceId, deviceTitle, buckets, actual, message);
+      notify("Device bucket updated and verified by read-back.", "success");
+      if (state.selectedSiteId) {
+        loadDevices(state.selectedSiteId);
+      }
     } catch (err) {
       if (saveButton) {
         endBusy(saveButton);
@@ -3070,7 +3356,7 @@
   }
 
   function sanitizeSettingsTab(tab) {
-    if ((tab === "users" || tab === "tokens") && !isAdmin()) {
+    if ((tab === "buckets" || tab === "users" || tab === "tokens") && !isAdmin()) {
       return "sites";
     }
     if (SETTINGS_TABS.indexOf(tab) === -1) {
@@ -3099,6 +3385,378 @@
     return activeTabButton;
   }
 
+  function orderedBuckets(buckets) {
+    const sorted = buckets.slice().sort(function (a, b) {
+      return String(a.name || "").toLowerCase().localeCompare(String(b.name || "").toLowerCase()) || String(a.id).localeCompare(String(b.id));
+    });
+    const byId = {};
+    const children = {};
+    const roots = [];
+    sorted.forEach(function (bucket) {
+      byId[String(bucket.id)] = bucket;
+      children[String(bucket.id)] = [];
+    });
+    sorted.forEach(function (bucket) {
+      const parent = bucket.parent_id ? String(bucket.parent_id) : "";
+      if (parent && byId[parent] && parent !== String(bucket.id)) {
+        children[parent].push(bucket);
+      } else {
+        roots.push(bucket);
+      }
+    });
+    const ordered = [];
+    const seen = {};
+    const walk = function (bucket, depth) {
+      const id = String(bucket.id);
+      if (seen[id]) {
+        return;
+      }
+      seen[id] = true;
+      ordered.push({ bucket: bucket, depth: depth });
+      const kids = children[id] || [];
+      kids.forEach(function (kid) {
+        walk(kid, depth + 1);
+      });
+    };
+    roots.forEach(function (bucket) {
+      walk(bucket, 1);
+    });
+    sorted.forEach(function (bucket) {
+      if (!seen[String(bucket.id)]) {
+        walk(bucket, 1);
+      }
+    });
+    return ordered;
+  }
+
+  function bucketUserName(userId) {
+    for (let i = 0; i < state.bucketUsers.length; i += 1) {
+      if (String(state.bucketUsers[i].id) === String(userId)) {
+        return state.bucketUsers[i].username || String(userId);
+      }
+    }
+    return String(userId);
+  }
+
+  function populateBucketParentSelect() {
+    const select = byId("bucket-parent");
+    if (!select) {
+      return;
+    }
+    const previous = select.value;
+    clearNode(select);
+    select.appendChild(make("option", { value: "" }, "No parent (top level)"));
+    orderedBuckets(state.buckets).forEach(function (item) {
+      select.appendChild(make("option", { value: String(item.bucket.id) }, bucketOptionLabel(state.buckets, item.bucket)));
+    });
+    select.value = previous || "";
+    if (select.value !== (previous || "")) {
+      select.value = "";
+    }
+  }
+
+  function bucketExcludedParentIds(buckets, bucketId) {
+    const excluded = {};
+    excluded[String(bucketId)] = true;
+    let changed = true;
+    while (changed) {
+      changed = false;
+      buckets.forEach(function (bucket) {
+        if (bucket.parent_id && excluded[String(bucket.parent_id)] && !excluded[String(bucket.id)]) {
+          excluded[String(bucket.id)] = true;
+          changed = true;
+        }
+      });
+    }
+    return excluded;
+  }
+
+  function renderBuckets() {
+    const list = byId("buckets-list");
+    clearNode(list);
+    const ordered = orderedBuckets(state.buckets);
+    if (!ordered.length) {
+      list.appendChild(make("p", { class: "status" }, "No buckets found."));
+      return;
+    }
+    const ul = make("ul", { class: "card-list" });
+    ordered.forEach(function (item) {
+      const bucket = item.bucket;
+      const bucketId = String(bucket.id || "");
+      const li = make("li", { class: "card bucket-card bucket-depth-" + Math.min(Math.max(item.depth, 1), 8) });
+      li.appendChild(make("h3", null, (bucket.name || "Unnamed bucket") + (bucket.is_system ? " (system)" : "")));
+      const meta = ["Devices: " + (Number(bucket.device_count) || 0), "Child buckets: " + (Number(bucket.child_count) || 0)];
+      li.appendChild(make("p", { class: "meta" }, meta.join(" | ")));
+
+      const roles = Array.isArray(bucket.roles) ? bucket.roles : [];
+      const rolesBox = make("div", { class: "bucket-roles" });
+      rolesBox.appendChild(make("h4", null, "Direct roles (not inherited)"));
+      if (!roles.length) {
+        rolesBox.appendChild(make("p", { class: "muted" }, "No user has access to this bucket."));
+      } else {
+        roles.forEach(function (assignment) {
+          const row = make("div", { class: "bucket-role-row" });
+          row.appendChild(make("span", null, bucketUserName(assignment.user_id) + " (" + assignment.role + ")"));
+          const removeButton = makeButton("Remove role", "btn", async function () {
+            if (!beginBusy(removeButton, "Removing")) {
+              return;
+            }
+            try {
+              await api("/api/v1/buckets/" + encodeURIComponent(bucketId) + "/users/" + encodeURIComponent(assignment.user_id), { method: "DELETE" });
+              await refreshBucketsFromServer();
+              notify("Role removed and verified by read-back.", "success");
+            } catch (err) {
+              endBusy(removeButton);
+              handleActionError(err);
+            }
+          }, { "aria-label": "Remove role from " + bucketUserName(assignment.user_id) + " on " + (bucket.name || "bucket") });
+          row.appendChild(removeButton);
+          rolesBox.appendChild(row);
+        });
+      }
+      const roleForm = make("div", { class: "bucket-role-form" });
+      if (!state.bucketUsers.length) {
+        rolesBox.appendChild(make("p", { class: "muted" }, "No users exist yet."));
+      } else {
+        const userField = make("div", { class: "field" });
+        const userSelectId = "bucket-role-user-" + bucketId.replace(/[^a-zA-Z0-9_-]/g, "_");
+        userField.appendChild(make("label", { for: userSelectId }, "User"));
+        const userSelect = make("select", { id: userSelectId, required: true });
+        state.bucketUsers.forEach(function (account) {
+          const option = make("option", { value: String(account.id) }, (account.username || String(account.id)) + (account.is_active ? "" : " (inactive)") + (account.is_admin ? " (admin)" : ""));
+          userSelect.appendChild(option);
+        });
+        userField.appendChild(userSelect);
+        roleForm.appendChild(userField);
+        const roleField = make("div", { class: "field" });
+        const roleSelectId = "bucket-role-role-" + bucketId.replace(/[^a-zA-Z0-9_-]/g, "_");
+        roleField.appendChild(make("label", { for: roleSelectId }, "Role"));
+        const roleSelect = make("select", { id: roleSelectId, required: true });
+        roleSelect.appendChild(make("option", { value: "viewer" }, "viewer (see only)"));
+        roleSelect.appendChild(make("option", { value: "interacter" }, "interacter (see and control)"));
+        roleField.appendChild(roleSelect);
+        roleForm.appendChild(roleField);
+        const saveRole = makeButton("Save role", "btn", async function () {
+          if (!beginBusy(saveRole, "Saving")) {
+            return;
+          }
+          try {
+            const userId = userSelect.value;
+            const role = roleSelect.value;
+            await api("/api/v1/buckets/" + encodeURIComponent(bucketId) + "/users/" + encodeURIComponent(userId), { method: "PUT", body: { role: role } });
+            const buckets = await refreshBucketsFromServer();
+            let found = false;
+            buckets.forEach(function (entry) {
+              if (String(entry.id) !== bucketId) {
+                return;
+              }
+              (entry.roles || []).forEach(function (entryRole) {
+                if (String(entryRole.user_id) === String(userId) && entryRole.role === role) {
+                  found = true;
+                }
+              });
+            });
+            if (!found) {
+              throw new Error("Saved role was not returned by read-back.");
+            }
+            notify("Role saved and verified by read-back.", "success");
+          } catch (err) {
+            endBusy(saveRole);
+            handleActionError(err);
+          }
+        });
+        roleForm.appendChild(saveRole);
+        rolesBox.appendChild(roleForm);
+      }
+      li.appendChild(rolesBox);
+
+      const actions = make("div", { class: "actions" });
+      if (!bucket.is_system) {
+        const editPanel = make("div", { class: "bucket-edit-panel", hidden: true });
+        const editButton = makeButton("Edit bucket", "btn", function () {
+          if (editPanel.hidden) {
+            renderBucketEditPanel(editPanel, bucket);
+            editPanel.hidden = false;
+          } else {
+            clearNode(editPanel);
+            editPanel.hidden = true;
+          }
+        });
+        actions.appendChild(editButton);
+        actions.appendChild(makeHoldButton("Hold to delete", "btn danger", function (button) {
+          return deleteBucket(bucket, button);
+        }, { ariaLabel: "Hold to delete bucket " + (bucket.name || "bucket"), holdingLabel: "Keep holding\u2026", busyLabel: "Deleting" }));
+        li.appendChild(actions);
+        li.appendChild(editPanel);
+      } else {
+        li.appendChild(actions);
+      }
+      ul.appendChild(li);
+    });
+    list.appendChild(ul);
+  }
+
+  function renderBucketEditPanel(panel, bucket) {
+    clearNode(panel);
+    panel.hidden = false;
+    const bucketId = String(bucket.id);
+    const form = make("div", { class: "bucket-edit-form" });
+    const nameField = make("div", { class: "field" });
+    const nameId = "bucket-edit-name-" + bucketId.replace(/[^a-zA-Z0-9_-]/g, "_");
+    nameField.appendChild(make("label", { for: nameId }, "Bucket name"));
+    const nameInput = make("input", { id: nameId, type: "text", maxlength: "80", value: bucket.name || "", required: true });
+    nameField.appendChild(nameInput);
+    form.appendChild(nameField);
+    const parentField = make("div", { class: "field" });
+    const parentId = "bucket-edit-parent-" + bucketId.replace(/[^a-zA-Z0-9_-]/g, "_");
+    parentField.appendChild(make("label", { for: parentId }, "Parent bucket"));
+    const parentSelect = make("select", { id: parentId });
+    parentSelect.appendChild(make("option", { value: "" }, "No parent (top level)"));
+    const excluded = bucketExcludedParentIds(state.buckets, bucketId);
+    orderedBuckets(state.buckets).forEach(function (item) {
+      if (excluded[String(item.bucket.id)]) {
+        return;
+      }
+      parentSelect.appendChild(make("option", { value: String(item.bucket.id), selected: String(item.bucket.id) === String(bucket.parent_id || "") }, bucketOptionLabel(state.buckets, item.bucket)));
+    });
+    parentField.appendChild(parentSelect);
+    form.appendChild(parentField);
+    panel.appendChild(form);
+    const actions = make("div", { class: "actions" });
+    const saveButton = makeButton("Save bucket", "btn primary", async function () {
+      if (!beginBusy(saveButton, "Saving")) {
+        return;
+      }
+      try {
+        const name = nameInput.value.trim();
+        if (!name) {
+          throw new Error("Enter a bucket name.");
+        }
+        const body = { name: name };
+        if (parentSelect.value) {
+          body.parent_id = parentSelect.value;
+        } else {
+          body.clear_parent = true;
+        }
+        await api("/api/v1/buckets/" + encodeURIComponent(bucketId), { method: "PATCH", body: body });
+        const buckets = await refreshBucketsFromServer();
+        let verified = false;
+        buckets.forEach(function (entry) {
+          if (String(entry.id) === bucketId && entry.name === name && String(entry.parent_id || "") === String(parentSelect.value || "")) {
+            verified = true;
+          }
+        });
+        if (!verified) {
+          throw new Error("Saved bucket was not returned by read-back.");
+        }
+        notify("Bucket updated and verified by read-back.", "success");
+      } catch (err) {
+        endBusy(saveButton);
+        handleActionError(err);
+      }
+    });
+    actions.appendChild(saveButton);
+    actions.appendChild(makeButton("Cancel", "btn", function () {
+      clearNode(panel);
+      panel.hidden = true;
+    }));
+    panel.appendChild(actions);
+  }
+
+  async function refreshBucketsFromServer() {
+    const data = await api("/api/v1/buckets");
+    if (!data || !Array.isArray(data.buckets)) {
+      throw new Error("Unexpected response from server.");
+    }
+    state.buckets = data.buckets;
+    populateBucketParentSelect();
+    renderBuckets();
+    return data.buckets;
+  }
+
+  async function loadBuckets() {
+    await runListLoad("buckets", "buckets-list", 4, null, async function (isCurrent) {
+      const results = await Promise.all([
+        api("/api/v1/buckets"),
+        fetchAll("/api/v1/users", "users")
+      ]);
+      if (!isCurrent()) {
+        return true;
+      }
+      const bucketData = results[0];
+      const users = results[1];
+      if (!bucketData || !Array.isArray(bucketData.buckets)) {
+        throw new Error("Unexpected response from server.");
+      }
+      if (!isCurrent()) {
+        return true;
+      }
+      state.bucketUsers = users;
+      state.buckets = bucketData.buckets;
+      populateBucketParentSelect();
+      renderBuckets();
+      finishList("buckets-list");
+      return true;
+    });
+  }
+
+  async function onBucketSubmit(event) {
+    event.preventDefault();
+    clearNotification();
+    clearFormError("bucket-error");
+    const button = byId("bucket-submit");
+    if (button.dataset.busy === "1") {
+      return;
+    }
+    const name = byId("bucket-name").value.trim();
+    const parentId = byId("bucket-parent").value;
+    if (!name) {
+      showFormError("bucket-error", "Enter a bucket name.");
+      return;
+    }
+    if (!beginBusy(button, "Creating bucket")) {
+      return;
+    }
+    try {
+      const body = { name: name };
+      if (parentId) {
+        body.parent_id = parentId;
+      }
+      const created = await api("/api/v1/buckets", { method: "POST", body: body });
+      const buckets = await refreshBucketsFromServer();
+      let verified = false;
+      buckets.forEach(function (entry) {
+        if (String(entry.id) === String(created.id) && entry.name === name) {
+          verified = true;
+        }
+      });
+      if (!verified) {
+        throw new Error("Created bucket was not returned by read-back.");
+      }
+      notify("Bucket created and verified by read-back.", "success");
+      byId("bucket-form").reset();
+      setDisclosure("bucket-toggle", "bucket-form-body", false, false);
+    } catch (err) {
+      showFormError("bucket-error", err && err.message ? err.message : "Could not create bucket.");
+      handleActionError(err);
+    } finally {
+      endBusy(button);
+    }
+  }
+
+  async function deleteBucket(bucket, button) {
+    try {
+      await api("/api/v1/buckets/" + encodeURIComponent(bucket.id), { method: "DELETE" });
+      await refreshBucketsFromServer();
+      notify("Bucket deleted.", "success");
+    } catch (err) {
+      if (button) {
+        endBusy(button);
+      }
+      handleActionError(err);
+    }
+  }
+
   function loadSettingsTab(tab) {
     if (tab === "sites") {
       loadSites();
@@ -3108,6 +3766,8 @@
         showListMessage("devices-list", "Select a site to view its devices.");
         clearNode(byId("devices-pager"));
       }
+    } else if (tab === "buckets") {
+      loadBuckets();
     } else if (tab === "users") {
       loadUsersAndGroups();
     } else if (tab === "tokens") {
@@ -3373,6 +4033,7 @@
     bindFormValidation("login-form", "login-error");
     bindFormValidation("dashboard-form", "dashboard-error");
     bindFormValidation("site-form", "site-error");
+    bindFormValidation("bucket-form", "bucket-error");
     bindFormValidation("user-form", "user-error");
     bindFormValidation("group-form", "group-error");
     bindFormValidation("add-member-form", "add-member-error");
@@ -3475,6 +4136,7 @@
       }
     });
     bindDisclosure("site-toggle", "site-form-body", { errorId: "site-error" });
+    bindDisclosure("bucket-toggle", "bucket-form-body", { errorId: "bucket-error" });
     bindDisclosure("user-toggle", "user-form-body", { errorId: "user-error" });
     bindDisclosure("group-toggle", "group-form-body", { errorId: "group-error" });
     bindDisclosure("token-toggle", "token-form-body", { errorId: "token-error" });
@@ -3499,6 +4161,7 @@
       }
     });
     byId("site-form").addEventListener("submit", onSiteSubmit);
+    byId("bucket-form").addEventListener("submit", onBucketSubmit);
     byId("user-form").addEventListener("submit", onUserSubmit);
     byId("group-form").addEventListener("submit", onGroupSubmit);
     byId("add-member-form").addEventListener("submit", onAddMemberSubmit);
@@ -3514,7 +4177,14 @@
     byId("copy-token-btn").addEventListener("click", onCopyToken);
     byId("dismiss-token-btn").addEventListener("click", clearTokenReveal);
     byId("password-form").addEventListener("submit", onPasswordSubmit);
+    window.addEventListener("message", onDashboardHello);
+    document.addEventListener("visibilitychange", function () {
+      if (!document.hidden && state.selectedDashboardId) {
+        refreshDashboardLive();
+      }
+    });
     window.addEventListener("pagehide", function () {
+      stopDashboardLive();
       clearTokenReveal();
       clearAllNotifications();
     });

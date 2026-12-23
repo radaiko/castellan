@@ -370,12 +370,23 @@ async fn privileged_mutations_reject_admin_demoted_while_paused_after_extractor(
         .await
         .unwrap();
     sqlx::query(
-        "INSERT INTO devices (site_id, device_id, name) VALUES (?, 'dev1', 'Baseline Device')",
+        "INSERT INTO devices (site_id, device_id, name, bucket_id) \
+         VALUES (?, 'dev1', 'Baseline Device', '00000000-0000-0000-0000-000000000001')",
     )
     .bind(site_id)
     .execute(&h.pool)
     .await
     .unwrap();
+    let (status, _, bucket) = call(
+        &h.app,
+        Method::POST,
+        "/api/v1/buckets",
+        Some(&owner),
+        Some(json!({ "name": "baseline-bucket" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{bucket}");
+    let bucket_id = bucket["id"].as_str().expect("bucket id").to_string();
 
     let (status, _, dashboard) = call(
         &h.app,
@@ -467,8 +478,29 @@ async fn privileged_mutations_reject_admin_demoted_while_paused_after_extractor(
         (Method::POST, format!("/api/v1/sites/{site_id}/sync"), None),
         (
             Method::PUT,
-            format!("/api/v1/sites/{site_id}/devices/dev1/groups"),
-            Some(json!({ "group_ids": [group_id] })),
+            format!("/api/v1/sites/{site_id}/devices/dev1/bucket"),
+            Some(json!({ "bucket_id": bucket_id })),
+        ),
+        (
+            Method::POST,
+            "/api/v1/buckets".to_string(),
+            Some(json!({ "name": "stale-bucket" })),
+        ),
+        (
+            Method::PATCH,
+            format!("/api/v1/buckets/{bucket_id}"),
+            Some(json!({ "name": "stale-renamed-bucket" })),
+        ),
+        (Method::DELETE, format!("/api/v1/buckets/{bucket_id}"), None),
+        (
+            Method::PUT,
+            format!("/api/v1/buckets/{bucket_id}/users/{victim_id}"),
+            Some(json!({ "role": "interacter" })),
+        ),
+        (
+            Method::DELETE,
+            format!("/api/v1/buckets/{bucket_id}/users/{victim_id}"),
+            None,
         ),
         (
             Method::POST,
@@ -620,11 +652,23 @@ async fn privileged_mutations_reject_admin_demoted_while_paused_after_extractor(
             .unwrap();
     assert_eq!(site_ok, 0);
     assert_eq!(last_seen, None);
-    let device_grants: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM device_group_access")
+    let stale_bucket: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM buckets WHERE name = 'stale-bucket'")
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(stale_bucket, 0);
+    let bucket_roles: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM bucket_user_roles")
         .fetch_one(&h.pool)
         .await
         .unwrap();
-    assert_eq!(device_grants, 0);
+    assert_eq!(bucket_roles, 0);
+    let bucket_name: String = sqlx::query_scalar("SELECT name FROM buckets WHERE id = ?")
+        .bind(&bucket_id)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(bucket_name, "baseline-bucket");
 
     let (dashboard_name, dashboard_revision, dashboard_count): (String, i64, i64) = (
         sqlx::query_scalar("SELECT name FROM dashboards WHERE id = ?")

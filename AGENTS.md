@@ -9,8 +9,12 @@ patches only with a copyright-assignment CLA (not yet written).
 - **Never commit secrets.** Tokens are referenced by environment-variable name
   (`token_env`), read from the process environment at sync time and never stored
   in the DB, logs, errors, fixtures or git.
-- **Read-only until RBAC exists.** Connectors must not call HA services that
-  change state. All HA calls in M0 are GET + WebSocket registry reads.
+- **State changes only through the restricted action path.** Sync and connector
+  reads must remain GET + WebSocket registry reads. The only allowed state-changing
+  HA call is the allowlisted dashboard action endpoint (`switch`/`light`/`fan`/
+  `input_boolean`, `toggle`/`turn_on`/`turn_off`), which requires a present device
+  and live re-authorization of the exact session/user, admin status, and direct
+  bucket `interacter` role before the call; it then reads state back.
 - **Verify by read-back.** A successful call/HTTP 200 is not proof: re-read the
   stored status/entity cache and report observed values.
 - **Licence header:** new files inherit `LICENSE`; third-party code stays in

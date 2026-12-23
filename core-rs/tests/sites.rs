@@ -479,11 +479,11 @@ async fn sites_require_auth_and_admin() {
         (Method::POST, "/api/v1/sites/does-not-exist/sync"),
         (
             Method::PUT,
-            "/api/v1/sites/does-not-exist/devices/dev1/groups",
+            "/api/v1/sites/does-not-exist/devices/dev1/bucket",
         ),
     ] {
         let body = if method == Method::PUT {
-            Some(json!({ "group_ids": [] }))
+            Some(json!({ "bucket_id": "00000000-0000-0000-0000-000000000001" }))
         } else if method == Method::PATCH {
             Some(json!({ "name": "n" }))
         } else {

@@ -1425,3 +1425,60 @@ button:focus-visible {
     outline-offset: -3px;
   }
 }
+
+/* Bucket management */
+.bucket-card {
+  display: grid;
+  gap: 0.55rem;
+}
+
+.bucket-depth-1 { margin-left: 0; }
+.bucket-depth-2 { margin-left: 1.1rem; }
+.bucket-depth-3 { margin-left: 2.2rem; }
+.bucket-depth-4 { margin-left: 3.3rem; }
+.bucket-depth-5 { margin-left: 4.4rem; }
+.bucket-depth-6 { margin-left: 5.5rem; }
+.bucket-depth-7 { margin-left: 6.6rem; }
+.bucket-depth-8 { margin-left: 7.7rem; }
+
+.bucket-roles {
+  border-top: 1px solid var(--border);
+  padding-top: 0.55rem;
+  display: grid;
+  gap: 0.4rem;
+}
+
+.bucket-roles h4 {
+  margin: 0;
+}
+
+.bucket-role-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+}
+
+.bucket-role-form,
+.bucket-edit-form {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 0.5rem;
+  align-items: end;
+}
+
+.bucket-edit-panel {
+  border-top: 1px solid var(--border);
+  padding-top: 0.55rem;
+}
+
+@media (max-width: 720px) {
+  .bucket-depth-2 { margin-left: 0.35rem; }
+  .bucket-depth-3 { margin-left: 0.7rem; }
+  .bucket-depth-4 { margin-left: 1.05rem; }
+  .bucket-depth-5 { margin-left: 1.4rem; }
+  .bucket-depth-6 { margin-left: 1.75rem; }
+  .bucket-depth-7 { margin-left: 2.1rem; }
+  .bucket-depth-8 { margin-left: 2.45rem; }
+}

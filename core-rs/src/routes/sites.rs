@@ -215,10 +215,6 @@ pub async fn update_site(
         // devices. Clear everything transactionally; the revision bump above
         // also causes any in-flight sync for the old configuration to discard
         // its result.
-        sqlx::query("DELETE FROM device_group_access WHERE site_id = ?")
-            .bind(&id)
-            .execute(&mut *tx)
-            .await?;
         sqlx::query("DELETE FROM entities WHERE site_id = ?")
             .bind(&id)
             .execute(&mut *tx)
@@ -400,43 +396,6 @@ pub async fn list_devices(
         "limit": limit,
         "offset": offset,
         "devices": devices,
-    })))
-}
-
-#[derive(Deserialize)]
-pub struct DeviceGroupsRequest {
-    pub group_ids: Vec<String>,
-}
-
-pub async fn get_device_groups(
-    State(state): State<AppState>,
-    _admin: AdminUser,
-    Path((site_id, device_id)): Path<(String, String)>,
-) -> Result<Json<serde_json::Value>, AppError> {
-    let group_ids = visibility::list_device_groups(&state, &site_id, &device_id)
-        .await?
-        .ok_or_else(|| AppError::NotFound("device not found".to_string()))?;
-    Ok(Json(serde_json::json!({
-        "site_id": site_id,
-        "device_id": device_id,
-        "group_ids": group_ids,
-    })))
-}
-
-pub async fn put_device_groups(
-    State(state): State<AppState>,
-    admin: AdminUser,
-    Path((site_id, device_id)): Path<(String, String)>,
-    Json(req): Json<DeviceGroupsRequest>,
-) -> Result<Json<serde_json::Value>, AppError> {
-    let group_ids =
-        visibility::set_device_groups(&state, &admin.0, &site_id, &device_id, &req.group_ids)
-            .await?
-            .ok_or_else(|| AppError::NotFound("device not found".to_string()))?;
-    Ok(Json(serde_json::json!({
-        "site_id": site_id,
-        "device_id": device_id,
-        "group_ids": group_ids,
     })))
 }
 

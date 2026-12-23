@@ -1,5 +1,6 @@
-//! Agentless read-only Home Assistant connector: REST config/states plus
-//! WebSocket registry reads. Never calls HA services, never sends writes.
+//! Home Assistant connector: read-only REST config/states plus WebSocket
+//! registry reads for sync. The allowlisted dashboard action path is the only
+//! place that calls HA services; sync never sends writes.
 //! Source-available, All Rights Reserved (see LICENSE).
 
 use std::collections::HashMap;
@@ -469,6 +470,93 @@ pub async fn fetch_inventory(
         devices,
         entities,
     })
+}
+
+/// Normalise a site URL to a base ending in a slash without query/fragment.
+fn normalize_base_url(raw: &str) -> Result<Url, String> {
+    let mut url = Url::parse(raw).map_err(|_| "invalid site URL".to_string())?;
+    url.set_query(None);
+    url.set_fragment(None);
+    if !url.path().ends_with('/') {
+        let path = format!("{}/", url.path().trim_end_matches('/'));
+        url.set_path(&path);
+    }
+    Ok(url)
+}
+
+/// Fetch the current state of one entity from Home Assistant. Used by the
+/// live dashboard snapshot (after permission filtering) and for read-back
+/// after a restricted service call. Response bodies are tightly capped.
+pub async fn fetch_state(
+    client: &Client,
+    base_url: &str,
+    token: &str,
+    entity_id: &str,
+) -> Result<Value, String> {
+    let base = normalize_base_url(base_url)?;
+    let url = base
+        .join(&format!("api/states/{entity_id}"))
+        .map_err(|_| "invalid site URL".to_string())?;
+    let response = client
+        .get(url)
+        .bearer_auth(token)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .map_err(|err| {
+            format!(
+                "Home Assistant state request failed: {}",
+                safe_reqwest_error(&err)
+            )
+        })?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!(
+            "Home Assistant returned HTTP {} for entity state",
+            status.as_u16()
+        ));
+    }
+    let body = read_capped(response, 256 * 1024).await?;
+    serde_json::from_slice(&body)
+        .map_err(|_| "invalid JSON from Home Assistant for entity state".to_string())
+}
+
+/// Call one allowlisted Home Assistant service for a single entity. The caller
+/// must validate domain/service/entity and authorization first. Redirects are
+/// disabled and the bearer token is never included in errors.
+pub async fn call_service(
+    client: &Client,
+    base_url: &str,
+    token: &str,
+    domain: &str,
+    service: &str,
+    entity_id: &str,
+) -> Result<(), String> {
+    let base = normalize_base_url(base_url)?;
+    let url = base
+        .join(&format!("api/services/{domain}/{service}"))
+        .map_err(|_| "invalid site URL".to_string())?;
+    let response = client
+        .post(url)
+        .bearer_auth(token)
+        .json(&json!({ "entity_id": entity_id }))
+        .send()
+        .await
+        .map_err(|err| {
+            format!(
+                "Home Assistant service call failed: {}",
+                safe_reqwest_error(&err)
+            )
+        })?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!(
+            "Home Assistant returned HTTP {} for service call",
+            status.as_u16()
+        ));
+    }
+    let _ = read_capped(response, 256 * 1024).await?;
+    Ok(())
 }
 
 #[cfg(test)]

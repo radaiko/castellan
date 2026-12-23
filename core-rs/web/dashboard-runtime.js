@@ -1,0 +1,300 @@
+/* Castellan trusted dashboard runtime. Source-available, All Rights Reserved (see LICENSE). */
+(function () {
+  "use strict";
+
+  var config = window.__CASTELLAN_LIVE__ || {};
+  var channel = "";
+  var prefix = "#castellan-channel=";
+  try {
+    var hash = String(window.location.hash || "");
+    if (hash.indexOf(prefix) === 0) {
+      channel = hash.slice(prefix.length);
+    }
+  } catch (err) {
+    channel = "";
+  }
+  if (!/^[A-Za-z0-9_-]{16,80}$/.test(channel)) {
+    channel = "";
+  }
+  var ACTIONS = Object.create(null);
+  ACTIONS.toggle = true;
+  ACTIONS.turn_on = true;
+  ACTIONS.turn_off = true;
+  var ENTITY_RE = /^[a-z_][a-z0-9_]*\.[a-z0-9_]+$/;
+  var REQUEST_RE = /^[A-Za-z0-9_-]{8,80}$/;
+  var pending = Object.create(null);
+  var entities = sanitizeEntities(config.entities);
+  // Live updates and action requests travel only over this dedicated
+  // MessagePort. The port is transferred once, in a hello message carrying the
+  // per-load secret channel from the iframe fragment. An attacker document
+  // loaded later in the same frame has a new Window and never receives that
+  // port, and parent -> frame window messages are never trusted or used.
+  var port = null;
+
+  function sanitizeEntities(raw) {
+    var out = {};
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      return out;
+    }
+    var keys = Object.keys(raw);
+    for (var i = 0; i < keys.length; i += 1) {
+      var key = keys[i];
+      if (!ENTITY_RE.test(key)) {
+        continue;
+      }
+      var info = raw[key];
+      if (!info || typeof info !== "object" || Array.isArray(info)) {
+        continue;
+      }
+      out[key] = info;
+    }
+    return out;
+  }
+
+  function formatValue(value) {
+    if (value === null || value === undefined) {
+      return "";
+    }
+    if (typeof value === "object") {
+      try {
+        return JSON.stringify(value);
+      } catch (err) {
+        return "";
+      }
+    }
+    return String(value);
+  }
+
+  function getField(info, path) {
+    if (!info) {
+      return "";
+    }
+    var field = path || "state";
+    if (field === "state") {
+      return formatValue(info.state);
+    }
+    if (field === "friendly_name" || field === "attributes.friendly_name") {
+      return formatValue(info.friendly_name);
+    }
+    if (field === "last_updated") {
+      return formatValue(info.last_updated);
+    }
+    if (field.indexOf("attributes.") === 0) {
+      var key = field.slice("attributes.".length);
+      var attrs = info.attributes && typeof info.attributes === "object" ? info.attributes : {};
+      if (Object.prototype.hasOwnProperty.call(attrs, key)) {
+        return formatValue(attrs[key]);
+      }
+    }
+    return "";
+  }
+
+  function setMessage(entityId, message) {
+    var nodes = document.querySelectorAll("[data-castellan-message-for]");
+    for (var i = 0; i < nodes.length; i += 1) {
+      if (nodes[i].getAttribute("data-castellan-message-for") === entityId) {
+        nodes[i].textContent = message;
+      }
+    }
+  }
+
+  function apply() {
+    var nodes = document.querySelectorAll("[data-castellan-entity]");
+    for (var i = 0; i < nodes.length; i += 1) {
+      var node = nodes[i];
+      var entityId = String(node.getAttribute("data-castellan-entity") || "");
+      var info = entities[entityId];
+      var isAction = node.hasAttribute("data-castellan-action");
+      if (isAction) {
+        var allowed = !!(info && info.can_control);
+        var action = String(node.getAttribute("data-castellan-action") || "");
+        if (!ACTIONS[action]) {
+          allowed = false;
+        }
+        if ("disabled" in node) {
+          node.disabled = !allowed;
+        }
+        node.setAttribute("aria-disabled", allowed ? "false" : "true");
+        if (!allowed) {
+          node.setAttribute("title", "Your role does not allow controlling this entity.");
+        } else if (node.getAttribute("title") === "Your role does not allow controlling this entity.") {
+          node.removeAttribute("title");
+        }
+        continue;
+      }
+      var field = String(node.getAttribute("data-castellan-field") || "state");
+      var text = info ? getField(info, field) : "Unavailable";
+      if (node.textContent !== text) {
+        node.textContent = text;
+      }
+    }
+  }
+
+  function makeRequestId() {
+    var bytes = new Uint8Array(16);
+    if (window.crypto && typeof window.crypto.getRandomValues === "function") {
+      window.crypto.getRandomValues(bytes);
+    } else {
+      for (var i = 0; i < bytes.length; i += 1) {
+        bytes[i] = Math.floor(Math.random() * 256);
+      }
+    }
+    var out = "";
+    for (var j = 0; j < bytes.length; j += 1) {
+      var hex = bytes[j].toString(16);
+      out += hex.length < 2 ? "0" + hex : hex;
+    }
+    return out;
+  }
+
+  function clearPending(requestId) {
+    var entry = pending[requestId];
+    if (!entry) {
+      return null;
+    }
+    delete pending[requestId];
+    if (entry.node) {
+      entry.node.removeAttribute("aria-busy");
+    }
+    return entry;
+  }
+
+  function mergeEntity(entityId, data) {
+    var current = entities[entityId] && typeof entities[entityId] === "object" ? entities[entityId] : {};
+    var next = {
+      state: current.state,
+      attributes: current.attributes && typeof current.attributes === "object" ? current.attributes : {},
+      friendly_name: current.friendly_name,
+      last_updated: current.last_updated,
+      can_control: !!current.can_control,
+      live: !!current.live
+    };
+    if (data.state !== undefined) {
+      next.state = data.state;
+    }
+    if (data.attributes && typeof data.attributes === "object" && !Array.isArray(data.attributes)) {
+      next.attributes = data.attributes;
+    }
+    if (typeof data.can_control === "boolean") {
+      next.can_control = data.can_control;
+    }
+    if (data.read_back === true) {
+      next.live = true;
+    }
+    entities[entityId] = next;
+    return next;
+  }
+
+  function onPortMessage(data) {
+    if (!data || typeof data !== "object") {
+      return;
+    }
+    if (data.type === "castellan:update") {
+      if (!data.entities || typeof data.entities !== "object" || Array.isArray(data.entities)) {
+        return;
+      }
+      entities = sanitizeEntities(data.entities);
+      apply();
+      return;
+    }
+    if (data.type === "castellan:action-result") {
+      var requestId = typeof data.request_id === "string" ? data.request_id : "";
+      var entry = REQUEST_RE.test(requestId) ? clearPending(requestId) : null;
+      var entityId = typeof data.entity_id === "string" ? data.entity_id : "";
+      if (!ENTITY_RE.test(entityId)) {
+        return;
+      }
+      if (entry && entry.entityId !== entityId) {
+        return;
+      }
+      if (data.ok === true) {
+        var next = mergeEntity(entityId, data);
+        apply();
+        var finalMessage = typeof data.message === "string" && data.message
+          ? data.message
+          : "Observed state: " + formatValue(next.state);
+        setMessage(entityId, finalMessage);
+      } else {
+        var message = typeof data.message === "string" && data.message
+          ? data.message
+          : "Action failed.";
+        setMessage(entityId, message);
+      }
+    }
+  }
+
+  function connect() {
+    if (!channel || !window.parent || window.parent === window) {
+      return;
+    }
+    if (typeof MessageChannel !== "function") {
+      return;
+    }
+    var mc;
+    try {
+      mc = new MessageChannel();
+    } catch (err) {
+      return;
+    }
+    port = mc.port2;
+    port.onmessage = function (event) {
+      onPortMessage(event.data);
+    };
+    if (typeof port.start === "function") {
+      port.start();
+    }
+    try {
+      window.parent.postMessage({ type: "castellan:hello", channel: channel }, "*", [mc.port1]);
+    } catch (err) {
+      port = null;
+    }
+  }
+
+  document.addEventListener("click", function (event) {
+    var target = event.target;
+    while (target && target.nodeType === 1 && !target.hasAttribute("data-castellan-action")) {
+      target = target.parentNode;
+    }
+    if (!target || target.nodeType !== 1 || !target.hasAttribute("data-castellan-action")) {
+      return;
+    }
+    event.preventDefault();
+    var entityId = String(target.getAttribute("data-castellan-entity") || "");
+    var action = String(target.getAttribute("data-castellan-action") || "");
+    var info = entities[entityId];
+    if (!info || !info.can_control || !ACTIONS[action]) {
+      setMessage(entityId, "Your role does not allow controlling this entity.");
+      return;
+    }
+    if (!port) {
+      setMessage(entityId, "This dashboard is not connected to Castellan.");
+      return;
+    }
+    if (target.getAttribute("aria-busy") === "true") {
+      return;
+    }
+    var requestId = makeRequestId();
+    target.setAttribute("aria-busy", "true");
+    pending[requestId] = { node: target, entityId: entityId };
+    setMessage(entityId, "Sending action...");
+    try {
+      port.postMessage({
+        type: "castellan:action",
+        request_id: requestId,
+        entity_id: entityId,
+        action: action
+      });
+    } catch (err) {
+      clearPending(requestId);
+      setMessage(entityId, "Could not send action.");
+    }
+  });
+
+  connect();
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", apply);
+  } else {
+    apply();
+  }
+})();
