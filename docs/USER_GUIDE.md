@@ -114,6 +114,12 @@ system light/dark preference.
 4. Save. Castellan immediately starts a read-only sync and shows the HA
    version, entity/device/area/floor counts and available inspection data.
 
+Each connection card offers admin actions: **Sync now**, **Edit connection**
+(change name or URL; changing the URL clears cached inventory and device bucket
+assignments and marks the next sync pending), **Replace token**, and **Hold to
+delete** (removes the connection with its cached inventory, status and bucket
+assignments).
+
 ### Token handling
 
 Tokens entered in the UI are encrypted with AES-256-GCM before being stored in
