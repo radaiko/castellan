@@ -173,6 +173,11 @@ where they have a direct role.
    devices are hidden and cannot be assigned, and a returning absent device is
    reset to **Unassigned** before it becomes visible again, so assign it
    explicitly after it returns. Moving a device changes visibility immediately.
+   To find a device in a large inventory, use the search box (device name/ID,
+   manufacturer, model, area, floor or entity name) and the Area, Floor and
+   Bucket filters; combinations are applied server-side within your visible
+   devices, the result count is shown above the list, and **Clear filters**
+   restores the full list.
 5. If a group is already shared with dashboards, expanding its membership
    requires a dashboard-disclosure acknowledgement because dashboard HTML can
    contain copied data.

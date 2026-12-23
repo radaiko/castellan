@@ -177,11 +177,15 @@ fn tools_definition() -> Value {
         },
         {
             "name": "list_devices",
-            "description": "List devices visible to the token owner for a site (requires read:inventory).",
+            "description": "List devices visible to the token owner for a site (requires read:inventory). Optional filters: q searches device name, ID, manufacturer, model, area, floor and entity names; area_id, floor_id and bucket_id narrow results.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "site_id": { "type": "string" },
+                    "q": { "type": "string" },
+                    "area_id": { "type": "string" },
+                    "floor_id": { "type": "string" },
+                    "bucket_id": { "type": "string" },
                     "limit": { "type": "integer" },
                     "offset": { "type": "integer" }
                 },
@@ -323,20 +327,31 @@ async fn call_tool(
         "list_devices" => {
             require_scope(auth, SCOPE_READ_INVENTORY)?;
             let site_id = required_string(args, "site_id")?;
+            let q = optional_string(args, "q")?;
+            let area_id = optional_string(args, "area_id")?;
+            let floor_id = optional_string(args, "floor_id")?;
+            let bucket_id = optional_string(args, "bucket_id")?;
             let limit = optional_i64(args, "limit")?;
             let offset = optional_i64(args, "offset")?;
-            let (limit, offset) =
-                visibility::validate_page(limit, offset).map_err(app_error_message)?;
+            let filters = visibility::validate_device_filters(
+                q.as_deref(),
+                area_id.as_deref(),
+                floor_id.as_deref(),
+                bucket_id.as_deref(),
+                limit,
+                offset,
+            )
+            .map_err(app_error_message)?;
             let (total, devices) =
-                visibility::list_visible_devices_page(state, &site_id, &auth.user, limit, offset)
+                visibility::list_visible_devices_page(state, &site_id, &auth.user, &filters)
                     .await
                     .map_err(app_error_message)?
                     .ok_or_else(|| "site not found".to_string())?;
             Ok(tool_success(json!({
                 "site_id": site_id,
                 "total": total,
-                "limit": limit,
-                "offset": offset,
+                "limit": filters.limit,
+                "offset": filters.offset,
                 "devices": devices,
             })))
         }

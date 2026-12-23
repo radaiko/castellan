@@ -468,22 +468,39 @@ pub async fn list_areas(
     ))
 }
 
+#[derive(Deserialize)]
+pub struct DeviceParams {
+    pub q: Option<String>,
+    pub area_id: Option<String>,
+    pub floor_id: Option<String>,
+    pub bucket_id: Option<String>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
 pub async fn list_devices(
     State(state): State<AppState>,
     current: CurrentUser,
     Path(id): Path<String>,
-    Query(params): Query<PageParams>,
+    Query(params): Query<DeviceParams>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let (limit, offset) = visibility::validate_page(params.limit, params.offset)?;
+    let filters = visibility::validate_device_filters(
+        params.q.as_deref(),
+        params.area_id.as_deref(),
+        params.floor_id.as_deref(),
+        params.bucket_id.as_deref(),
+        params.limit,
+        params.offset,
+    )?;
     let (total, devices) =
-        visibility::list_visible_devices_page(&state, &id, &current.user, limit, offset)
+        visibility::list_visible_devices_page(&state, &id, &current.user, &filters)
             .await?
             .ok_or_else(|| AppError::NotFound("site not found".to_string()))?;
     Ok(Json(serde_json::json!({
         "site_id": id,
         "total": total,
-        "limit": limit,
-        "offset": offset,
+        "limit": filters.limit,
+        "offset": filters.offset,
         "devices": devices,
     })))
 }
