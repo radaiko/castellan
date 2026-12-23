@@ -1,0 +1,330 @@
+//! Built-in web UI static assets, security headers and embedded script checks.
+//! Source-available, All Rights Reserved (see LICENSE).
+
+use axum::body::Body;
+use axum::http::header::{self, HeaderMap};
+use axum::http::{Method, Request, StatusCode};
+use axum::Router;
+use castellan_core::{config::Config, db, routes, state::AppState};
+use http_body_util::BodyExt;
+use serde_json::Value;
+use tower::ServiceExt;
+
+const EXPECTED_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'";
+
+struct Harness {
+    app: Router,
+    _dir: tempfile::TempDir,
+}
+
+async fn harness() -> Harness {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = Config::for_tests(dir.path().join("castellan-web.db"));
+    let pool = db::connect(&config.db_path).await.expect("db connect");
+    let app = routes::router(AppState::new(pool, config));
+    Harness { app, _dir: dir }
+}
+
+async fn get_raw(app: &Router, path: &str, host: Option<&str>) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let mut builder = Request::builder().method(Method::GET).uri(path);
+    if let Some(host) = host {
+        builder = builder.header(header::HOST, host);
+    }
+    let request = builder.body(Body::empty()).expect("request");
+    let response = app.clone().oneshot(request).await.expect("response");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body")
+        .to_bytes()
+        .to_vec();
+    (status, headers, bytes)
+}
+
+async fn get_json(
+    app: &Router,
+    method: Method,
+    path: &str,
+    cookie: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, HeaderMap, Value) {
+    let mut builder = Request::builder().method(method).uri(path);
+    if let Some(token) = cookie {
+        builder = builder.header(header::COOKIE, format!("__Host-castellan_session={token}"));
+    }
+    let request = match body {
+        Some(value) => builder
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(value.to_string()))
+            .expect("request"),
+        None => builder.body(Body::empty()).expect("request"),
+    };
+    let response = app.clone().oneshot(request).await.expect("response");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body")
+        .to_bytes();
+    let value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).to_string()))
+    };
+    (status, headers, value)
+}
+
+fn assert_hardened_headers(headers: &HeaderMap) {
+    assert_eq!(
+        headers
+            .get(header::CONTENT_SECURITY_POLICY)
+            .expect("CSP")
+            .to_str()
+            .unwrap(),
+        EXPECTED_CSP
+    );
+    assert_eq!(
+        headers
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .expect("nosniff")
+            .to_str()
+            .unwrap(),
+        "nosniff"
+    );
+    assert_eq!(
+        headers
+            .get(header::CACHE_CONTROL)
+            .expect("cache-control")
+            .to_str()
+            .unwrap(),
+        "no-store"
+    );
+    assert_eq!(
+        headers
+            .get(header::X_FRAME_OPTIONS)
+            .expect("frame options")
+            .to_str()
+            .unwrap(),
+        "DENY"
+    );
+    assert_eq!(
+        headers
+            .get(header::REFERRER_POLICY)
+            .expect("referrer policy")
+            .to_str()
+            .unwrap(),
+        "no-referrer"
+    );
+}
+
+#[tokio::test]
+async fn static_routes_serve_embedded_assets_with_strict_headers() {
+    let h = harness().await;
+    let cases = [
+        (
+            "/",
+            "text/html; charset=utf-8",
+            include_str!("../web/index.html"),
+        ),
+        (
+            "/app.css",
+            "text/css; charset=utf-8",
+            include_str!("../web/app.css"),
+        ),
+        (
+            "/app.js",
+            "text/javascript; charset=utf-8",
+            include_str!("../web/app.js"),
+        ),
+    ];
+    for (path, content_type, expected_body) in cases {
+        let (status, headers, bytes) = get_raw(&h.app, path, None).await;
+        assert_eq!(status, StatusCode::OK, "GET {path}");
+        assert_eq!(
+            headers
+                .get(header::CONTENT_TYPE)
+                .expect("content-type")
+                .to_str()
+                .unwrap(),
+            content_type,
+            "content type for {path}"
+        );
+        assert_hardened_headers(&headers);
+        assert_eq!(
+            String::from_utf8(bytes).expect("utf8 body"),
+            expected_body,
+            "embedded body for {path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn static_routes_respect_host_allowlist() {
+    let h = harness().await;
+    let (status, headers, bytes) = get_raw(&h.app, "/", Some("attacker.example")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_hardened_headers_no_csp(&headers);
+    let body: Value = serde_json::from_slice(&bytes).expect("json error envelope");
+    assert_eq!(body["error"], "forbidden");
+    assert!(body["message"].is_string());
+}
+
+fn assert_hardened_headers_no_csp(headers: &HeaderMap) {
+    assert_eq!(
+        headers
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .expect("nosniff")
+            .to_str()
+            .unwrap(),
+        "nosniff"
+    );
+    assert_eq!(
+        headers
+            .get(header::CACHE_CONTROL)
+            .expect("cache-control")
+            .to_str()
+            .unwrap(),
+        "no-store"
+    );
+    assert_eq!(
+        headers
+            .get(header::X_FRAME_OPTIONS)
+            .expect("frame options")
+            .to_str()
+            .unwrap(),
+        "DENY"
+    );
+}
+
+#[test]
+fn embedded_ui_has_no_inline_script_or_unsafe_rendering() {
+    let html = include_str!("../web/index.html");
+    let css = include_str!("../web/app.css");
+    let js = include_str!("../web/app.js");
+
+    assert!(html.contains("<script src=\"/app.js\" defer></script>"));
+    assert!(html.contains("<link rel=\"stylesheet\" href=\"/app.css\">"));
+    assert!(html.contains("acknowledge"));
+    assert!(html.contains("Dashboard HTML (static; scripts are disabled)"));
+    assert!(html.contains("never automatic"));
+    assert!(html.contains("shown only once"));
+    assert!(!html.contains("<style"));
+    assert!(!html.contains(" style="));
+    assert!(!html.contains("javascript:"));
+    assert!(!html.contains("http://"));
+    assert!(!html.contains("https://"));
+    for attr in [
+        "onclick=",
+        "onload=",
+        "onerror=",
+        "onchange=",
+        "onsubmit=",
+        "oninput=",
+    ] {
+        assert!(
+            !html.contains(attr),
+            "inline handler {attr} must not appear"
+        );
+    }
+    let script_open_count = html.matches("<script").count();
+    assert_eq!(
+        script_open_count, 1,
+        "only the external app script is allowed"
+    );
+    assert!(!html.contains("<script>"));
+
+    assert!(!css.contains("@import"));
+    assert!(!css.contains("url("));
+    assert!(!css.contains("http://"));
+    assert!(!css.contains("https://"));
+
+    for forbidden in [
+        "innerHTML",
+        "outerHTML",
+        "insertAdjacentHTML",
+        "document.write",
+        "document.writeln",
+        "eval(",
+        "new Function",
+        "localStorage",
+        "sessionStorage",
+        "console.",
+        "javascript:",
+        "dangerouslySetInnerHTML",
+        "<script",
+        "<div",
+        "<iframe",
+    ] {
+        assert!(
+            !js.contains(forbidden),
+            "app.js must not contain unsafe token: {forbidden}"
+        );
+    }
+    assert!(!js.contains("`"), "app.js avoids HTML template literals");
+    assert!(js.contains("createElement"));
+    assert!(js.contains("textContent"));
+    assert!(js.contains("appendChild"));
+    assert!(js.contains("acknowledge_data_disclosure"));
+    assert!(js.contains("navigator.clipboard"));
+    assert!(js.contains("/api/v1/auth/login"));
+    assert!(js.contains("/api/v1/auth/me"));
+    assert!(js.contains("/api/v1/auth/logout"));
+    assert!(js.contains("/api/v1/auth/password"));
+    assert!(js.contains("/api/v1/dashboards"));
+    assert!(js.contains("/api/v1/sites"));
+    assert!(js.contains("/api/v1/groups"));
+    assert!(js.contains("/api/v1/users"));
+    assert!(js.contains("/api/v1/api-tokens"));
+    assert!(js.contains("read:inventory"));
+    assert!(js.contains("write:dashboards"));
+    assert!(js.contains("errorValue.message"));
+    assert!(js.contains("confirm("));
+    assert!(js.contains("encodeURIComponent"));
+}
+
+#[tokio::test]
+async fn ui_error_envelopes_and_auth_contracts_are_safe_to_parse() {
+    let h = harness().await;
+    let (status, headers, body) =
+        get_json(&h.app, Method::GET, "/api/v1/auth/me", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_hardened_headers_no_csp(&headers);
+    assert_eq!(body["error"]["code"], "unauthorized");
+    assert!(body["error"]["message"].is_string());
+
+    let (status, _, body) = get_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        Some(serde_json::json!({ "username": "owner", "password": "wrong password value" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"]["code"], "unauthorized");
+    assert_eq!(body["error"]["message"], "invalid username or password");
+
+    let (status, _, body) = get_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/dashboards",
+        None,
+        Some(serde_json::json!({
+            "site_id": "missing",
+            "name": "x",
+            "html": "<p>x</p>",
+            "group_ids": ["missing"],
+            "acknowledge_data_disclosure": false
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"]["code"], "unauthorized");
+    assert!(body["error"]["message"].is_string());
+}

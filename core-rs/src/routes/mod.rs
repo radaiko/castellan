@@ -7,6 +7,7 @@ pub mod groups;
 pub mod mcp;
 pub mod sites;
 pub mod users;
+pub mod web;
 
 use axum::extract::{Request, State};
 use axum::http::header::{self, HeaderValue};
@@ -133,6 +134,9 @@ async fn security_headers(State(state): State<AppState>, req: Request, next: Nex
 
 pub fn router(state: AppState) -> Router {
     Router::new()
+        .route("/", get(web::index))
+        .route("/app.css", get(web::app_css))
+        .route("/app.js", get(web::app_js))
         .route("/healthz", get(healthz))
         .route("/api/v1/auth/login", post(auth::login))
         .route("/api/v1/auth/logout", post(auth::logout))

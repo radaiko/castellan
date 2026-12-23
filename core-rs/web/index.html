@@ -1,0 +1,311 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Castellan</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <div id="notification" class="notification" role="status" aria-live="polite" hidden></div>
+
+  <main id="login-view" class="login-view">
+    <section class="login-card" aria-labelledby="login-heading">
+      <h1 id="login-heading">Castellan</h1>
+      <p class="subtitle">Sign in to the Castellan administration console.</p>
+      <form id="login-form">
+        <div class="field">
+          <label for="login-username">Username</label>
+          <input id="login-username" name="username" type="text" autocomplete="username" maxlength="128" required>
+        </div>
+        <div class="field">
+          <label for="login-password">Password</label>
+          <input id="login-password" name="password" type="password" autocomplete="current-password" maxlength="1024" required>
+        </div>
+        <div class="actions">
+          <button id="login-submit" type="submit" class="btn primary">Sign in</button>
+        </div>
+      </form>
+      <p class="muted">Accounts are created by an administrator. Sessions use a secure server-side cookie.</p>
+    </section>
+  </main>
+
+  <header id="app-header" class="app-header" hidden>
+    <div class="header-top">
+      <span class="brand">Castellan</span>
+      <div class="session-info">
+        <span id="user-label" class="user-label"></span>
+        <span id="user-role" class="badge"></span>
+        <button id="logout-btn" type="button" class="btn">Sign out</button>
+      </div>
+    </div>
+    <nav class="tabs" aria-label="Sections">
+      <button type="button" class="nav-tab is-active" data-tab="dashboards" aria-controls="section-dashboards">Dashboards</button>
+      <button type="button" class="nav-tab" data-tab="sites" aria-controls="section-sites">Sites &amp; Devices</button>
+      <button type="button" class="nav-tab admin-only" data-tab="users" aria-controls="section-users" hidden>Users &amp; Groups</button>
+      <button type="button" class="nav-tab admin-only" data-tab="tokens" aria-controls="section-tokens" hidden>API Tokens</button>
+      <button type="button" class="nav-tab" data-tab="account" aria-controls="section-account">Account</button>
+    </nav>
+  </header>
+
+  <main id="app-main" class="app-main" hidden>
+    <section id="section-dashboards" class="panel" aria-labelledby="dashboards-heading">
+      <h2 id="dashboards-heading">Dashboards</h2>
+      <p class="muted">Dashboards are static admin-authored HTML documents. They can contain copied privileged data; share only deliberately. No live Home Assistant data or built-in AI model is included.</p>
+
+      <div id="dashboards-list" class="list-container"></div>
+      <div id="dashboards-pager" class="pager"></div>
+
+      <div id="dashboard-viewer" class="viewer" hidden>
+        <div class="viewer-head">
+          <div>
+            <h3 id="viewer-title">Dashboard</h3>
+            <p id="viewer-meta" class="meta"></p>
+          </div>
+          <button id="close-viewer-btn" type="button" class="btn">Close</button>
+        </div>
+        <p class="hint">Rendered in a same-origin sandboxed iframe: scripts are disabled by the server CSP.</p>
+        <iframe id="dashboard-frame" class="dashboard-frame" title="Sandboxed dashboard content" sandbox="" referrerpolicy="no-referrer"></iframe>
+      </div>
+
+      <div id="dashboard-admin" class="panel-block admin-only" hidden>
+        <h3 id="dashboard-form-title">Create dashboard</h3>
+        <form id="dashboard-form">
+          <input type="hidden" id="dashboard-id" value="">
+          <div class="form-grid">
+            <div class="field">
+              <label for="dashboard-site">Site</label>
+              <select id="dashboard-site" required></select>
+            </div>
+            <div class="field">
+              <label for="dashboard-name">Name</label>
+              <input id="dashboard-name" type="text" maxlength="80" required>
+            </div>
+            <div class="field">
+              <label for="dashboard-slug">Slug (optional)</label>
+              <input id="dashboard-slug" type="text" maxlength="80" pattern="[a-z0-9-]+" aria-describedby="dashboard-slug-hint">
+              <p id="dashboard-slug-hint" class="hint">Lowercase letters, digits and hyphens only; 1-80 characters. Generated automatically if left blank on create.</p>
+            </div>
+          </div>
+          <div class="field">
+            <label for="dashboard-html">Dashboard HTML (static; scripts are disabled)</label>
+            <textarea id="dashboard-html" rows="12" spellcheck="false" required></textarea>
+          </div>
+          <fieldset class="group-picker">
+            <legend>Share with groups</legend>
+            <div id="dashboard-groups" class="checkbox-list"></div>
+            <p id="dashboard-disclosure" class="warning">Warning: dashboard HTML is static admin-authored content and can embed copied privileged Home Assistant data. Sharing it with any group gives every member of that group access to the entire HTML, independent of device permissions. Sharing must be deliberate and is never automatic.</p>
+            <label class="checkbox-label" for="dashboard-ack">
+              <input id="dashboard-ack" type="checkbox">
+              I acknowledge that sharing this dashboard HTML may disclose copied privileged data to the selected groups
+            </label>
+          </fieldset>
+          <div class="actions">
+            <button id="dashboard-submit" type="submit" class="btn primary">Create dashboard</button>
+            <button id="dashboard-cancel" type="button" class="btn" hidden>Cancel edit</button>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <section id="section-sites" class="panel" aria-labelledby="sites-heading" hidden>
+      <h2 id="sites-heading">Sites &amp; Devices</h2>
+      <p class="muted">Visible sites and the devices you are allowed to see. Non-admin users see only devices granted to one of their groups.</p>
+
+      <div id="sites-list" class="list-container"></div>
+      <div id="sites-pager" class="pager"></div>
+
+      <div id="site-admin" class="panel-block admin-only" hidden>
+        <h3>Add site</h3>
+        <p class="hint">Creating a site immediately starts a read-only sync. Only the environment-variable name is stored; never enter the token itself here.</p>
+        <form id="site-form">
+          <div class="form-grid">
+            <div class="field">
+              <label for="site-name">Site name</label>
+              <input id="site-name" type="text" maxlength="80" required>
+            </div>
+            <div class="field">
+              <label for="site-url">Home Assistant URL</label>
+              <input id="site-url" type="url" placeholder="URL of Home Assistant" required>
+            </div>
+            <div class="field">
+              <label for="site-token-env">Token environment variable name</label>
+              <input id="site-token-env" type="text" placeholder="HA_HOME_TOKEN" pattern="[A-Za-z_][A-Za-z0-9_]*" aria-describedby="site-token-env-hint" required>
+              <p id="site-token-env-hint" class="hint">Name of an allowlisted environment variable (for example HA_HOME_TOKEN), never the token itself.</p>
+            </div>
+          </div>
+          <div class="actions">
+            <button id="site-submit" type="submit" class="btn primary">Add site and sync</button>
+          </div>
+        </form>
+      </div>
+
+      <h3 id="devices-title">Devices</h3>
+      <p class="hint">Select a site above to list its visible devices. Administrators can assign device access to groups and read the stored grants back.</p>
+      <div id="devices-list" class="list-container"></div>
+      <div id="devices-pager" class="pager"></div>
+    </section>
+
+    <section id="section-users" class="panel" aria-labelledby="users-heading" hidden>
+      <h2 id="users-heading">Users &amp; Groups</h2>
+
+      <h3>Users</h3>
+      <div id="users-list" class="list-container"></div>
+      <div id="users-pager" class="pager"></div>
+
+      <div class="panel-block">
+        <h4>Create user</h4>
+        <form id="user-form">
+          <div class="form-grid">
+            <div class="field">
+              <label for="user-username">Username</label>
+              <input id="user-username" type="text" maxlength="32" autocomplete="off" required>
+              <p class="hint">3-32 characters: lowercase letters, digits, underscore, hyphen or dot; starts with a letter or digit.</p>
+            </div>
+            <div class="field">
+              <label for="user-display-name">Display name (optional)</label>
+              <input id="user-display-name" type="text" maxlength="100" autocomplete="off">
+            </div>
+            <div class="field">
+              <label for="user-password">Password</label>
+              <input id="user-password" type="password" maxlength="256" autocomplete="new-password" required>
+              <p class="hint">10-256 characters. Never logged or displayed after submission.</p>
+            </div>
+          </div>
+          <label class="checkbox-label" for="user-is-admin">
+            <input id="user-is-admin" type="checkbox">
+            Administrator (can manage users, groups, sites and dashboards)
+          </label>
+          <div class="actions">
+            <button id="user-submit" type="submit" class="btn primary">Create user</button>
+          </div>
+        </form>
+      </div>
+
+      <h3>Groups</h3>
+      <div id="groups-list" class="list-container"></div>
+      <div id="groups-pager" class="pager"></div>
+
+      <div class="panel-block">
+        <h4>Create group</h4>
+        <form id="group-form">
+          <div class="form-grid">
+            <div class="field">
+              <label for="group-name">Group name</label>
+              <input id="group-name" type="text" maxlength="80" required>
+            </div>
+            <div class="field">
+              <label for="group-description">Description (optional)</label>
+              <input id="group-description" type="text" maxlength="500">
+            </div>
+          </div>
+          <div class="actions">
+            <button id="group-submit" type="submit" class="btn primary">Create group</button>
+          </div>
+        </form>
+      </div>
+
+      <div id="group-members-panel" class="panel-block" hidden>
+        <h4 id="group-members-title">Group members</h4>
+        <div id="group-members-list" class="list-container"></div>
+
+        <form id="add-member-form">
+          <div class="field">
+            <label for="add-member-user">Add user to group</label>
+            <select id="add-member-user"></select>
+          </div>
+          <p class="warning">Warning: adding a member to a group that has shared dashboards exposes the entire dashboard HTML (which may contain copied privileged data) to that member, independent of device permissions. Adding members is deliberate and is never automatic.</p>
+          <label class="checkbox-label" for="add-member-ack">
+            <input id="add-member-ack" type="checkbox">
+            I acknowledge that adding this member may disclose shared dashboard HTML content
+          </label>
+          <div class="actions">
+            <button id="add-member-submit" type="submit" class="btn primary">Add member</button>
+            <button id="group-delete-btn" type="button" class="btn danger">Delete group</button>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <section id="section-tokens" class="panel" aria-labelledby="tokens-heading" hidden>
+      <h2 id="tokens-heading">API Tokens</h2>
+      <p class="muted">Scoped tokens for the REST API and MCP endpoint. Only metadata is listed; a token's plaintext is returned once at creation and never stored or shown again.</p>
+
+      <div id="token-reveal" class="token-reveal" role="region" aria-labelledby="token-reveal-heading" hidden>
+        <h3 id="token-reveal-heading">New API token</h3>
+        <p class="warning">This token is shown only once and will not be displayed again. Copy it now and store it securely. This page does not save it and clears it when you navigate, sign out or reload.</p>
+        <label for="new-token-field">API token (plaintext, shown once)</label>
+        <div class="token-row">
+          <input id="new-token-field" type="text" readonly autocomplete="off" spellcheck="false">
+          <button id="copy-token-btn" type="button" class="btn primary">Copy</button>
+          <button id="dismiss-token-btn" type="button" class="btn">Dismiss</button>
+        </div>
+        <p id="copy-status" class="hint" role="status" aria-live="polite"></p>
+      </div>
+
+      <div class="panel-block">
+        <h3>Create token</h3>
+        <form id="token-form">
+          <div class="form-grid">
+            <div class="field">
+              <label for="token-user">Token owner</label>
+              <select id="token-user" required></select>
+            </div>
+            <div class="field">
+              <label for="token-name">Token name</label>
+              <input id="token-name" type="text" maxlength="80" required>
+            </div>
+          </div>
+          <fieldset class="group-picker">
+            <legend>Scopes</legend>
+            <label class="checkbox-label" for="scope-read">
+              <input id="scope-read" type="checkbox" value="read:inventory" checked>
+              read:inventory (list sites, devices, entities, areas and dashboards)
+            </label>
+            <label class="checkbox-label" for="scope-write">
+              <input id="scope-write" type="checkbox" value="write:dashboards">
+              write:dashboards (create/update dashboards via MCP; requires an admin owner)
+            </label>
+          </fieldset>
+          <div class="actions">
+            <button id="token-submit" type="submit" class="btn primary">Create token</button>
+          </div>
+        </form>
+      </div>
+
+      <h3>Existing tokens</h3>
+      <div id="tokens-list" class="list-container"></div>
+      <div id="tokens-pager" class="pager"></div>
+    </section>
+
+    <section id="section-account" class="panel" aria-labelledby="account-heading" hidden>
+      <h2 id="account-heading">Account</h2>
+      <p class="signed-in">Signed in as <span id="account-user"></span>.</p>
+      <div class="panel-block">
+        <h3>Change password</h3>
+        <p class="hint">Changing your password revokes all other sessions and all of your API tokens. Your current session stays signed in.</p>
+        <form id="password-form">
+          <div class="field">
+            <label for="password-current">Current password</label>
+            <input id="password-current" type="password" autocomplete="current-password" maxlength="1024" required>
+          </div>
+          <div class="field">
+            <label for="password-new">New password</label>
+            <input id="password-new" type="password" autocomplete="new-password" maxlength="256" minlength="10" required>
+            <p class="hint">10-256 characters.</p>
+          </div>
+          <div class="field">
+            <label for="password-confirm">Confirm new password</label>
+            <input id="password-confirm" type="password" autocomplete="new-password" maxlength="256" minlength="10" required>
+          </div>
+          <div class="actions">
+            <button id="password-submit" type="submit" class="btn primary">Change password</button>
+          </div>
+        </form>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

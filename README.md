@@ -21,11 +21,13 @@ management (updates, backups, health).
 The Rust core (`core-rs/`) is the product and owns identity (users, groups,
 sessions, group-based device visibility, HTML dashboards, scoped API tokens and
 an MCP endpoint) plus the M0 site registry and read-only Home Assistant
-connector. The original Python M0 core (`core/castellan/`) is legacy reference
-code and is not developed further.
+connector. It also serves a minimal built-in admin/dashboard web UI from `/`
+(see **Built-in web UI** below). The original Python M0 core (`core/castellan/`)
+is legacy reference code and is not developed further.
 
 Not implemented yet (see `PLAN.md`): fine-grained RBAC policy engine,
-mirroring, fleet updates, Mode B proxy, mobile shells.
+mirroring, fleet updates, Mode B proxy, mobile shells, live data-bound
+dashboards (dashboard HTML is deliberately static).
 
 ## Quick start (dev)
 
@@ -49,11 +51,11 @@ curl -s -X POST localhost:8080/api/v1/sites/<site-id>/sync
 ```
 
 The commands in this quick start run the **legacy Python M0 reference core**.
-There is no product web UI/frontend in this repository: the Rust core serves no
-`/` route (`web/index.html` is a legacy Python-only page), so drive the product
-through its HTTP API, CLI (`castellan create-admin` / `serve`) and MCP endpoint
-instead. The legacy Python core and Rust core use different, incompatible
-schemas: do not point `CASTELLAN_DB` at the Python `castellan.db` (see below).
+The maintained Rust core serves the built-in web UI from `/` (see **Built-in
+web UI** below) as well as the HTTP API, CLI (`castellan create-admin` /
+`serve`) and MCP endpoint. The legacy Python core and Rust core use different,
+incompatible schemas: do not point `CASTELLAN_DB` at the Python `castellan.db`
+(see below).
 
 CLI alternative (same SQLite store):
 
@@ -332,8 +334,9 @@ implementation; the Python M0 core above is legacy reference code.
   half-applied migration). Back up and archive a Python DB separately; do not
   reuse it as the Rust database.
 - **Not in this slice yet**: fine-grained allow/deny RBAC policy engine, audit
-  log, TOTP/passkeys, OIDC, Postgres, live data-bound dashboards, web UI. The
-  Rust core intentionally has no root/UI route; there is no product frontend.
+  log, TOTP/passkeys, OIDC, Postgres, live data-bound dashboards. Dashboard
+  HTML remains static, and the built-in UI is a minimal vanilla-JS admin shell
+  with no framework, live HA data or built-in AI model (see Built-in web UI).
 - **Security hardening (post-review)**:
   - Per-username login throttle (10 failures / 15 min → HTTP 429 +
     `Retry-After`; unknown usernames tracked identically; success resets), same
@@ -345,7 +348,12 @@ implementation; the Python M0 core above is legacy reference code.
     `SameSite=Strict` and JSON-only bodies).
   - Security headers on every response (`Cache-Control: no-store`, `nosniff`,
     `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY` except dashboard
-    HTML's same-origin `SAMEORIGIN` + `frame-ancestors 'self'`); `/healthz`
+    HTML's same-origin `SAMEORIGIN` + `frame-ancestors 'self'`); the built-in
+    UI assets additionally send a strict self-only CSP (`default-src 'none';
+    script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src
+    'self'; frame-src 'self'; base-uri 'none'; form-action 'self';
+    frame-ancestors 'self'`) with `X-Frame-Options: DENY`, `nosniff`,
+    `Referrer-Policy: no-referrer` and `no-store`; `/healthz`
     reads real schema tables (`users`, `_sqlx_migrations`) from SQLite rather
     than `SELECT 1`, so a closed/detached/empty database fails readiness; it
     performs no write probe (does not prove filesystem writability) and
@@ -420,9 +428,9 @@ in-process throttle is per-username and per-instance.
 
 ```bash
 cd core-rs
-cargo test          # unit + HTTP integration tests (temp SQLite)
+cargo test --locked    # unit + HTTP integration tests (temp SQLite)
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
+cargo clippy --locked --all-targets -- -D warnings
 ```
 
 Compose (Docker Compose v2.24+ or Podman Compose with the optional `env_file`
@@ -468,10 +476,87 @@ Host header, and fails when SQLite is unreachable or lacks the expected schema.
 SQLite lives in the `/data` volume. (Podman's default OCI image format ignores
 `HEALTHCHECK`; pass `--format docker` to `podman build` if you want it.)
 
+## Built-in web UI (`core-rs/web/`)
+
+The Rust core serves a minimal, framework-free single-page admin/dashboard shell
+from three embedded static routes (compiled into the binary with `include_str!`;
+the Docker build already copies `core-rs/`, so no extra image step is needed):
+
+| Method | Path | Content |
+|---|---|---|
+| GET | `/` | `index.html` (`text/html; charset=utf-8`) |
+| GET | `/app.css` | `app.css` (`text/css; charset=utf-8`) |
+| GET | `/app.js` | `app.js` (`text/javascript; charset=utf-8`) |
+
+The UI is a hash/route-free shell with tab sections; it uses no build scripts,
+package manager, CDN, external fonts, inline scripts or inline styles. Every
+static asset response carries `Cache-Control: no-store`,
+`X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`,
+`X-Frame-Options: DENY` and the strict self-only CSP
+`default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'`.
+The shell constructs DOM exclusively with `createElement`/`textContent`
+(never HTML string injection or `eval`), and safely renders API error
+envelopes. Unauthenticated visitors see only the login form
+(`POST /api/v1/auth/login`); the current user comes from `GET
+/api/v1/auth/me`; `POST /api/v1/auth/logout` signs out. A 401 from any
+authenticated request returns to the login view; 403/404 and validation errors
+are shown as text. Admin-only navigation is hidden from non-admin users while
+the server still enforces every authorization check.
+
+What the UI supports:
+
+- **Dashboards** — list visible dashboards and view a selected dashboard in a
+  same-origin iframe pointing at `GET /api/v1/dashboards/{id}/html` (the server
+  CSP sandbox disables scripts and blocks network/form/frame access). Admins
+  can create/edit/delete metadata, HTML and group grants, choosing from visible
+  sites and all groups. Setting/changing groups or HTML on a shared dashboard
+  shows a clear warning that dashboard HTML can embed copied privileged data
+  and requires an explicit acknowledgement checkbox
+  (`acknowledge_data_disclosure`); sharing is never automatic. Backend errors
+  are displayed.
+- **Sites & Devices** — list visible sites (reduced `{id,name,ok}` for
+  non-admins), admin create-site form (name, URL, `token_env` name — never a
+  token), admin sync button, and selecting a site lists its visible devices.
+  Admins can edit device group grants (`GET/PUT
+  /api/v1/sites/{id}/devices/{device_id}/groups`) and the stored result is
+  read back after saving. Non-admins get a read-only filtered view.
+- **Users & Groups** (admin) — paginated users list, create user, activate/
+  deactivate, promote/demote admin, delete; groups list, create/delete group,
+  add/remove members with the required disclosure acknowledgement for groups
+  that have shared dashboards (read back after changes).
+- **API Tokens** (admin) — list metadata, create a token for a selected user
+  with `read:inventory` / `write:dashboards` scopes, revoke tokens. The
+  plaintext token is shown exactly once in a transient, labelled field with a
+  Copy button and a clear warning; it is never logged, stored in
+  `localStorage`/`sessionStorage`, or kept in JS state, and is cleared on
+  navigation, sign-out, reload or dismissal.
+- **Account** — self-service password change (`POST /api/v1/auth/password`),
+  which revokes other sessions and the user's API tokens.
+
+**Security scope**: the dashboard iframe is static HTML, not a live,
+permission-filtered view of Home Assistant: no live data channel and no AI
+model are built in. A dashboard can contain copied privileged data and is
+deliberately granted to groups by an admin; the sandbox CSP only disables
+scripts and network/embedding capabilities, not the content already present in
+the HTML. Dashboard authoring/sharing remains admin-only.
+
+**MCP setup**: use the UI **API Tokens** tab (or `POST /api/v1/api-tokens`) to
+create a token with `read:inventory` (and `write:dashboards` if the token owner
+is an admin), copy the plaintext token once, and configure your MCP client to
+call `POST /mcp` with `Authorization: Bearer <token>` and
+`Content-Type: application/json` (stateless streamable HTTP, JSON-RPC 2.0;
+`initialize`, `ping`, `tools/list`, `tools/call`). Revoke the token from the
+same tab when no longer needed; never commit tokens or place them in env files
+for Castellan (site HA tokens are referenced only by allowlisted `token_env`
+names).
+
 ## API (Rust core; plus the legacy Python M0 routes for sites)
 
 | Method | Path | Purpose |
 |---|---|---|
+| GET | `/` | built-in admin UI HTML (self-only CSP, `X-Frame-Options: DENY`) |
+| GET | `/app.css` | built-in admin UI stylesheet |
+| GET | `/app.js` | built-in admin UI script |
 | GET | `/healthz` | readiness: reads SQLite schema tables (no write probe, no version disclosure) |
 | GET | `/api/v1/sites` | paginated visible sites (`limit`/`offset`); non-admins get reduced `{id,name,ok}` |
 | POST | `/api/v1/sites` | add site `{name,url,token_env}` and sync it (admin) |
@@ -543,8 +628,9 @@ curl -s -X POST localhost:8080/mcp -H "authorization: Bearer $API_TOKEN" \
 
 ```
 core-rs/          Rust core: auth, users, groups, sites, read-only HA connector, deployment
+core-rs/web/      embedded built-in admin/dashboard UI (vanilla HTML/CSS/JS, no build step)
 core/castellan/   legacy Python M0 reference (not developed further; incompatible DB schema)
-web/              legacy Python-only minimal page; no Rust/product frontend exists
+web/              legacy Python-only minimal page (not served by the Rust core)
 PLAN.md           product/architecture plan
 ```
 
