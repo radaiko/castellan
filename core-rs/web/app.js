@@ -2368,6 +2368,17 @@
             }
           });
           actions.appendChild(syncButton);
+          const editPanel = make("div", { class: "bucket-edit-panel", hidden: true });
+          const editButton = makeButton("Edit connection", "btn", function () {
+            if (editPanel.hidden) {
+              renderSiteEditPanel(editPanel, site);
+              editPanel.hidden = false;
+            } else {
+              clearNode(editPanel);
+              editPanel.hidden = true;
+            }
+          });
+          actions.appendChild(editButton);
           const tokenPanel = make("div", { class: "bucket-edit-panel", hidden: true });
           const tokenButton = makeButton("Replace token", "btn", function () {
             if (tokenPanel.hidden) {
@@ -2379,7 +2390,11 @@
             }
           });
           actions.appendChild(tokenButton);
+          actions.appendChild(makeHoldButton("Hold to delete", "btn danger", function (button) {
+            return deleteSite(site, button);
+          }, { ariaLabel: "Hold to delete connection " + (site.name || "site"), holdingLabel: "Keep holding\u2026", busyLabel: "Deleting" }));
           li.appendChild(actions);
+          li.appendChild(editPanel);
           li.appendChild(tokenPanel);
         } else {
           li.appendChild(actions);
@@ -2390,6 +2405,103 @@
     }
     finishList("sites-list");
     renderPager("sites-pager", data, items.length, "sites", loadSites);
+  }
+
+  function renderSiteEditPanel(panel, site) {
+    clearNode(panel);
+    panel.hidden = false;
+    const suffix = String(site.id).replace(/[^a-zA-Z0-9_-]/g, "_");
+    const nameId = "site-edit-name-" + suffix;
+    const urlId = "site-edit-url-" + suffix;
+    const form = make("div", { class: "bucket-edit-form" });
+    const nameField = make("div", { class: "field" });
+    nameField.appendChild(make("label", { for: nameId }, "Connection name"));
+    const nameInput = make("input", { id: nameId, type: "text", maxlength: "80", value: site.name || "", required: true });
+    nameField.appendChild(nameInput);
+    form.appendChild(nameField);
+    const urlField = make("div", { class: "field" });
+    urlField.appendChild(make("label", { for: urlId }, "Home Assistant URL"));
+    const urlInput = make("input", { id: urlId, type: "url", value: site.url || "", required: true });
+    urlField.appendChild(urlInput);
+    urlField.appendChild(make("p", { class: "hint" }, "Changing the URL clears cached inventory and device bucket assignments and marks the next sync pending. Use Replace token to rotate the credential."));
+    form.appendChild(urlField);
+    panel.appendChild(form);
+    const actions = make("div", { class: "actions" });
+    const saveButton = makeButton("Save connection", "btn primary", async function () {
+      if (!beginBusy(saveButton, "Saving")) {
+        return;
+      }
+      try {
+        const name = nameInput.value.trim();
+        const url = urlInput.value.trim();
+        if (!name || !url) {
+          throw new Error("Enter a connection name and Home Assistant URL.");
+        }
+        await api("/api/v1/sites/" + encodeURIComponent(site.id), {
+          method: "PATCH",
+          body: { name: name, url: url }
+        });
+        const readBack = await api("/api/v1/sites/" + encodeURIComponent(site.id));
+        if (!readBack || readBack.name !== name || readBack.url !== url) {
+          throw new Error("Updated connection was not confirmed by server read-back.");
+        }
+        state.selectedSiteName = state.selectedSiteId === site.id ? name : state.selectedSiteName;
+        clearNode(panel);
+        panel.hidden = true;
+        notify("Connection updated and verified by read-back.", "success");
+        await loadSites();
+        if (state.selectedSiteId === site.id) {
+          await loadDevices(site.id);
+        }
+      } catch (err) {
+        endBusy(saveButton);
+        handleActionError(err);
+      }
+    });
+    actions.appendChild(saveButton);
+    actions.appendChild(makeButton("Cancel", "btn", function () {
+      clearNode(panel);
+      panel.hidden = true;
+    }));
+    panel.appendChild(actions);
+  }
+
+  async function deleteSite(site, button) {
+    const card = button ? button.closest(".card") : null;
+    try {
+      await api("/api/v1/sites/" + encodeURIComponent(site.id), { method: "DELETE" });
+      let gone = false;
+      try {
+        await api("/api/v1/sites/" + encodeURIComponent(site.id));
+      } catch (err) {
+        if (err && err.status === 404) {
+          gone = true;
+        } else {
+          throw err;
+        }
+      }
+      if (!gone) {
+        throw new Error("Deleted connection was still returned by server read-back.");
+      }
+      if (card) {
+        await collapseCard(card);
+      }
+      if (state.selectedSiteId === site.id) {
+        state.selectedSiteId = null;
+        state.selectedSiteName = "";
+        showListMessage("devices-list", "Select a site to view its devices.");
+        clearNode(byId("devices-pager"));
+      }
+      notify("Connection deleted and verified by read-back.", "success");
+      state.offsets.sites = 0;
+      await loadSites();
+    } catch (err) {
+      handleActionError(err);
+    } finally {
+      if (button) {
+        endBusy(button);
+      }
+    }
   }
 
   function renderSiteTokenEditor(panel, site) {
