@@ -511,27 +511,54 @@ authenticated request returns to the login view; a 403 re-reads
 `/api/v1/auth/me` so demoted users immediately lose stale admin controls (and
 are moved off admin tabs), while 404 and validation errors are shown as text.
 Admin-only navigation is hidden from non-admin users while the server still
-enforces every authorization check. List loads use request-generation guards
-to ignore out-of-order responses; paginated option loads fail visibly instead
+enforces every authorization check. Each list load (dashboards, sites, devices,
+users, groups, tokens, group members) has a request-generation guard so slower
+out-of-order responses cannot overwrite newer data or clear a newer
+`aria-busy`/skeleton/error state; paginated option loads fail visibly instead
 of silently returning a truncated list; and list loaders clamp/reset an
 out-of-range offset after deletions.
 
 **UI polish & accessibility**: create/add forms (dashboards, sites, users,
 groups, tokens) are disclosed on demand with `aria-expanded` triggers, in-place
 expand animation, first-field focus and Escape-to-close (dashboard edit flows
-open the same disclosure). The active navigation tab uses a gliding pill
-indicator recalculated on resize/tab switches, with keyboard arrow/Home/End
-navigation and a non-animated active state under `prefers-reduced-motion`.
-List loads render skeleton rows with `aria-busy` and crossfade to content.
-Async action buttons show a spinner/ellipsis, disable and set `aria-busy` until
-settled. Destructive actions (delete dashboard/user/group, revoke token,
+open the same disclosure). Closing the dashboard form via its toggle or Escape
+cancels and resets edit state (clearing the loaded id/revision so reopening is
+a fresh create form and cannot PATCH the old dashboard); inline form and login
+errors are cleared on form close, tab navigation and logout. Forms use native
+browser constraint validation (no `novalidate`; `required`, `type=url`,
+`pattern`, `minlength`/`maxlength` constraints) with friendly inline error
+text rendered from the invalid field, while custom cross-field checks stay in
+the submit handlers and busy guards prevent double submits. The active
+navigation tab uses a gliding pill indicator recalculated on resize/tab
+switches and scrolled into view on narrow tab strips, with keyboard
+arrow/Home/End navigation that ignores Alt/Ctrl/Meta/Shift-modified shortcuts,
+`role=tabpanel` sections labelled by their headings and focusable
+(`tabindex=0`), no noisy `aria-current` on `role=tab`, and a non-animated active
+state under `prefers-reduced-motion`. List loads render skeleton rows with
+`aria-busy` and crossfade to content. Async action buttons show a
+spinner/ellipsis, disable and set `aria-busy` (updating their accessible label)
+until settled. Destructive actions (delete dashboard/user/group, revoke token,
 remove member) use an accessible press-and-hold confirmation (720 ms progress
-fill, cancels on release/leave/Escape, works with Space/Enter and announces
-state) instead of one-click confirmation. Action feedback uses an `aria-live`
-toast stack with drawn checkmark/pulse for success, auto-dismiss for
-non-errors and persistent dismissible errors; inline field/form errors stay
-near their inputs and toasts never include secrets. Controls use >=44px touch
-targets, larger checkbox/label hit areas, focus-visible rings, subtle press and
+fill, explicit pointer capture plus pointermove bounds checks so drag-off and
+touch cancellation work, cancelled on release/blur/visibility hidden/pagehide
+and by Escape anywhere while holding even if focus moved, skipped if the button
+detached, works with Space/Enter and announces state) instead of one-click
+confirmation. Assistive-tech synthetic activation that produces only a click
+(no pointer/keyboard events) opens an accessible modal confirmation dialog
+(focus on Cancel, Escape/outside click cancels, never an accidental delete)
+rather than firing the action. Under `prefers-reduced-motion` the hold fill is
+hidden instead of snapping to 100%, with the label/announcement and dashed
+outline providing the state cue. Action feedback uses a toast stack where each
+toast carries its own `role=alert` (persistent errors) or `role=status`
+(transient success/info), avoiding nested live-region double announcements;
+transient timers pause independently on hover, focus and touch/pointer press,
+so leaving one input state while another is active does not auto-dismiss.
+Persistent error toasts are dismissible and are not wiped by form submits or
+tab switches (they clear on logout, login-view/app navigation or pagehide);
+closing toasts have >=44px touch targets, the stack respects mobile safe-area
+insets/caps its height and reserves bottom space so it does not block form
+actions, and toasts never include secrets. Controls use >=44px touch targets,
+larger checkbox/label hit areas, focus-visible rings, subtle press and
 section/list transitions, and a sticky compact mobile header with scrollable
 tabs; all motion is disabled or reduced under `prefers-reduced-motion`.
 

@@ -41,6 +41,15 @@
     dashboardOriginal: null,
     dashboardEditGeneration: 0,
     deviceListGeneration: 0,
+    listGenerations: {
+      dashboards: 0,
+      sites: 0,
+      devices: 0,
+      users: 0,
+      groups: 0,
+      tokens: 0,
+      groupMembers: 0
+    },
     offsets: {
       dashboards: 0,
       sites: 0,
@@ -159,10 +168,15 @@
     }, 200);
   }
 
-  function clearNotification() {
+  function clearNotification(options) {
+    const opts = options || {};
+    const clearAll = !!opts.all;
     const region = byId("toast-region");
     if (region) {
       Array.prototype.slice.call(region.children).forEach(function (toast) {
+        if (!clearAll && toast.classList.contains("is-error")) {
+          return;
+        }
         if (toast._dismissTimer) {
           clearTimeout(toast._dismissTimer);
           toast._dismissTimer = null;
@@ -172,7 +186,17 @@
         }
       });
     }
-    announce("");
+    if (clearAll) {
+      announce("");
+    }
+    const status = byId("copy-status");
+    if (status) {
+      status.textContent = "";
+    }
+  }
+
+  function clearAllNotifications() {
+    clearNotification({ all: true });
   }
 
   function notify(message, kind) {
@@ -182,7 +206,16 @@
     }
     const type = kind === "error" ? "error" : (kind === "success" ? "success" : "info");
     while (region.children.length >= 4) {
-      const oldest = region.firstElementChild;
+      let oldest = null;
+      for (let i = 0; i < region.children.length; i += 1) {
+        if (!region.children[i].classList.contains("is-error")) {
+          oldest = region.children[i];
+          break;
+        }
+      }
+      if (!oldest) {
+        oldest = region.firstElementChild;
+      }
       if (!oldest) {
         break;
       }
@@ -216,6 +249,9 @@
     if (type !== "error") {
       let remaining = type === "success" ? 4200 : 5200;
       let startedAt = 0;
+      toast._hovered = false;
+      toast._focused = false;
+      toast._pressed = false;
       const schedule = function () {
         startedAt = Date.now();
         toast._dismissTimer = setTimeout(function () {
@@ -231,15 +267,47 @@
         toast._dismissTimer = null;
         remaining = Math.max(1200, remaining - (Date.now() - startedAt));
       };
+      const shouldPause = function () {
+        return toast._hovered || toast._focused || toast._pressed;
+      };
       const resume = function () {
-        if (!toast._dismissTimer && toast.parentNode && !toast.classList.contains("is-leaving")) {
+        if (!shouldPause() && !toast._dismissTimer && toast.parentNode && !toast.classList.contains("is-leaving")) {
           schedule();
         }
       };
-      toast.addEventListener("mouseenter", pause);
-      toast.addEventListener("mouseleave", resume);
-      toast.addEventListener("focusin", pause);
-      toast.addEventListener("focusout", resume);
+      toast.addEventListener("pointerenter", function (event) {
+        if (event.pointerType === "touch") {
+          return;
+        }
+        toast._hovered = true;
+        pause();
+      });
+      toast.addEventListener("pointerleave", function () {
+        toast._hovered = false;
+        resume();
+      });
+      toast.addEventListener("pointerdown", function () {
+        toast._pressed = true;
+        pause();
+      });
+      const endPress = function () {
+        if (!toast._pressed) {
+          return;
+        }
+        toast._pressed = false;
+        resume();
+      };
+      toast.addEventListener("pointerup", endPress);
+      toast.addEventListener("pointercancel", endPress);
+      toast.addEventListener("focusin", function () {
+        toast._focused = true;
+        pause();
+      });
+      toast.addEventListener("focusout", function (event) {
+        const next = event.relatedTarget;
+        toast._focused = !!(next && toast.contains(next));
+        resume();
+      });
       schedule();
     }
   }
@@ -260,6 +328,15 @@
     showFormError(errorId, "");
   }
 
+  function clearAllFormErrors() {
+    [
+      "dashboard-error", "site-error", "user-error", "group-error",
+      "token-error", "password-error", "add-member-error", "login-error"
+    ].forEach(function (id) {
+      clearFormError(id);
+    });
+  }
+
   function buttonLabelNode(button) {
     return button ? button.querySelector(".hold-label") : null;
   }
@@ -273,6 +350,11 @@
     button.dataset.busy = "1";
     button.dataset.wasDisabled = button.disabled ? "1" : "0";
     button.dataset.originalLabel = original;
+    const originalAria = button.getAttribute("aria-label");
+    button.dataset.hadAriaLabel = originalAria === null ? "0" : "1";
+    if (originalAria !== null) {
+      button.dataset.originalAriaLabel = originalAria;
+    }
     button.classList.add("is-busy");
     button.disabled = true;
     button.setAttribute("aria-busy", "true");
@@ -282,6 +364,7 @@
     } else {
       button.textContent = next;
     }
+    button.setAttribute("aria-label", next);
     return true;
   }
 
@@ -299,6 +382,13 @@
       }
       delete button.dataset.originalLabel;
     }
+    if (button.dataset.hadAriaLabel === "1") {
+      button.setAttribute("aria-label", button.dataset.originalAriaLabel || "");
+    } else {
+      button.removeAttribute("aria-label");
+    }
+    delete button.dataset.hadAriaLabel;
+    delete button.dataset.originalAriaLabel;
     button.classList.remove("is-busy");
     button.removeAttribute("aria-busy");
     if (button.dataset.wasDisabled !== "1") {
@@ -308,9 +398,132 @@
     delete button.dataset.wasDisabled;
   }
 
+  let confirmDialogState = null;
+
+  function closeConfirmDialog(restoreFocus) {
+    const dialog = confirmDialogState;
+    if (!dialog) {
+      return;
+    }
+    confirmDialogState = null;
+    if (dialog.keyHandler) {
+      document.removeEventListener("keydown", dialog.keyHandler, true);
+    }
+    if (dialog.overlay && dialog.overlay.parentNode) {
+      dialog.overlay.parentNode.removeChild(dialog.overlay);
+    }
+    if (restoreFocus !== false && dialog.returnFocus && dialog.returnFocus.isConnected) {
+      if (typeof dialog.returnFocus.focus === "function") {
+        try {
+          dialog.returnFocus.focus({ preventScroll: true });
+        } catch (err) {
+          dialog.returnFocus.focus();
+        }
+      }
+    }
+  }
+
+  function requestAccessibleConfirm(title, message, actionLabel, onApprove) {
+    closeConfirmDialog(false);
+    const returnFocus = document.activeElement;
+    const overlay = make("div", { class: "confirm-overlay" });
+    const dialog = make("div", {
+      class: "confirm-dialog",
+      role: "dialog",
+      "aria-modal": "true",
+      "aria-labelledby": "confirm-dialog-title",
+      "aria-describedby": "confirm-dialog-description"
+    });
+    dialog.appendChild(make("h2", { id: "confirm-dialog-title" }, title));
+    dialog.appendChild(make("p", { id: "confirm-dialog-description" }, message));
+    const actions = make("div", { class: "actions" });
+    const cancelButton = make("button", { type: "button", class: "btn" }, "Cancel");
+    const approveButton = make("button", { type: "button", class: "btn danger" }, actionLabel || "Confirm");
+    cancelButton.addEventListener("click", function () {
+      closeConfirmDialog();
+    });
+    approveButton.addEventListener("click", function () {
+      closeConfirmDialog(false);
+      onApprove();
+    });
+    actions.appendChild(cancelButton);
+    actions.appendChild(approveButton);
+    dialog.appendChild(actions);
+    overlay.appendChild(dialog);
+    overlay.addEventListener("click", function (event) {
+      if (event.target === overlay) {
+        closeConfirmDialog();
+      }
+    });
+    const keyHandler = function (event) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        closeConfirmDialog();
+        return;
+      }
+      if (event.key === "Tab") {
+        const focusable = [cancelButton, approveButton];
+        const idx = focusable.indexOf(document.activeElement);
+        if (event.shiftKey) {
+          if (idx <= 0) {
+            event.preventDefault();
+            approveButton.focus();
+          }
+        } else if (idx === focusable.length - 1 || idx === -1) {
+          event.preventDefault();
+          cancelButton.focus();
+        }
+      }
+    };
+    document.addEventListener("keydown", keyHandler, true);
+    document.body.appendChild(overlay);
+    confirmDialogState = { overlay: overlay, keyHandler: keyHandler, returnFocus: returnFocus };
+    cancelButton.focus();
+  }
+
+  const activeHoldCancels = new Set();
+  let holdGlobalListenersBound = false;
+
+  function cancelAllActiveHolds(announceCancel) {
+    Array.from(activeHoldCancels).forEach(function (cancelFn) {
+      try {
+        cancelFn(announceCancel);
+      } catch (err) {
+        // Ignore cancellation cleanup errors.
+      }
+    });
+  }
+
+  function bindHoldGlobalListeners() {
+    if (holdGlobalListenersBound) {
+      return;
+    }
+    holdGlobalListenersBound = true;
+    document.addEventListener("keydown", function (event) {
+      if (event.key !== "Escape" || activeHoldCancels.size === 0) {
+        return;
+      }
+      event.preventDefault();
+      cancelAllActiveHolds(true);
+    }, true);
+    window.addEventListener("blur", function () {
+      cancelAllActiveHolds(true);
+    });
+    window.addEventListener("pagehide", function () {
+      cancelAllActiveHolds(false);
+    });
+    document.addEventListener("visibilitychange", function () {
+      if (document.hidden) {
+        cancelAllActiveHolds(true);
+      }
+    });
+  }
+
   const HOLD_MS = 720;
 
   function attachHoldBehavior(button, defaultLabel, onConfirm, options) {
+    bindHoldGlobalListeners();
     const opts = options || {};
     const ariaLabel = opts.ariaLabel || defaultLabel;
     let labelNode = buttonLabelNode(button);
@@ -320,58 +533,117 @@
       button.appendChild(labelNode);
     }
     button.classList.add("hold-btn");
+    const initialAriaLabel = button.getAttribute("aria-label") || ariaLabel;
     if (!button.hasAttribute("aria-label")) {
-      button.setAttribute("aria-label", ariaLabel);
+      button.setAttribute("aria-label", initialAriaLabel);
     }
     let timer = null;
     let holding = false;
+    let activePointerId = null;
+    let clickSuppressed = false;
+    let clickResetTimer = null;
     const clearTimer = function () {
       if (timer) {
         clearTimeout(timer);
         timer = null;
       }
     };
-    const cancel = function (wasHolding) {
-      if (!holding) {
+    const clearClickSoon = function () {
+      if (clickResetTimer) {
+        clearTimeout(clickResetTimer);
+      }
+      clickResetTimer = setTimeout(function () {
+        clickResetTimer = null;
+        clickSuppressed = false;
+      }, 0);
+    };
+    const releasePointerCapture = function () {
+      const id = activePointerId;
+      activePointerId = null;
+      if (id === null || id === undefined) {
         return;
       }
-      holding = false;
-      clearTimer();
-      button.classList.remove("is-holding");
-      labelNode.textContent = defaultLabel;
-      if (wasHolding) {
-        announce("Action cancelled.");
+      if (typeof button.releasePointerCapture === "function") {
+        try {
+          if (!button.hasPointerCapture || button.hasPointerCapture(id)) {
+            button.releasePointerCapture(id);
+          }
+        } catch (err) {
+          // Capture may already be released.
+        }
       }
     };
+    const fire = function () {
+      if (!button.isConnected || button.disabled || button.dataset.busy === "1") {
+        return false;
+      }
+      if (!beginBusy(button, opts.busyLabel || "Working")) {
+        return false;
+      }
+      announce("Confirmed. Working\u2026");
+      try {
+        onConfirm(button);
+      } catch (err) {
+        endBusy(button);
+        throw err;
+      }
+      return true;
+    };
+    const cancel = function (wasHolding) {
+      const wasActive = holding;
+      holding = false;
+      activeHoldCancels.delete(cancelBound);
+      clearTimer();
+      releasePointerCapture();
+      button.classList.remove("is-holding");
+      if (wasActive) {
+        labelNode.textContent = defaultLabel;
+        button.setAttribute("aria-label", initialAriaLabel);
+        if (wasHolding) {
+          announce("Action cancelled.");
+        }
+      }
+      return wasActive;
+    };
+    const cancelBound = function (wasHolding) {
+      cancel(wasHolding);
+    };
     const start = function () {
-      if (holding || button.disabled || button.dataset.busy === "1") {
+      if (holding || button.disabled || button.dataset.busy === "1" || !button.isConnected) {
         return;
       }
       holding = true;
+      activeHoldCancels.add(cancelBound);
       button.classList.add("is-holding");
       if (typeof button.focus === "function") {
-        button.focus({ preventScroll: true });
+        try {
+          button.focus({ preventScroll: true });
+        } catch (err) {
+          button.focus();
+        }
       }
+      button.setAttribute("aria-label", initialAriaLabel + " (holding; release or press Escape to cancel)");
       labelNode.textContent = opts.holdingLabel || "Keep holding\u2026";
       announce("Hold to confirm: " + ariaLabel + ". Release or press Escape to cancel.");
       timer = setTimeout(function () {
         timer = null;
+        if (!holding) {
+          return;
+        }
         holding = false;
+        activeHoldCancels.delete(cancelBound);
         button.classList.remove("is-holding");
         labelNode.textContent = defaultLabel;
+        button.setAttribute("aria-label", initialAriaLabel);
+        releasePointerCapture();
+        if (!button.isConnected) {
+          announce("Action cancelled.");
+          return;
+        }
         if (button.dataset.busy === "1") {
           return;
         }
-        if (!beginBusy(button, opts.busyLabel || "Working")) {
-          return;
-        }
-        announce("Confirmed. Working\u2026");
-        try {
-          onConfirm(button);
-        } catch (err) {
-          endBusy(button);
-          throw err;
-        }
+        fire();
       }, HOLD_MS);
     };
     button.addEventListener("pointerdown", function (event) {
@@ -381,39 +653,105 @@
       if (event.pointerType === "mouse" && event.button !== 0) {
         return;
       }
+      clickSuppressed = true;
+      activePointerId = typeof event.pointerId === "number" ? event.pointerId : null;
+      if (activePointerId !== null && typeof button.setPointerCapture === "function") {
+        try {
+          button.setPointerCapture(activePointerId);
+        } catch (err) {
+          // Capture is best-effort; pointermove bounds still cancels.
+        }
+      }
       start();
+    });
+    button.addEventListener("pointermove", function (event) {
+      if (!holding) {
+        return;
+      }
+      if (activePointerId !== null && event.pointerId !== activePointerId) {
+        return;
+      }
+      const rect = button.getBoundingClientRect();
+      if (
+        event.clientX < rect.left ||
+        event.clientX > rect.right ||
+        event.clientY < rect.top ||
+        event.clientY > rect.bottom
+      ) {
+        cancel(true);
+      }
     });
     button.addEventListener("pointerup", function () {
       cancel(false);
+      releasePointerCapture();
+      clearClickSoon();
     });
     button.addEventListener("pointerleave", function () {
-      cancel(false);
+      cancel(true);
     });
     button.addEventListener("pointercancel", function () {
       cancel(true);
+      clearClickSoon();
+    });
+    button.addEventListener("lostpointercapture", function () {
+      if (holding) {
+        cancel(true);
+      }
+      clearClickSoon();
     });
     button.addEventListener("keydown", function (event) {
+      if (event.altKey || event.ctrlKey || event.metaKey) {
+        return;
+      }
       if (event.key === " " || event.key === "Enter") {
         event.preventDefault();
         if (!event.repeat) {
+          clickSuppressed = true;
           start();
         }
       } else if (event.key === "Escape") {
-        event.preventDefault();
-        cancel(true);
+        if (holding) {
+          event.preventDefault();
+          cancel(true);
+        }
       }
     });
     button.addEventListener("keyup", function (event) {
       if (event.key === " " || event.key === "Enter") {
-        event.preventDefault();
+        if (holding) {
+          event.preventDefault();
+        }
         cancel(false);
+        clearClickSoon();
       }
     });
     button.addEventListener("blur", function () {
       cancel(false);
+      clearClickSoon();
     });
     button.addEventListener("click", function (event) {
       event.preventDefault();
+      if (event.detail > 0) {
+        clickSuppressed = false;
+        return;
+      }
+      if (clickSuppressed) {
+        clickSuppressed = false;
+        return;
+      }
+      if (holding || button.disabled || button.dataset.busy === "1" || !button.isConnected) {
+        return;
+      }
+      requestAccessibleConfirm(
+        "Confirm action",
+        (opts.confirmMessage || ariaLabel) + ". This cannot be undone.",
+        opts.confirmLabel || "Confirm",
+        function () {
+          if (button.isConnected && !button.disabled && button.dataset.busy !== "1") {
+            fire();
+          }
+        }
+      );
     });
     return button;
   }
@@ -486,14 +824,35 @@
     setDisclosure(toggleId, bodyId, !body.classList.contains("is-open"), true);
   }
 
-  function bindDisclosure(toggleId, bodyId, allowEscapeClose) {
+  function bindDisclosure(toggleId, bodyId, options) {
     const toggle = byId(toggleId);
     const body = byId(bodyId);
     if (!toggle || !body) {
       return;
     }
+    const opts = options || {};
+    const close = function (viaToggle) {
+      if (!body.classList.contains("is-open")) {
+        return false;
+      }
+      if (typeof opts.canClose === "function" && !opts.canClose()) {
+        return false;
+      }
+      setDisclosure(toggleId, bodyId, false, false);
+      if (opts.errorId) {
+        clearFormError(opts.errorId);
+      }
+      if (typeof opts.onClose === "function") {
+        opts.onClose(viaToggle);
+      }
+      return true;
+    };
     toggle.addEventListener("click", function () {
-      toggleDisclosure(toggleId, bodyId);
+      if (body.classList.contains("is-open")) {
+        close(true);
+      } else {
+        setDisclosure(toggleId, bodyId, true, true);
+      }
     });
     body.addEventListener("keydown", function (event) {
       if (event.key !== "Escape") {
@@ -502,11 +861,11 @@
       if (!body.classList.contains("is-open")) {
         return;
       }
-      if (allowEscapeClose && !allowEscapeClose()) {
+      if (typeof opts.canClose === "function" && !opts.canClose()) {
         return;
       }
       event.preventDefault();
-      setDisclosure(toggleId, bodyId, false, false);
+      close(false);
       toggle.focus();
     });
   }
@@ -573,6 +932,23 @@
       }
     });
     return tabs;
+  }
+
+  function scrollTabIntoView(tab) {
+    if (!tab) {
+      return;
+    }
+    const nav = tab.closest ? tab.closest(".tabs") : document.querySelector(".tabs");
+    if (!nav || nav.scrollWidth <= nav.clientWidth) {
+      return;
+    }
+    const left = tab.offsetLeft;
+    const right = left + tab.offsetWidth;
+    if (left < nav.scrollLeft) {
+      nav.scrollLeft = left;
+    } else if (right > nav.scrollLeft + nav.clientWidth) {
+      nav.scrollLeft = right - nav.clientWidth;
+    }
   }
 
   function showListMessage(containerId, text) {
@@ -784,12 +1160,48 @@
     }
   }
 
-  async function runListLoad(containerId, rows, pagerId, action) {
+  function beginListLoad(key) {
+    const next = (state.listGenerations[key] || 0) + 1;
+    state.listGenerations[key] = next;
+    if (key === "devices") {
+      state.deviceListGeneration = next;
+    }
+    return next;
+  }
+
+  function bumpAllListGenerations() {
+    Object.keys(state.listGenerations).forEach(function (key) {
+      state.listGenerations[key] += 1;
+    });
+    state.deviceListGeneration = state.listGenerations.devices;
+  }
+
+  async function runListLoad(key, containerId, rows, pagerId, action) {
+    const generation = beginListLoad(key);
+    const isCurrent = function () {
+      return state.listGenerations[key] === generation;
+    };
     showSkeleton(containerId, rows);
     if (pagerId) {
       clearNode(byId(pagerId));
     }
-    const ok = await runAction(action);
+    let ok = false;
+    try {
+      ok = await action(isCurrent);
+    } catch (err) {
+      if (!isCurrent()) {
+        return false;
+      }
+      if (err && err.status === 401) {
+        enterLoginView("Your session has expired. Please sign in again.", "error");
+      } else {
+        await handleActionError(err);
+      }
+      ok = false;
+    }
+    if (!isCurrent()) {
+      return ok === true;
+    }
     if (!ok) {
       const list = byId(containerId);
       if (list && list.getAttribute("aria-busy") === "true") {
@@ -842,7 +1254,7 @@
 
   function clearAppContent() {
     state.dashboardEditGeneration += 1;
-    state.deviceListGeneration += 1;
+    bumpAllListGenerations();
     state.dashboardOriginal = null;
     document.querySelectorAll(".is-busy").forEach(function (button) {
       endBusy(button);
@@ -994,6 +1406,7 @@
     state.activeTab = "dashboards";
     resetOffsets();
     clearAppContent();
+    clearAllFormErrors();
     const loginView = byId("login-view");
     if (loginView) {
       loginView.hidden = false;
@@ -1011,7 +1424,7 @@
       password.value = "";
     }
     renderUserIdentity();
-    clearNotification();
+    clearAllNotifications();
     if (message) {
       notify(message, kind || "error");
     }
@@ -1021,6 +1434,7 @@
   function enterApp() {
     resetOffsets();
     clearAppContent();
+    clearAllFormErrors();
     const loginView = byId("login-view");
     if (loginView) {
       loginView.hidden = true;
@@ -1035,7 +1449,7 @@
     }
     renderUserIdentity();
     applyAdminVisibility();
-    clearNotification();
+    clearAllNotifications();
     switchTab("dashboards");
     scheduleTabPill();
   }
@@ -1158,7 +1572,11 @@
     await runAction(async function () {
       const sites = await fetchAll("/api/v1/sites", "sites");
       const groups = await fetchAll("/api/v1/groups", "groups");
-      if (!editing) {
+      const nowEditing = !!(byId("dashboard-id") && byId("dashboard-id").value);
+      if (!isAdmin()) {
+        return;
+      }
+      if (!editing && !nowEditing) {
         populateSiteSelect(byId("dashboard-site"), sites, "", true);
         populateGroupCheckboxes(byId("dashboard-groups"), groups, []);
         const siteSelect = byId("dashboard-site");
@@ -1225,13 +1643,19 @@
   }
 
   async function loadDashboards() {
-    await runListLoad("dashboards-list", 2, "dashboards-pager", async function () {
+    await runListLoad("dashboards", "dashboards-list", 2, "dashboards-pager", async function (isCurrent) {
       const offset = state.offsets.dashboards;
       const data = await api("/api/v1/dashboards?limit=" + PAGE_SIZE + "&offset=" + offset);
+      if (!isCurrent()) {
+        return true;
+      }
       if (!data || !Array.isArray(data.dashboards)) {
         throw new Error("Unexpected response from server.");
       }
       if (await reloadIfOffsetClamped("dashboards", data, data.dashboards, loadDashboards)) {
+        return true;
+      }
+      if (!isCurrent()) {
         return true;
       }
       renderDashboards(data);
@@ -1564,13 +1988,19 @@
   }
 
   async function loadSites() {
-    await runListLoad("sites-list", 2, "sites-pager", async function () {
+    await runListLoad("sites", "sites-list", 2, "sites-pager", async function (isCurrent) {
       const offset = state.offsets.sites;
       const data = await api("/api/v1/sites?limit=" + PAGE_SIZE + "&offset=" + offset);
+      if (!isCurrent()) {
+        return true;
+      }
       if (!data || !Array.isArray(data.sites)) {
         throw new Error("Unexpected response from server.");
       }
       if (await reloadIfOffsetClamped("sites", data, data.sites, loadSites)) {
+        return true;
+      }
+      if (!isCurrent()) {
         return true;
       }
       renderSites(data);
@@ -1666,16 +2096,14 @@
   }
 
   async function loadDevices(siteId) {
-    const generation = state.deviceListGeneration + 1;
-    state.deviceListGeneration = generation;
     const title = byId("devices-title");
     if (title) {
       title.textContent = state.selectedSiteName ? "Devices in " + state.selectedSiteName : "Devices";
     }
-    await runListLoad("devices-list", 3, "devices-pager", async function () {
+    await runListLoad("devices", "devices-list", 3, "devices-pager", async function (isCurrent) {
       const offset = state.offsets.devices;
       const data = await api("/api/v1/sites/" + encodeURIComponent(siteId) + "/devices?limit=" + PAGE_SIZE + "&offset=" + offset);
-      if (generation !== state.deviceListGeneration || state.selectedSiteId !== siteId) {
+      if (!isCurrent() || state.selectedSiteId !== siteId) {
         return true;
       }
       if (!data || !Array.isArray(data.devices)) {
@@ -1686,7 +2114,7 @@
       })) {
         return true;
       }
-      if (generation !== state.deviceListGeneration || state.selectedSiteId !== siteId) {
+      if (!isCurrent() || state.selectedSiteId !== siteId) {
         return true;
       }
       renderDevices(siteId, data);
@@ -1878,13 +2306,19 @@
   }
 
   async function loadUsers() {
-    await runListLoad("users-list", 3, "users-pager", async function () {
+    await runListLoad("users", "users-list", 3, "users-pager", async function (isCurrent) {
       const offset = state.offsets.users;
       const data = await api("/api/v1/users?limit=" + PAGE_SIZE + "&offset=" + offset);
+      if (!isCurrent()) {
+        return true;
+      }
       if (!data || !Array.isArray(data.users)) {
         throw new Error("Unexpected response from server.");
       }
       if (await reloadIfOffsetClamped("users", data, data.users, loadUsers)) {
+        return true;
+      }
+      if (!isCurrent()) {
         return true;
       }
       renderUsers(data);
@@ -2021,13 +2455,19 @@
   }
 
   async function loadGroups() {
-    await runListLoad("groups-list", 2, "groups-pager", async function () {
+    await runListLoad("groups", "groups-list", 2, "groups-pager", async function (isCurrent) {
       const offset = state.offsets.groups;
       const data = await api("/api/v1/groups?limit=" + PAGE_SIZE + "&offset=" + offset);
+      if (!isCurrent()) {
+        return true;
+      }
       if (!data || !Array.isArray(data.groups)) {
         throw new Error("Unexpected response from server.");
       }
       if (await reloadIfOffsetClamped("groups", data, data.groups, loadGroups)) {
+        return true;
+      }
+      if (!isCurrent()) {
         return true;
       }
       renderGroups(data);
@@ -2156,12 +2596,12 @@
   }
 
   async function loadGroupMembers(groupId) {
-    await runListLoad("group-members-list", 2, null, async function () {
+    await runListLoad("groupMembers", "group-members-list", 2, null, async function (isCurrent) {
       const results = await Promise.all([
         fetchAll("/api/v1/groups/" + encodeURIComponent(groupId) + "/members", "members"),
         fetchAll("/api/v1/users", "users")
       ]);
-      if (state.selectedGroupId !== groupId) {
+      if (!isCurrent() || state.selectedGroupId !== groupId) {
         return true;
       }
       renderGroupMembers(groupId, results[0], results[1]);
@@ -2343,18 +2783,24 @@
   }
 
   async function loadTokens() {
-    await runListLoad("tokens-list", 3, "tokens-pager", async function () {
+    await runListLoad("tokens", "tokens-list", 3, "tokens-pager", async function (isCurrent) {
       const offset = state.offsets.tokens;
       const results = await Promise.all([
         api("/api/v1/api-tokens?limit=" + PAGE_SIZE + "&offset=" + offset),
         fetchAll("/api/v1/users", "users")
       ]);
+      if (!isCurrent()) {
+        return true;
+      }
       const data = results[0];
       const users = results[1];
       if (!data || !Array.isArray(data.tokens)) {
         throw new Error("Unexpected response from server.");
       }
       if (await reloadIfOffsetClamped("tokens", data, data.tokens, loadTokens)) {
+        return true;
+      }
+      if (!isCurrent()) {
         return true;
       }
       state.tokenUsers = users;
@@ -2507,7 +2953,6 @@
     } catch (err) {
       if (err && err.status === 401 && err.message && err.message.indexOf("current password") !== -1) {
         showFormError("password-error", err.message);
-        notify(err.message, "error");
       } else {
         handleActionError(err);
       }
@@ -2567,9 +3012,9 @@
       state.user = user;
       enterApp();
     } catch (err) {
+      const message = err && err.message ? err.message : "Sign in failed.";
       passwordInput.value = "";
-      showFormError("login-error", err && err.message ? err.message : "Sign in failed.");
-      notify(err && err.message ? err.message : "Sign in failed.", "error");
+      showFormError("login-error", message);
     } finally {
       endBusy(button);
     }
@@ -2583,17 +3028,17 @@
       tab = "dashboards";
     }
     clearTokenReveal();
+    clearAllFormErrors();
     clearNotification();
     state.activeTab = tab;
+    let activeTabButton = null;
     document.querySelectorAll(".nav-tab").forEach(function (button) {
       const active = button.getAttribute("data-tab") === tab;
       button.classList.toggle("is-active", active);
       button.setAttribute("aria-selected", active ? "true" : "false");
       button.tabIndex = active ? 0 : -1;
       if (active) {
-        button.setAttribute("aria-current", "page");
-      } else {
-        button.removeAttribute("aria-current");
+        activeTabButton = button;
       }
     });
     TABS.forEach(function (name) {
@@ -2602,6 +3047,7 @@
         section.hidden = name !== tab;
       }
     });
+    scrollTabIntoView(activeTabButton);
     scheduleTabPill();
     if (tab === "dashboards") {
       loadDashboards();
@@ -2623,8 +3069,76 @@
     }
   }
 
+  const FIELD_ERROR_MESSAGES = {
+    "dashboard-slug": "Slug must contain only lowercase letters, digits and hyphens (1-80 characters).",
+    "site-url": "Enter a valid Home Assistant URL, including http:// or https://.",
+    "site-token-env": "Enter an environment variable name: letters, digits and underscores, starting with a letter or underscore.",
+    "user-username": "Username must be 3-32 characters: lowercase letters, digits, underscore, hyphen or dot; starts with a letter or digit.",
+    "user-password": "Password must be 10-256 characters.",
+    "password-new": "New password must be 10-256 characters.",
+    "password-confirm": "Confirm password must be 10-256 characters."
+  };
+
+  function friendlyValidationMessage(field) {
+    const validity = field && field.validity ? field.validity : null;
+    if (!validity) {
+      return "Check the highlighted field.";
+    }
+    let name = "This field";
+    if (field.id) {
+      const labelNode = document.querySelector("label[for=\"" + field.id + "\"]");
+      if (labelNode) {
+        name = labelNode.textContent.replace(/\s+/g, " ").trim() || name;
+      }
+    }
+    const custom = FIELD_ERROR_MESSAGES[field.id];
+    if (validity.valueMissing) {
+      return name + " is required.";
+    }
+    if (validity.typeMismatch) {
+      return custom || (name + " has an invalid format.");
+    }
+    if (validity.patternMismatch) {
+      return custom || (name + " has an invalid format.");
+    }
+    if (validity.tooShort) {
+      const min = field.getAttribute("minlength");
+      return custom || (name + " must be at least " + (min || "the minimum") + " characters.");
+    }
+    if (validity.tooLong) {
+      const max = field.getAttribute("maxlength");
+      return name + " must be no more than " + (max || "the maximum") + " characters.";
+    }
+    return custom || (name + " is invalid.");
+  }
+
+  function bindFormValidation(formId, errorId) {
+    const form = byId(formId);
+    if (!form) {
+      return;
+    }
+    form.addEventListener("invalid", function (event) {
+      const field = event.target;
+      if (!field || !field.validity) {
+        return;
+      }
+      showFormError(errorId, friendlyValidationMessage(field));
+    }, true);
+    form.addEventListener("input", function () {
+      clearFormError(errorId);
+    });
+  }
+
   function init() {
     byId("login-form").addEventListener("submit", onLogin);
+    bindFormValidation("login-form", "login-error");
+    bindFormValidation("dashboard-form", "dashboard-error");
+    bindFormValidation("site-form", "site-error");
+    bindFormValidation("user-form", "user-error");
+    bindFormValidation("group-form", "group-error");
+    bindFormValidation("add-member-form", "add-member-error");
+    bindFormValidation("token-form", "token-error");
+    bindFormValidation("password-form", "password-error");
     byId("logout-btn").addEventListener("click", onLogout);
     document.querySelectorAll(".nav-tab").forEach(function (button) {
       button.addEventListener("click", function () {
@@ -2635,6 +3149,9 @@
     if (tabsNav) {
       tabsNav.addEventListener("keydown", function (event) {
         if (event.key !== "ArrowRight" && event.key !== "ArrowLeft" && event.key !== "Home" && event.key !== "End") {
+          return;
+        }
+        if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
           return;
         }
         const tabs = getVisibleTabs();
@@ -2660,13 +3177,25 @@
     }
     window.addEventListener("resize", scheduleTabPill);
     byId("close-viewer-btn").addEventListener("click", closeDashboardViewer);
-    bindDisclosure("dashboard-toggle", "dashboard-form-body", function () {
-      return !(byId("dashboard-id") && byId("dashboard-id").value);
+    bindDisclosure("dashboard-toggle", "dashboard-form-body", {
+      errorId: "dashboard-error",
+      canClose: function () {
+        const submit = byId("dashboard-submit");
+        return !(submit && submit.dataset.busy === "1");
+      },
+      onClose: function () {
+        const wasEditing = !!(byId("dashboard-id") && byId("dashboard-id").value);
+        resetDashboardForm();
+        loadDashboardOptions();
+        if (wasEditing) {
+          announce("Dashboard edit cancelled.");
+        }
+      }
     });
-    bindDisclosure("site-toggle", "site-form-body", null);
-    bindDisclosure("user-toggle", "user-form-body", null);
-    bindDisclosure("group-toggle", "group-form-body", null);
-    bindDisclosure("token-toggle", "token-form-body", null);
+    bindDisclosure("site-toggle", "site-form-body", { errorId: "site-error" });
+    bindDisclosure("user-toggle", "user-form-body", { errorId: "user-error" });
+    bindDisclosure("group-toggle", "group-form-body", { errorId: "group-error" });
+    bindDisclosure("token-toggle", "token-form-body", { errorId: "token-error" });
     byId("dashboard-form").addEventListener("submit", onDashboardSubmit);
     byId("dashboard-cancel").addEventListener("click", function () {
       resetDashboardForm();
@@ -2703,7 +3232,10 @@
     byId("copy-token-btn").addEventListener("click", onCopyToken);
     byId("dismiss-token-btn").addEventListener("click", clearTokenReveal);
     byId("password-form").addEventListener("submit", onPasswordSubmit);
-    window.addEventListener("pagehide", clearTokenReveal);
+    window.addEventListener("pagehide", function () {
+      clearTokenReveal();
+      clearAllNotifications();
+    });
     checkSession();
   }
 

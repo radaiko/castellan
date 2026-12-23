@@ -300,7 +300,19 @@ fn embedded_ui_has_no_inline_script_or_unsafe_rendering() {
     assert!(html.contains("role=\"alert\""));
     assert!(html.contains("hold-btn"));
     assert!(html.contains("hold-label"));
-    assert!(html.contains("novalidate"));
+    assert!(
+        !html.contains("novalidate"),
+        "native form constraint validation must remain active"
+    );
+    assert!(html.contains("pattern=\"[a-z0-9][a-z0-9._-]{2,31}\""));
+    assert!(html.contains("minlength=\"3\""));
+    assert!(html.contains("minlength=\"10\""));
+    assert!(html.contains("type=\"url\""));
+    assert!(
+        html.contains("role=\"tabpanel\" aria-labelledby=\"dashboards-heading\" tabindex=\"0\"")
+    );
+    assert!(html.contains("id=\"toast-region\" class=\"toast-region\" role=\"region\""));
+    assert!(!html.contains("id=\"toast-region\" class=\"toast-region\" aria-live"));
     assert!(css.contains(".hold-fill"));
     assert!(css.contains(".tab-pill"));
     assert!(css.contains(".skeleton-row"));
@@ -309,6 +321,9 @@ fn embedded_ui_has_no_inline_script_or_unsafe_rendering() {
     assert!(css.contains(".btn.is-busy"));
     assert!(css.contains("prefers-reduced-motion: reduce"));
     assert!(css.contains("min-height: 44px"));
+    assert!(css.contains("min-width: 44px"));
+    assert!(css.contains("env(safe-area-inset-bottom"));
+    assert!(css.contains(".confirm-dialog"));
     assert!(js.contains("showSkeleton"));
     assert!(js.contains("aria-busy"));
     assert!(js.contains("finishList"));
@@ -319,17 +334,32 @@ fn embedded_ui_has_no_inline_script_or_unsafe_rendering() {
     assert!(js.contains("HOLD_MS = 720"));
     assert!(js.contains("pointerdown"));
     assert!(js.contains("pointerleave"));
+    assert!(js.contains("pointermove"));
+    assert!(js.contains("setPointerCapture"));
+    assert!(js.contains("visibilitychange"));
+    assert!(js.contains("requestAccessibleConfirm"));
+    assert!(js.contains("activeHoldCancels"));
     assert!(js.contains("Escape"));
     assert!(js.contains("setDisclosure"));
     assert!(js.contains("bindDisclosure"));
     assert!(js.contains("toast-region"));
     assert!(js.contains("toast-check"));
     assert!(js.contains("updateTabPill"));
+    assert!(js.contains("scrollTabIntoView"));
     assert!(js.contains("setProperty"));
     assert!(js.contains("aria-selected"));
     assert!(js.contains("aria-expanded"));
     assert!(js.contains("announce("));
     assert!(js.contains("showFormError"));
+    assert!(js.contains("friendlyValidationMessage"));
+    assert!(js.contains("bindFormValidation"));
+    assert!(js.contains("clearAllFormErrors"));
+    assert!(js.contains("clearAllNotifications"));
+    assert!(js.contains("listGenerations"));
+    assert!(js.contains("beginListLoad"));
+    assert!(js.contains("isCurrent()"));
+    assert!(js.contains("toast._hovered"));
+    assert!(js.contains("toast._focused"));
     assert!(js.contains("encodeURIComponent"));
     // Dashboard optimistic concurrency / diff-patch / conflict recovery.
     assert!(js.contains("expected_revision"));

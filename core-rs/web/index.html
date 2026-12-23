@@ -9,14 +9,14 @@
   <script src="/app.js" defer></script>
 </head>
 <body>
-  <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="false"></div>
+  <div id="toast-region" class="toast-region" role="region" aria-label="Notifications"></div>
   <div id="action-status" class="sr-only" role="status" aria-live="polite"></div>
 
   <main id="login-view" class="login-view">
     <section class="login-card" aria-labelledby="login-heading">
       <h1 id="login-heading">Castellan</h1>
       <p class="subtitle">Sign in to the Castellan administration console.</p>
-      <form id="login-form" novalidate>
+      <form id="login-form">
         <div class="field">
           <label for="login-username">Username</label>
           <input id="login-username" name="username" type="text" autocomplete="username" maxlength="128" required>
@@ -54,7 +54,7 @@
   </header>
 
   <main id="app-main" class="app-main" hidden>
-    <section id="section-dashboards" class="panel" role="tabpanel" aria-labelledby="dashboards-heading">
+    <section id="section-dashboards" class="panel" role="tabpanel" aria-labelledby="dashboards-heading" tabindex="0">
       <h2 id="dashboards-heading">Dashboards</h2>
       <p class="muted">Dashboards are static admin-authored HTML documents. They can contain copied privileged data; share only deliberately. No live Home Assistant data or built-in AI model is included.</p>
 
@@ -80,7 +80,7 @@
         </div>
         <div id="dashboard-form-body" class="disclosure">
           <div class="disclosure-inner">
-            <form id="dashboard-form" novalidate>
+            <form id="dashboard-form">
           <input type="hidden" id="dashboard-id" value="">
           <div class="form-grid">
             <div class="field">
@@ -122,7 +122,7 @@
       </div>
     </section>
 
-    <section id="section-sites" class="panel" role="tabpanel" aria-labelledby="sites-heading" hidden>
+    <section id="section-sites" class="panel" role="tabpanel" aria-labelledby="sites-heading" tabindex="0" hidden>
       <h2 id="sites-heading">Sites &amp; Devices</h2>
       <p class="muted">Visible sites and the devices you are allowed to see. Non-admin users see only devices granted to one of their groups.</p>
 
@@ -137,7 +137,7 @@
         <p class="hint">Creating a site immediately starts a read-only sync. Only the environment-variable name is stored; never enter the token itself here.</p>
         <div id="site-form-body" class="disclosure">
           <div class="disclosure-inner">
-            <form id="site-form" novalidate>
+            <form id="site-form">
           <div class="form-grid">
             <div class="field">
               <label for="site-name">Site name</label>
@@ -168,7 +168,7 @@
       <div id="devices-pager" class="pager"></div>
     </section>
 
-    <section id="section-users" class="panel" role="tabpanel" aria-labelledby="users-heading" hidden>
+    <section id="section-users" class="panel" role="tabpanel" aria-labelledby="users-heading" tabindex="0" hidden>
       <h2 id="users-heading">Users &amp; Groups</h2>
 
       <h3>Users</h3>
@@ -182,11 +182,11 @@
         </div>
         <div id="user-form-body" class="disclosure">
           <div class="disclosure-inner">
-            <form id="user-form" novalidate>
+            <form id="user-form">
           <div class="form-grid">
             <div class="field">
               <label for="user-username">Username</label>
-              <input id="user-username" type="text" maxlength="32" autocomplete="off" required>
+              <input id="user-username" type="text" minlength="3" maxlength="32" pattern="[a-z0-9][a-z0-9._-]{2,31}" autocomplete="off" required>
               <p class="hint">3-32 characters: lowercase letters, digits, underscore, hyphen or dot; starts with a letter or digit.</p>
             </div>
             <div class="field">
@@ -195,7 +195,7 @@
             </div>
             <div class="field">
               <label for="user-password">Password</label>
-              <input id="user-password" type="password" maxlength="256" autocomplete="new-password" required>
+              <input id="user-password" type="password" minlength="10" maxlength="256" autocomplete="new-password" required>
               <p class="hint">10-256 characters. Never logged or displayed after submission.</p>
             </div>
           </div>
@@ -223,7 +223,7 @@
         </div>
         <div id="group-form-body" class="disclosure">
           <div class="disclosure-inner">
-            <form id="group-form" novalidate>
+            <form id="group-form">
           <div class="form-grid">
             <div class="field">
               <label for="group-name">Group name</label>
@@ -247,10 +247,10 @@
         <h4 id="group-members-title">Group members</h4>
         <div id="group-members-list" class="list-container"></div>
 
-        <form id="add-member-form" novalidate>
+        <form id="add-member-form">
           <div class="field">
             <label for="add-member-user">Add user to group</label>
-            <select id="add-member-user"></select>
+            <select id="add-member-user" required></select>
           </div>
           <p class="warning">Warning: adding a member to a group that has shared dashboards exposes the entire dashboard HTML (which may contain copied privileged data) to that member, independent of device permissions. Adding members is deliberate and is never automatic.</p>
           <label class="checkbox-label" for="add-member-ack">
@@ -266,7 +266,7 @@
       </div>
     </section>
 
-    <section id="section-tokens" class="panel" role="tabpanel" aria-labelledby="tokens-heading" hidden>
+    <section id="section-tokens" class="panel" role="tabpanel" aria-labelledby="tokens-heading" tabindex="0" hidden>
       <h2 id="tokens-heading">API Tokens</h2>
       <p class="muted">Scoped tokens for the REST API and MCP endpoint. Only metadata is listed; a token's plaintext is returned once at creation and never stored or shown again.</p>
 
@@ -289,7 +289,7 @@
         </div>
         <div id="token-form-body" class="disclosure">
           <div class="disclosure-inner">
-            <form id="token-form" novalidate>
+            <form id="token-form">
           <div class="form-grid">
             <div class="field">
               <label for="token-user">Token owner</label>
@@ -325,13 +325,13 @@
       <div id="tokens-pager" class="pager"></div>
     </section>
 
-    <section id="section-account" class="panel" role="tabpanel" aria-labelledby="account-heading" hidden>
+    <section id="section-account" class="panel" role="tabpanel" aria-labelledby="account-heading" tabindex="0" hidden>
       <h2 id="account-heading">Account</h2>
       <p class="signed-in">Signed in as <span id="account-user"></span>.</p>
       <div class="panel-block">
         <h3>Change password</h3>
         <p class="hint">Changing your password revokes all other sessions and all of your API tokens. Your current session stays signed in.</p>
-        <form id="password-form" novalidate>
+        <form id="password-form">
           <div class="field">
             <label for="password-current">Current password</label>
             <input id="password-current" type="password" autocomplete="current-password" maxlength="1024" required>
