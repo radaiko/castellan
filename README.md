@@ -11,6 +11,7 @@ multiple unmodified Home Assistant instances: user/group permissions,
 permission-aware entity mirroring, custom dashboards/widgets, and fleet
 management (updates, backups, health).
 
+- User guide (installation, first admin, sites, users/groups, dashboards, API tokens and MCP): [docs/USER_GUIDE.md](docs/USER_GUIDE.md)
 - Planning document: [PLAN.md](PLAN.md)
 - Licence: [LICENSE](LICENSE) (All Rights Reserved, review-only notice)
 - Contributing (prior permission and copyright assignment required for outside patches): [CONTRIBUTING.md](CONTRIBUTING.md)
@@ -29,7 +30,11 @@ Not implemented yet (see `PLAN.md`): fine-grained RBAC policy engine,
 mirroring, fleet updates, Mode B proxy, mobile shells, live data-bound
 dashboards (dashboard HTML is deliberately static).
 
-## Quick start (dev)
+## Quick start (dev, legacy Python reference)
+
+For the maintained Rust core and the built-in web UI, follow
+[docs/USER_GUIDE.md](docs/USER_GUIDE.md). The Python commands below are legacy
+reference material only.
 
 ```bash
 python3 -m venv .venv && . .venv/bin/activate
