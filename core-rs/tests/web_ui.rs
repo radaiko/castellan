@@ -368,6 +368,15 @@ fn embedded_ui_has_no_inline_script_or_unsafe_rendering() {
         "class=\"tabs settings-tabs\" role=\"tablist\" aria-label=\"Settings sections\""
     ));
     assert!(html.contains("id=\"tab-sites\""));
+    assert!(html.contains("id=\"tab-dashboards\""));
+    assert!(html.contains("id=\"section-dashboards\""));
+    assert!(html.contains("id=\"dashboard-tree\""));
+    assert!(html.contains("id=\"dashboard-browser\""));
+    assert!(js.contains("renderDashboardTree"));
+    assert!(js.contains("loadDashboardTree"));
+    assert!(css.contains(".dashboard-tree"));
+    assert!(js.contains("is-viewing-dashboard"));
+    assert!(html.contains("data-castellan-decimals=\"1\""));
     assert!(html.contains("id=\"tab-users\""));
     assert!(html.contains("id=\"tab-tokens\""));
     assert!(html.contains("id=\"tab-account\""));

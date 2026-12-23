@@ -7,7 +7,7 @@
   const MAX_OPTION_PAGES = 50;
   const DASHBOARD_LIVE_INTERVAL_MS = 10000;
   const PRIMARY_PAGES = ["dashboards", "settings"];
-  const SETTINGS_TABS = ["sites", "buckets", "users", "tokens", "account"];
+  const SETTINGS_TABS = ["sites", "dashboards", "buckets", "users", "tokens", "account"];
   const MOBILE_QUERY = "(max-width: 900px)";
   const SAFE_PROPERTIES = {
     class: true,
@@ -60,6 +60,7 @@
     deviceListGeneration: 0,
     listGenerations: {
       dashboards: 0,
+      dashboardTree: 0,
       sites: 0,
       devices: 0,
       buckets: 0,
@@ -1437,6 +1438,14 @@
     if (meta) {
       meta.textContent = "";
     }
+    const browser = byId("dashboard-browser");
+    if (browser) {
+      browser.hidden = false;
+    }
+    const page = byId("page-dashboards");
+    if (page) {
+      page.classList.remove("is-viewing-dashboard");
+    }
   }
 
   function clearAppContent() {
@@ -1447,7 +1456,7 @@
     document.querySelectorAll(".is-busy").forEach(function (button) {
       endBusy(button);
     });
-    ["dashboards-list", "dashboards-pager", "sites-list", "sites-pager",
+    ["dashboard-tree", "dashboards-list", "dashboards-pager", "sites-list", "sites-pager",
       "devices-list", "devices-pager", "buckets-list", "users-list", "users-pager",
       "groups-list", "groups-pager", "group-members-list", "tokens-list",
       "tokens-pager", "dashboard-groups", "add-member-user", "token-user"].forEach(function (id) {
@@ -1456,6 +1465,14 @@
     const viewer = byId("dashboard-viewer");
     if (viewer) {
       viewer.hidden = true;
+    }
+    const browser = byId("dashboard-browser");
+    if (browser) {
+      browser.hidden = false;
+    }
+    const dashboardsPage = byId("page-dashboards");
+    if (dashboardsPage) {
+      dashboardsPage.classList.remove("is-viewing-dashboard");
     }
     const frame = byId("dashboard-frame");
     if (frame) {
@@ -1880,6 +1897,73 @@
     });
   }
 
+  function renderDashboardTree(items) {
+    const container = byId("dashboard-tree");
+    if (!container) {
+      return;
+    }
+    clearNode(container);
+    if (!items.length) {
+      container.appendChild(make("p", { class: "status" }, "No dashboards are visible to you."));
+    } else {
+      const tree = make("ul", {
+        class: "dashboard-tree-list",
+        role: "tree",
+        "aria-label": "Dashboards"
+      });
+      const root = make("li", { class: "dashboard-tree-root", role: "treeitem", "aria-expanded": "true" });
+      const toggle = make("button", {
+        type: "button",
+        class: "dashboard-tree-toggle",
+        "aria-expanded": "true",
+        "aria-label": "Collapse dashboards"
+      });
+      toggle.appendChild(make("span", { class: "tree-caret", "aria-hidden": "true" }, "\u25be"));
+      toggle.appendChild(make("span", { class: "tree-label" }, "All dashboards"));
+      toggle.appendChild(make("span", { class: "tree-count" }, String(items.length)));
+      const group = make("ul", { class: "dashboard-tree-group", role: "group" });
+      items.forEach(function (item) {
+        const leaf = make("li", { class: "dashboard-tree-leaf", role: "none" });
+        const button = make("button", {
+          type: "button",
+          class: "dashboard-tree-item",
+          role: "treeitem",
+          title: "Open " + (item.name || "untitled dashboard")
+        });
+        button.appendChild(make("span", { class: "tree-label" }, item.name || "Untitled dashboard"));
+        button.addEventListener("click", function () {
+          viewDashboard(item);
+        });
+        leaf.appendChild(button);
+        group.appendChild(leaf);
+      });
+      toggle.addEventListener("click", function () {
+        const expanded = toggle.getAttribute("aria-expanded") === "true";
+        toggle.setAttribute("aria-expanded", expanded ? "false" : "true");
+        root.setAttribute("aria-expanded", expanded ? "false" : "true");
+        toggle.setAttribute("aria-label", expanded ? "Expand dashboards" : "Collapse dashboards");
+        toggle.querySelector(".tree-caret").textContent = expanded ? "\u25b8" : "\u25be";
+        group.hidden = expanded;
+      });
+      root.appendChild(toggle);
+      root.appendChild(group);
+      tree.appendChild(root);
+      container.appendChild(tree);
+    }
+    finishList("dashboard-tree");
+  }
+
+  async function loadDashboardTree() {
+    await runListLoad("dashboardTree", "dashboard-tree", 4, null, async function (isCurrent) {
+      const items = await fetchAll("/api/v1/dashboards", "dashboards");
+      if (!isCurrent()) {
+        return true;
+      }
+      renderDashboardTree(items);
+      return true;
+    });
+  }
+
   function renderDashboards(data) {
     const items = data && Array.isArray(data.dashboards) ? data.dashboards : [];
     const list = byId("dashboards-list");
@@ -1962,6 +2046,8 @@
   function viewDashboard(item) {
     state.selectedDashboardId = item.id;
     const viewer = byId("dashboard-viewer");
+    const browser = byId("dashboard-browser");
+    const page = byId("page-dashboards");
     const title = byId("viewer-title");
     const meta = byId("viewer-meta");
     if (title) {
@@ -1981,9 +2067,15 @@
       meta.textContent = parts.join(" | ");
     }
     if (viewer) {
+      if (browser) {
+        browser.hidden = true;
+      }
+      if (page) {
+        page.classList.add("is-viewing-dashboard");
+      }
       viewer.hidden = false;
       startDashboardLive();
-      viewer.scrollIntoView({ block: "nearest" });
+      viewer.scrollIntoView({ block: "start" });
     }
   }
 
@@ -2221,6 +2313,7 @@
       }
       await loadDashboardOptions();
       await loadDashboards();
+      await loadDashboardTree();
     } catch (err) {
       handleActionError(err);
     } finally {
@@ -2285,6 +2378,7 @@
         state.offsets.dashboards = 0;
         await loadDashboardOptions();
         await loadDashboards();
+        await loadDashboardTree();
       } catch (err) {
         handleActionError(err);
       } finally {
@@ -2354,6 +2448,7 @@
       state.offsets.dashboards = 0;
       await loadDashboardOptions();
       await loadDashboards();
+      await loadDashboardTree();
     } catch (err) {
       if (err && err.status === 409) {
         showDashboardConflict(err);
@@ -3886,7 +3981,7 @@
   }
 
   function sanitizeSettingsTab(tab) {
-    if ((tab === "buckets" || tab === "users" || tab === "tokens") && !isAdmin()) {
+    if ((tab === "dashboards" || tab === "buckets" || tab === "users" || tab === "tokens") && !isAdmin()) {
       return "sites";
     }
     if (SETTINGS_TABS.indexOf(tab) === -1) {
@@ -4407,6 +4502,9 @@
         showListMessage("devices-list", "Select a site to view its devices.");
         clearNode(byId("devices-pager"));
       }
+    } else if (tab === "dashboards") {
+      loadDashboards();
+      loadDashboardOptions();
     } else if (tab === "buckets") {
       loadBuckets();
     } else if (tab === "users") {
@@ -4463,9 +4561,10 @@
     }
     updatePrimaryNav();
     if (page === "dashboards") {
-      loadDashboards();
-      loadDashboardOptions();
+      closeDashboardViewer();
+      loadDashboardTree();
     } else {
+      closeDashboardViewer();
       switchSettingsTab(sanitizeSettingsTab(state.settingsTab));
     }
     scheduleTabPill();

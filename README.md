@@ -677,10 +677,11 @@ out-of-order responses cannot overwrite newer data or clear a newer
 of silently returning a truncated list; and list loaders clamp/reset an
 out-of-range offset after deletions.
 
-**Two-page sidebar shell**: primary pages are exactly **Dashboards**
-(dashboard list, view/edit, create, delete, preview) and **Settings** (the
-existing Sites & Devices, Users & Groups, API Tokens and Account management
-areas as settings subtabs/tabpanels). The left sidebar contains the Castellan
+**Two-page sidebar shell**: primary pages are exactly **Dashboards** (a
+collapsible tree of visible dashboards; selecting one opens its full view and
+hides the tree) and **Settings** (Sites & Devices, Dashboards (admin), Buckets
+(admin), Users & Groups, API Tokens and Account subtabs/tabpanels), with
+dashboard create/edit/delete management inside the Settings Dashboards tab. The left sidebar contains the Castellan
 brand, the two primary nav items with inline SVG icons, and the user identity,
 admin/member badge and Sign out at the bottom; the old top navigation/header
 was removed so content gets the vertical space. On desktop the sidebar is
@@ -744,16 +745,18 @@ larger checkbox/label hit areas, focus-visible rings, subtle press and
 section/list transitions, and a compact sticky mobile top bar with the
 hamburger; all motion is disabled or reduced under `prefers-reduced-motion`.
 
-What the UI supports (all management areas except Dashboards live under
-**Settings**, split into Sites & Devices, Buckets (admin), Users & Groups, API
+What the UI supports (all management areas live under **Settings**, split into
+Sites & Devices, Dashboards (admin), Buckets (admin), Users & Groups, API
 Tokens and Account subtabs):
 
-- **Dashboards** — list visible dashboards and view a selected dashboard in a
-  sandboxed (opaque-origin) iframe pointing at `GET /api/v1/dashboards/{id}/html`.
+- **Dashboards** — the main page shows visible dashboards only as a collapsible
+  tree; selecting one opens its full view in a sandboxed (opaque-origin) iframe
+  pointing at `GET /api/v1/dashboards/{id}/html` and Back returns to the tree.
   The server CSP sandbox allows only the nonce-protected trusted runtime and
   blocks network, form and frame access; the runtime renders server-filtered
   live values for bound entities (`data-castellan-entity` elements, optionally
-  site-qualified as `site_id:domain.object_id`) and enables allowlisted action
+  site-qualified as `site_id:domain.object_id`, and optional
+  `data-castellan-decimals` to round numeric values) and enables allowlisted action
   controls only for admins or an effective direct-or-group `interacter` bucket
   role, posting actions
   to the parent app for the server-checked

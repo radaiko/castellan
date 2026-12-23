@@ -363,11 +363,11 @@ def login_page(page, base_url: str, username: str, password: str) -> None:
     page.locator("#login-username").fill(username)
     page.locator("#login-password").fill(password)
     page.locator("#login-submit").click()
-    page.locator("#dashboards-list .card").first.wait_for(timeout=15000)
+    page.locator("#dashboard-tree .dashboard-tree-item").first.wait_for(timeout=15000)
 
 
 def open_dashboard(page) -> Any:
-    page.locator("#dashboards-list button", has_text="View").first.click()
+    page.locator("#dashboard-tree .dashboard-tree-item").first.click()
     frame_element = page.locator("#dashboard-frame")
     frame_element.wait_for(state="visible", timeout=10000)
     deadline = time.time() + 10
@@ -418,6 +418,8 @@ def test_global_dashboard_ui_creates_free_for_all_with_disclosure_acknowledgemen
         page.locator("#login-username").fill(ADMIN_USER)
         page.locator("#login-password").fill(ADMIN_PASSWORD)
         page.locator("#login-submit").click()
+        page.locator('[data-page="settings"]').click()
+        page.locator("#tab-dashboards").click()
         page.locator("#dashboard-toggle").wait_for(state="visible", timeout=15000)
         page.locator("#dashboard-toggle").click()
         page.locator("#dashboard-name").fill("Free Board")
@@ -437,6 +439,18 @@ def test_global_dashboard_ui_creates_free_for_all_with_disclosure_acknowledgemen
         page.locator("#dashboards-list .card", has_text="Free Board").wait_for(
             timeout=15000
         )
+
+        # The main Dashboards page only shows the tree; opening a dashboard
+        # hides the tree for a full view and Back returns to it.
+        page.locator('[data-page="dashboards"]').click()
+        tree_item = page.locator("#dashboard-tree .dashboard-tree-item", has_text="Free Board")
+        tree_item.wait_for(state="visible", timeout=15000)
+        tree_item.click()
+        page.locator("#dashboard-viewer").wait_for(state="visible", timeout=10000)
+        assert not page.locator("#dashboard-browser").is_visible()
+        page.locator("#close-viewer-btn").click()
+        tree_item.wait_for(state="visible", timeout=10000)
+        assert page.locator("#dashboard-viewer").is_hidden()
 
         # Read back the persisted sharing mode through the REST API.
         client = stack.admin_client()
@@ -461,7 +475,7 @@ def test_global_dashboard_ui_creates_free_for_all_with_disclosure_acknowledgemen
         viewer_page.locator("#login-username").fill("freeviewer")
         viewer_page.locator("#login-password").fill("free viewer password 42")
         viewer_page.locator("#login-submit").click()
-        viewer_page.locator("#dashboards-list .card", has_text="Free Board").wait_for(
+        viewer_page.locator("#dashboard-tree .dashboard-tree-item", has_text="Free Board").wait_for(
             timeout=15000
         )
         frame = open_dashboard(viewer_page)

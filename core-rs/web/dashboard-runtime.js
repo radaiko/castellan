@@ -65,25 +65,67 @@
     return String(value);
   }
 
-  function getField(info, path) {
+  function parseDecimals(node) {
+    var raw = node.getAttribute("data-castellan-decimals");
+    if (raw === null) {
+      return null;
+    }
+    raw = String(raw).trim();
+    if (!/^\d{1,2}$/.test(raw)) {
+      return null;
+    }
+    var decimals = Number(raw);
+    if (decimals > 20) {
+      return null;
+    }
+    return decimals;
+  }
+
+  function numericValue(value) {
+    if (typeof value === "number" && isFinite(value)) {
+      return value;
+    }
+    if (typeof value === "string") {
+      var trimmed = value.trim();
+      if (/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(trimmed)) {
+        var parsed = Number(trimmed);
+        if (isFinite(parsed)) {
+          return parsed;
+        }
+      }
+    }
+    return null;
+  }
+
+  function formatFieldValue(value, decimals) {
+    if (decimals !== null) {
+      var numeric = numericValue(value);
+      if (numeric !== null) {
+        return numeric.toFixed(decimals);
+      }
+    }
+    return formatValue(value);
+  }
+
+  function getField(info, path, decimals) {
     if (!info) {
       return "";
     }
     var field = path || "state";
     if (field === "state") {
-      return formatValue(info.state);
+      return formatFieldValue(info.state, decimals);
     }
     if (field === "friendly_name" || field === "attributes.friendly_name") {
-      return formatValue(info.friendly_name);
+      return formatFieldValue(info.friendly_name, decimals);
     }
     if (field === "last_updated") {
-      return formatValue(info.last_updated);
+      return formatFieldValue(info.last_updated, decimals);
     }
     if (field.indexOf("attributes.") === 0) {
       var key = field.slice("attributes.".length);
       var attrs = info.attributes && typeof info.attributes === "object" ? info.attributes : {};
       if (Object.prototype.hasOwnProperty.call(attrs, key)) {
-        return formatValue(attrs[key]);
+        return formatFieldValue(attrs[key], decimals);
       }
     }
     return "";
@@ -123,7 +165,7 @@
         continue;
       }
       var field = String(node.getAttribute("data-castellan-field") || "state");
-      var text = info ? getField(info, field) : "Unavailable";
+      var text = info ? getField(info, field, parseDecimals(node)) : "Unavailable";
       if (node.textContent !== text) {
         node.textContent = text;
       }

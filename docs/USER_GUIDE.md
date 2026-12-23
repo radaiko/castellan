@@ -243,7 +243,10 @@ authenticated users, with optional live bindings to Home Assistant entities on
 any site. Live binding values and actions are filtered by the server per viewer,
 but **static HTML in the dashboard is not filtered by device permissions**.
 
-- Open **Dashboards → New dashboard**.
+- Open **Settings → Dashboards → New dashboard**. The main **Dashboards** page
+  only shows visible dashboards as a collapsible tree; click one to open its
+  full view and **Back to dashboards** to return. Dashboard create/edit/delete
+  settings live in the normal Settings page.
 - Enter a name, an optional slug, HTML and sharing settings. Free-for-all and
   selected-group sharing are mutually exclusive.
 - **Live bindings (optional):** add `data-castellan-entity="domain.object_id"`
@@ -252,6 +255,9 @@ but **static HTML in the dashboard is not filtered by device permissions**.
   the site id shown in site details/API metadata, not the display name).
   Optionally add `data-castellan-field` (`state` is the default; also
   `friendly_name`, `last_updated` or `attributes.<key>`). Add
+  `data-castellan-decimals="1"` (0-20 decimals) to a bound element to round
+  numeric values to a fixed number of decimal places while non-numeric text
+  stays unchanged. Add
   `data-castellan-action="toggle|turn_on|turn_off"` to a control element for
   allowlisted `switch`, `light`, `fan` or `input_boolean` entities, optionally
   site-qualified as `site_id:domain.object_id`. Up to 64 distinct valid
@@ -282,13 +288,14 @@ but **static HTML in the dashboard is not filtered by device permissions**.
   Switching a dashboard to free-for-all, setting group grants, or editing shared
   HTML all require fresh acknowledgement through REST/MCP
   (`acknowledge_data_disclosure=true`).
-- Choose **View** to render the dashboard in a sandboxed frame (CSP
-  `sandbox allow-scripts` without same-origin). Arbitrary dashboard scripts,
-  network access, form submissions and framing are blocked; only the
+- Choose a dashboard in the tree to render it in full view inside a sandboxed
+  frame (CSP `sandbox allow-scripts` without same-origin). Arbitrary dashboard
+  scripts, network access, form submissions and framing are blocked; only the
   server-injected trusted runtime runs, and it cannot fetch the network.
-- **Edit** sends only changed fields and includes the loaded revision. If
-  someone else changed the dashboard first, Castellan shows a conflict and
-  offers **Reload latest** so you can merge your changes deliberately.
+- **Edit** and **Delete** live in **Settings → Dashboards**. **Edit** sends only
+  changed fields and includes the loaded revision. If someone else changed the
+  dashboard first, Castellan shows a conflict and offers **Reload latest** so
+  you can merge your changes deliberately.
 - Deleting a dashboard, user or group, revoking a token and removing a member
   use press-and-hold confirmation to avoid accidental clicks.
 
