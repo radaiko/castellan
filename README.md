@@ -26,56 +26,34 @@ API tokens and an MCP endpoint) plus the M0 site registry and Home Assistant
 connector (sync is read-only; the only state-changing path is the allowlisted
 live-dashboard action endpoint, which re-checks permissions and HA read-back).
 It also serves a minimal built-in admin/dashboard web UI from `/` (see
-**Built-in web UI** below). The original Python M0 core (`core/castellan/`) is
-legacy reference code and is not developed further.
+**Built-in web UI** below).
 
 Not implemented yet (see `PLAN.md`): fine-grained allow/deny RBAC policy engine,
 mirroring, fleet updates, Mode B proxy, mobile shells.
 
-## Quick start (dev, legacy Python reference)
+## Quick start (dev)
 
-For the maintained Rust core and the built-in web UI, follow
-[docs/USER_GUIDE.md](docs/USER_GUIDE.md). The Python commands below are legacy
-reference material only.
-
-```bash
-python3 -m venv .venv && . .venv/bin/activate
-pip install -e '.[dev]'
-export HA_HOME_TOKEN=...        # read from your environment; never written to disk
-export HA_HOUSE_TOKEN=...
-uvicorn castellan.app:app --app-dir core --host 127.0.0.1 --port 8080
-```
-
-Then:
+See [docs/USER_GUIDE.md](docs/USER_GUIDE.md) for installation, first admin,
+sites, buckets, users/groups, dashboards, API tokens and MCP. From source:
 
 ```bash
-curl -s -X POST localhost:8080/api/v1/sites -H 'content-type: application/json' \
-  -d '{"name":"Home","url":"http://10.0.0.11:8123","token_env":"HA_HOME_TOKEN"}'
-curl -s -X POST localhost:8080/api/v1/sites -H 'content-type: application/json' \
-  -d '{"name":"House","url":"http://10.0.0.12:8123","token_env":"HA_HOUSE_TOKEN"}'
-curl -s localhost:8080/api/v1/sites
-curl -s -X POST localhost:8080/api/v1/sites/<site-id>/sync
+cd core-rs
+cargo build --release --locked
+CASTELLAN_ALLOWED_HOSTS=localhost,127.0.0.1 \
+CASTELLAN_COOKIE_SECURE=false \
+CASTELLAN_TOKEN_ENVS=HA_HOME_TOKEN,HA_HOUSE_TOKEN \
+HA_HOME_TOKEN=... HA_HOUSE_TOKEN=... \
+./target/release/castellan serve
 ```
 
-The commands in this quick start run the **legacy Python M0 reference core**.
-The maintained Rust core serves the built-in web UI from `/` (see **Built-in
-web UI** below) as well as the HTTP API, CLI (`castellan create-admin` /
-`serve`) and MCP endpoint. The legacy Python core and Rust core use different,
-incompatible schemas: do not point `CASTELLAN_DB` at the Python `castellan.db`
-(see below).
+Open `http://localhost:8080/` and create the first administrator in the setup
+form. The same binary runs the HTTP API, the built-in web UI and the MCP
+endpoint; `castellan create-admin --username owner` is available for headless
+setup. See **Deployment** below for the container image and Compose stack.
 
-CLI alternative (same SQLite store):
+## Core (`core-rs/`) — identity, buckets, sites and connector (read-only sync)
 
-```bash
-python -m castellan.cli add-site --name Home --url http://10.0.0.11:8123 --token-env HA_HOME_TOKEN
-python -m castellan.cli sync
-python -m castellan.cli sites
-```
-
-## Rust core (`core-rs/`) — identity, buckets, sites and connector (read-only sync)
-
-The core is a Rust service (axum + sqlx/SQLite). It is the only maintained
-implementation; the Python M0 core above is legacy reference code.
+The core is a Rust service (axum + sqlx/SQLite).
 
 - **Login**: username + password (Argon2id), server-side sessions stored as
   SHA-256 hashes, session cookie `HttpOnly; SameSite=Strict; Secure` by default
@@ -379,12 +357,11 @@ implementation; the Python M0 core above is legacy reference code.
   e.g. `castellan.example,localhost`; defaults to loopback names plus a
   concrete bind IP; set your proxy hostname explicitly), `RUST_LOG`, plus the
   allowlisted site token variables.
-- **Database & migrations (Rust vs Python)**: the Rust core uses its own
-  embedded `sqlx` migrations under `core-rs/migrations/`; the legacy Python core
-  (`core/castellan/`) uses a different, incompatible schema. **There is no
-  Python↔Rust migration or compatibility layer, and the Python core is not
-  maintained.** Rust deployments must use a **distinct** `CASTELLAN_DB` path
-  from any Python database. Before opening an existing non-empty database with
+- **Database & migrations**: the core uses embedded `sqlx` migrations under
+  `core-rs/migrations/`. Use a dedicated `CASTELLAN_DB` path per deployment;
+  Castellan refuses to open a SQLite database it does not own (see preflight
+  below) rather than migrating over an unrelated or older database. Before
+  opening an existing non-empty database with
   writable SQLite options (WAL mode/permissions), `db::connect` preflights it by
   copying the main file plus any `-wal`/`-journal` sidecars into a private 0700
   staging directory beside the database file on its writable volume (not the
@@ -393,11 +370,10 @@ implementation; the Python M0 core above is legacy reference code.
   failure, and inspecting that copy with SQLite (so committed but uncheckpointed
   WAL schema/rows are observed) without opening the original writable, locking
   or checkpointing it. It refuses a non-SQLite file or a
-  SQLite database that has schema tables but no Rust `_sqlx_migrations`
+  SQLite database that has schema tables but no Castellan `_sqlx_migrations`
   history, with a clear error leaving the original file bytes, header,
   permissions and sidecars untouched (it never attempts a destructive or
-  half-applied migration). Back up and archive a Python DB separately; do not
-  reuse it as the Rust database.
+  half-applied migration).
   - **Migration 0006 (buckets) operator risk**: upgrading an existing populated
     Rust database is intentionally destructive for device access. 0006 creates
     `buckets`/`bucket_user_roles`, moves **every** existing device (present and
@@ -502,7 +478,7 @@ in-process throttle is per-username and per-instance.
   `CASTELLAN_COOKIE_SECURE=false` and include localhost in the allowlist.
 - **Storage**: the `/data` volume holds password hashes, session hashes and
   (if used) cached inventory; keep it 0700 and include it in your backups
-  accordingly. Use a fresh Rust DB path separate from any legacy Python DB;
+  accordingly. Use a dedicated `CASTELLAN_DB` path per deployment;
   see Database & migrations above. `castellan healthcheck` backs the container
   health check and fails when SQLite is unreachable or lacks the expected
   schema.
@@ -757,7 +733,7 @@ same tab when no longer needed; never commit tokens or place them in env files
 for Castellan (site HA tokens are referenced only by allowlisted `token_env`
 names).
 
-## API (Rust core; plus the legacy Python M0 routes for sites)
+## API
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -848,8 +824,6 @@ curl -s -X POST localhost:8080/mcp -H "authorization: Bearer $API_TOKEN" \
 ```
 core-rs/          Rust core: auth, users, groups, buckets, sites, HA connector (read-only sync), live dashboards, deployment
 core-rs/web/      embedded built-in admin/dashboard UI (vanilla HTML/CSS/JS, no build step)
-core/castellan/   legacy Python M0 reference (not developed further; incompatible DB schema)
-web/              legacy Python-only minimal page (not served by the Rust core)
 PLAN.md           product/architecture plan
 ```
 
