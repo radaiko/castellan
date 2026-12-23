@@ -7,7 +7,7 @@
 //! environment variable) and are never logged or exposed. Source-available,
 //! All Rights Reserved (see LICENSE).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use futures_util::future::join_all;
 use serde_json::{json, Map, Value};
@@ -16,6 +16,7 @@ use zeroize::Zeroizing;
 
 use crate::auth;
 use crate::connector;
+use crate::dashboards::DashboardScope;
 use crate::error::AppError;
 use crate::models::UserView;
 use crate::state::AppState;
@@ -73,9 +74,39 @@ pub fn allowed_service(domain: &str, action: &str) -> Option<&'static str> {
     }
 }
 
+fn valid_site_prefix(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 80
+        && raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// Parse a live binding value: either `domain.object` or
+/// `site_id:domain.object`. The optional site prefix disambiguates duplicate
+/// entity ids across sites and selects that site's connection for live reads
+/// and actions.
+fn parse_binding(raw: &str) -> Option<(Option<&str>, &str)> {
+    if raw.len() > 400 {
+        return None;
+    }
+    match raw.split_once(':') {
+        Some((site, entity)) => {
+            if valid_site_prefix(site) && valid_entity_id(entity) {
+                Some((Some(site), entity))
+            } else {
+                None
+            }
+        }
+        None if valid_entity_id(raw) => Some((None, raw)),
+        None => None,
+    }
+}
+
 /// Scan dashboard HTML for `data-castellan-entity` attributes. This is
-/// deliberately conservative: only plain quoted values matching the HA entity
-/// id grammar are bound, deduplicated and capped.
+/// deliberately conservative: only plain quoted values matching the entity id
+/// grammar (optionally prefixed with `site_id:`) are bound, deduplicated and
+/// capped.
 pub fn extract_entity_ids(html: &str) -> Vec<String> {
     const NEEDLE: &str = "data-castellan-entity";
     let bytes = html.as_bytes();
@@ -103,7 +134,7 @@ pub fn extract_entity_ids(html: &str) -> Vec<String> {
             continue;
         };
         let candidate = &rest[..end];
-        if valid_entity_id(candidate) && seen.insert(candidate.to_string()) {
+        if parse_binding(candidate).is_some() && seen.insert(candidate.to_string()) {
             ids.push(candidate.to_string());
             if ids.len() >= MAX_LIVE_BINDINGS {
                 break;
@@ -160,30 +191,15 @@ fn sanitized_state(raw: &Value) -> (Value, Value) {
     (state, attributes)
 }
 
-async fn entity_access(
-    conn: &mut SqliteConnection,
+struct ResolvedAccess {
+    site_id: String,
+    access: EntityAccess,
+}
+
+fn access_from_row(
+    row: &sqlx::sqlite::SqliteRow,
     user: &UserView,
-    site_id: &str,
-    entity_id: &str,
-) -> Result<Option<EntityAccess>, AppError> {
-    let row = sqlx::query(
-        "SELECT e.entity_id AS entity_id, e.domain AS domain, e.friendly_name AS friendly_name, \
-                e.state AS cached_state, e.last_updated AS last_updated, \
-                d.device_id AS present_device_id, d.absent AS absent, \
-                bur.role AS role \
-         FROM entities e \
-         LEFT JOIN devices d ON d.site_id = e.site_id AND d.device_id = e.device_id \
-         LEFT JOIN bucket_user_roles bur ON bur.bucket_id = d.bucket_id AND bur.user_id = ? \
-         WHERE e.site_id = ? AND e.entity_id = ?",
-    )
-    .bind(&user.id)
-    .bind(site_id)
-    .bind(entity_id)
-    .fetch_optional(&mut *conn)
-    .await?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
+) -> Result<Option<EntityAccess>, sqlx::Error> {
     let absent: Option<i64> = row.try_get("absent")?;
     if absent == Some(1) {
         return Ok(None);
@@ -213,6 +229,119 @@ async fn entity_access(
         last_updated: row.try_get("last_updated")?,
         has_present_device,
     }))
+}
+
+async fn entity_accesses(
+    conn: &mut SqliteConnection,
+    user: &UserView,
+    site_id: Option<&str>,
+    entity_id: &str,
+) -> Result<Vec<ResolvedAccess>, AppError> {
+    let rows = if let Some(site_id) = site_id {
+        sqlx::query(
+            "SELECT e.site_id AS site_id, e.entity_id AS entity_id, e.domain AS domain, \
+                    e.friendly_name AS friendly_name, e.state AS cached_state, \
+                    e.last_updated AS last_updated, d.device_id AS present_device_id, \
+                    d.absent AS absent, bur.role AS role \
+             FROM entities e \
+             LEFT JOIN devices d ON d.site_id = e.site_id AND d.device_id = e.device_id \
+             LEFT JOIN bucket_user_roles bur ON bur.bucket_id = d.bucket_id AND bur.user_id = ? \
+             WHERE e.site_id = ? AND e.entity_id = ?",
+        )
+        .bind(&user.id)
+        .bind(site_id)
+        .bind(entity_id)
+        .fetch_all(&mut *conn)
+        .await?
+    } else {
+        sqlx::query(
+            "SELECT e.site_id AS site_id, e.entity_id AS entity_id, e.domain AS domain, \
+                    e.friendly_name AS friendly_name, e.state AS cached_state, \
+                    e.last_updated AS last_updated, d.device_id AS present_device_id, \
+                    d.absent AS absent, bur.role AS role \
+             FROM entities e \
+             LEFT JOIN devices d ON d.site_id = e.site_id AND d.device_id = e.device_id \
+             LEFT JOIN bucket_user_roles bur ON bur.bucket_id = d.bucket_id AND bur.user_id = ? \
+             WHERE e.entity_id = ? ORDER BY e.site_id",
+        )
+        .bind(&user.id)
+        .bind(entity_id)
+        .fetch_all(&mut *conn)
+        .await?
+    };
+    let mut found = Vec::new();
+    for row in rows {
+        if let Some(access) = access_from_row(&row, user)? {
+            found.push(ResolvedAccess {
+                site_id: row.try_get("site_id")?,
+                access,
+            });
+        }
+    }
+    Ok(found)
+}
+
+async fn entity_access(
+    conn: &mut SqliteConnection,
+    user: &UserView,
+    site_id: &str,
+    entity_id: &str,
+) -> Result<Option<EntityAccess>, AppError> {
+    Ok(entity_accesses(conn, user, Some(site_id), entity_id)
+        .await?
+        .into_iter()
+        .next()
+        .map(|found| found.access))
+}
+
+async fn resolve_binding(
+    conn: &mut SqliteConnection,
+    user: &UserView,
+    binding: &str,
+    scope: &DashboardScope,
+) -> Result<Option<(String, EntityAccess)>, AppError> {
+    let Some((site_prefix, entity_id)) = parse_binding(binding) else {
+        return Ok(None);
+    };
+    // An explicit `site_id:` prefix always targets that site, regardless of
+    // whether the dashboard itself is legacy-scoped.
+    if let Some(site_prefix) = site_prefix {
+        let found = entity_accesses(conn, user, Some(site_prefix), entity_id).await?;
+        // An explicit site must match exactly one entity row in that site.
+        return Ok(found
+            .into_iter()
+            .next()
+            .map(|item| (item.site_id, item.access)));
+    }
+    match scope {
+        DashboardScope::LegacySite(legacy_site) => {
+            // Migrated dashboards pinned to their old site: resolve only there
+            // so entity disappearance or changed permissions never retarget a
+            // duplicate entity id on another site.
+            let found = entity_accesses(conn, user, Some(legacy_site), entity_id).await?;
+            Ok(found
+                .into_iter()
+                .next()
+                .map(|item| (item.site_id, item.access)))
+        }
+        DashboardScope::LegacySiteRemoved => {
+            // The original site was deleted; fail closed instead of treating
+            // the legacy unqualified binding as global.
+            Ok(None)
+        }
+        DashboardScope::Global => {
+            // An unqualified entity id must be unambiguous among the caller's
+            // visible entities; duplicate ids on multiple sites are omitted
+            // instead of guessing.
+            let found = entity_accesses(conn, user, None, entity_id).await?;
+            if found.len() == 1 {
+                let item = found.into_iter().next().expect("len checked");
+                Ok(Some((item.site_id, item.access)))
+            } else {
+                Ok(None)
+            }
+        }
+    }
 }
 
 async fn load_connection(
@@ -333,6 +462,79 @@ pub(crate) async fn live_config_sanitized(
         for (id, access) in &allowed {
             entities.insert(id.clone(), entry_json(access, None));
         }
+    }
+    Ok(json!({ "entities": entities }))
+}
+
+/// Build the embedded live config for a global dashboard. Bindings may target
+/// `domain.object` (resolved only when unambiguous among the viewer's visible
+/// sites, or pinned to the original site for migrated dashboards) or
+/// `site_id:domain.object` (explicit site). Each bound entity is fetched
+/// through its own site's Home Assistant connection and remains
+/// permission-filtered per viewer.
+pub async fn live_config_global(
+    state: &AppState,
+    user: &UserView,
+    html: &str,
+    scope: &DashboardScope,
+) -> Result<Value, AppError> {
+    let sanitized = crate::routes::dashboards::sanitize_dashboard_html(html);
+    live_config_global_sanitized(state, user, &sanitized, scope).await
+}
+
+/// Same as [`live_config_global`], for callers that already sanitized the
+/// fragment.
+pub(crate) async fn live_config_global_sanitized(
+    state: &AppState,
+    user: &UserView,
+    html: &str,
+    scope: &DashboardScope,
+) -> Result<Value, AppError> {
+    let bindings = extract_entity_ids(html);
+    if bindings.is_empty() {
+        return Ok(json!({ "entities": {} }));
+    }
+    let _admission = state.try_live_request_slot()?;
+    let mut conn = state.pool.acquire().await?;
+    let mut allowed = Vec::new();
+    for binding in bindings {
+        if let Some((site_id, access)) = resolve_binding(&mut conn, user, &binding, scope).await? {
+            let entity_id = parse_binding(&binding)
+                .map(|(_, entity)| entity.to_string())
+                .unwrap_or_default();
+            allowed.push((binding, site_id, entity_id, access));
+        }
+    }
+    drop(conn);
+
+    let mut connections: HashMap<String, Option<(String, Zeroizing<String>)>> = HashMap::new();
+    for (_, site_id, _, _) in &allowed {
+        if !connections.contains_key(site_id) {
+            let connection = load_connection(state, site_id).await?;
+            connections.insert(site_id.clone(), connection);
+        }
+    }
+    let fetches = allowed.iter().map(|(_, site_id, entity_id, _)| {
+        let state = state.clone();
+        let entity_id = entity_id.clone();
+        let connection = connections
+            .get(site_id)
+            .and_then(|entry| entry.as_ref())
+            .map(|(url, token)| (url.clone(), token.clone()));
+        async move {
+            let (url, token) = connection?;
+            let permit = state.acquire_live_fetch_slot().await;
+            let value = connector::fetch_state(&state.http, &url, token.as_str(), &entity_id)
+                .await
+                .ok();
+            drop(permit);
+            value
+        }
+    });
+    let results = join_all(fetches).await;
+    let mut entities = Map::new();
+    for ((binding, _, _, access), value) in allowed.iter().zip(results) {
+        entities.insert(binding.clone(), entry_json(access, value.as_ref()));
     }
     Ok(json!({ "entities": entities }))
 }
@@ -494,6 +696,137 @@ async fn authorize_action(
         ));
     };
     Ok(access)
+}
+
+/// Execute an allowlisted action for a dashboard. The requested entity must
+/// actually be bound in the dashboard HTML the viewer sees (explicit
+/// `site_id:domain.object` or an unqualified binding). Migrated dashboards
+/// resolve unqualified bindings only against their original site and fail
+/// closed if that site was deleted; new global dashboards keep global
+/// resolution. Exact live authorization and read-back are still enforced by
+/// [`perform_action`].
+pub async fn perform_dashboard_action<A: ActionPrincipal + ?Sized>(
+    state: &AppState,
+    dashboard_html: &str,
+    scope: &DashboardScope,
+    site_id: Option<&str>,
+    actor: &A,
+    entity_id: &str,
+    action: &str,
+) -> Result<Value, AppError> {
+    if !valid_entity_id(entity_id) {
+        return Err(AppError::Unprocessable("invalid entity_id".to_string()));
+    }
+    let parsed_domain = entity_id
+        .split_once('.')
+        .map(|(domain, _)| domain)
+        .unwrap_or("");
+    if allowed_service(parsed_domain, action).is_none() {
+        return Err(AppError::Unprocessable(
+            "action must be toggle, turn_on or turn_off for switch, light, fan or input_boolean entities"
+                .to_string(),
+        ));
+    }
+    let requested_site = match site_id {
+        Some(site) => {
+            if !valid_site_prefix(site) {
+                return Err(AppError::Unprocessable("invalid site_id".to_string()));
+            }
+            Some(site)
+        }
+        None => None,
+    };
+
+    let sanitized = crate::routes::dashboards::sanitize_dashboard_html(dashboard_html);
+    let bindings = extract_entity_ids(&sanitized);
+    let bare_bound = bindings.iter().any(|binding| binding == entity_id);
+    let bound_sites: HashSet<&str> = bindings
+        .iter()
+        .filter_map(|binding| match parse_binding(binding) {
+            Some((Some(site), entity)) if entity == entity_id => Some(site),
+            _ => None,
+        })
+        .collect();
+
+    let resolved_site = if let Some(site) = requested_site {
+        let bound = bound_sites.contains(site)
+            || (bare_bound
+                && matches!(
+                    scope,
+                    DashboardScope::LegacySite(legacy) if legacy.as_str() == site
+                ));
+        if !bound {
+            return Err(AppError::Unprocessable(
+                "entity_id is not bound in this dashboard for that site".to_string(),
+            ));
+        }
+        site.to_string()
+    } else if bare_bound {
+        match scope {
+            DashboardScope::LegacySite(legacy) => legacy.clone(),
+            DashboardScope::LegacySiteRemoved => {
+                return Err(AppError::Forbidden(
+                    "entity not visible or not controllable".to_string(),
+                ));
+            }
+            DashboardScope::Global => {
+                let mut conn = state.pool.acquire().await?;
+                let found = entity_accesses(&mut conn, actor.user(), None, entity_id).await?;
+                match found.len() {
+                    0 => {
+                        return Err(AppError::Forbidden(
+                            "entity not visible or not controllable".to_string(),
+                        ));
+                    }
+                    1 => found
+                        .into_iter()
+                        .next()
+                        .expect("len checked")
+                        .site_id
+                        .to_string(),
+                    _ => {
+                        return Err(AppError::Unprocessable(
+                            "entity_id exists on multiple sites; qualify the HTML binding as site_id:entity_id".to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+    } else if bound_sites.is_empty() {
+        return Err(AppError::Unprocessable(
+            "entity_id is not bound in this dashboard".to_string(),
+        ));
+    } else {
+        let mut conn = state.pool.acquire().await?;
+        let mut visible_sites = Vec::new();
+        for site in &bound_sites {
+            if !entity_accesses(&mut conn, actor.user(), Some(*site), entity_id)
+                .await?
+                .is_empty()
+            {
+                visible_sites.push(site.to_string());
+            }
+        }
+        match visible_sites.len() {
+            0 => {
+                return Err(AppError::Forbidden(
+                    "entity not visible or not controllable".to_string(),
+                ));
+            }
+            1 => visible_sites.into_iter().next().expect("len checked"),
+            _ => {
+                return Err(AppError::Unprocessable(
+                    "entity_id is bound on multiple sites in the dashboard HTML; specify site_id"
+                        .to_string(),
+                ));
+            }
+        }
+    };
+    let mut result = perform_action(state, &resolved_site, actor, entity_id, action).await?;
+    if let Some(object) = result.as_object_mut() {
+        object.insert("site_id".to_string(), json!(resolved_site));
+    }
+    Ok(result)
 }
 
 /// Execute one allowlisted action after fresh authorization at the outbound

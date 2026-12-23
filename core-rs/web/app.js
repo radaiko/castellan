@@ -1490,10 +1490,6 @@
     if (dashboardReload) {
       dashboardReload.hidden = true;
     }
-    const dashboardSite = byId("dashboard-site");
-    if (dashboardSite) {
-      dashboardSite.disabled = false;
-    }
     clearFormError("dashboard-error");
     clearFormError("site-error");
     clearFormError("bucket-error");
@@ -1559,11 +1555,12 @@
     if (reload) {
       reload.hidden = true;
     }
-    const site = byId("dashboard-site");
-    if (site) {
-      site.disabled = false;
-    }
     clearNode(byId("dashboard-groups"));
+    const publicBox = byId("dashboard-public");
+    if (publicBox) {
+      publicBox.checked = false;
+    }
+    syncDashboardSharingControls();
     clearFormError("dashboard-error");
     setDisclosure("dashboard-toggle", "dashboard-form-body", false, false);
   }
@@ -1833,8 +1830,24 @@
     });
   }
 
+  function syncDashboardSharingControls() {
+    const publicBox = byId("dashboard-public");
+    const container = byId("dashboard-groups");
+    if (!container) {
+      return;
+    }
+    const isPublic = !!(publicBox && publicBox.checked);
+    container.querySelectorAll("input[type=checkbox]").forEach(function (checkbox) {
+      checkbox.disabled = isPublic;
+    });
+  }
+
   function selectedDashboardGroupIds() {
     const ids = [];
+    const publicBox = byId("dashboard-public");
+    if (publicBox && publicBox.checked) {
+      return ids;
+    }
     const container = byId("dashboard-groups");
     if (!container) {
       return ids;
@@ -1854,19 +1867,14 @@
     const idField = byId("dashboard-id");
     const editing = !!(idField && idField.value);
     await runAction(async function () {
-      const sites = await fetchAll("/api/v1/sites", "sites");
       const groups = await fetchAll("/api/v1/groups", "groups");
       const nowEditing = !!(byId("dashboard-id") && byId("dashboard-id").value);
       if (!isAdmin()) {
         return;
       }
       if (!editing && !nowEditing) {
-        populateSiteSelect(byId("dashboard-site"), sites, "", true);
         populateGroupCheckboxes(byId("dashboard-groups"), groups, []);
-        const siteSelect = byId("dashboard-site");
-        if (siteSelect) {
-          siteSelect.disabled = false;
-        }
+        syncDashboardSharingControls();
       }
     });
   }
@@ -1885,6 +1893,9 @@
         const metaParts = [];
         if (item.slug) {
           metaParts.push("Slug: " + item.slug);
+        }
+        if (item.is_public === true) {
+          metaParts.push("Free-for-all (all active users)");
         }
         if (typeof item.revision === "number") {
           metaParts.push("Revision " + item.revision);
@@ -1960,6 +1971,9 @@
       if (item.slug) {
         parts.push("Slug: " + item.slug);
       }
+      if (item.is_public === true) {
+        parts.push("Free-for-all (all active users)");
+      }
       if (typeof item.revision === "number") {
         parts.push("Revision " + item.revision);
       }
@@ -1979,6 +1993,17 @@
     return postDashboardMessage(payload);
   }
 
+  function parseDashboardBinding(raw) {
+    if (typeof raw !== "string") {
+      return null;
+    }
+    const match = /^(?:([A-Za-z0-9_-]{1,80}):)?([a-z_][a-z0-9_]*\.[a-z0-9_]+)$/.exec(raw);
+    if (!match) {
+      return null;
+    }
+    return { siteId: match[1] || "", entityId: match[2] };
+  }
+
   async function performDashboardAction(dashboardId, entityId, action, requestId, channel) {
     if (state.dashboardActionBusy) {
       postDashboardActionResult(dashboardId, channel, {
@@ -1991,12 +2016,20 @@
       });
       return;
     }
+    const binding = parseDashboardBinding(entityId);
+    if (!binding) {
+      return;
+    }
     state.dashboardActionBusy = true;
     const label = action === "toggle" ? "toggled" : (action === "turn_on" ? "turned on" : "turned off");
     try {
+      const requestBody = { entity_id: binding.entityId, action: action };
+      if (binding.siteId) {
+        requestBody.site_id = binding.siteId;
+      }
       const result = await api("/api/v1/dashboards/" + encodeURIComponent(dashboardId) + "/actions", {
         method: "POST",
-        body: { entity_id: entityId, action: action }
+        body: requestBody
       });
       if (state.selectedDashboardId !== dashboardId) {
         return;
@@ -2053,7 +2086,7 @@
     }
     const entityId = typeof data.entity_id === "string" ? data.entity_id : "";
     const action = typeof data.action === "string" ? data.action : "";
-    if (!/^[a-z_][a-z0-9_]*\.[a-z0-9_]+$/.test(entityId) || ["toggle", "turn_on", "turn_off"].indexOf(action) === -1) {
+    if (!parseDashboardBinding(entityId) || ["toggle", "turn_on", "turn_off"].indexOf(action) === -1) {
       return;
     }
     performDashboardAction(dashboardId, entityId, action, requestId, state.dashboardChannel);
@@ -2123,7 +2156,6 @@
     const results = await Promise.all([
       api("/api/v1/dashboards/" + encodeURIComponent(id)),
       api("/api/v1/dashboards/" + encodeURIComponent(id) + "/source"),
-      fetchAll("/api/v1/sites", "sites"),
       fetchAll("/api/v1/groups", "groups")
     ]);
     if (generation !== state.dashboardEditGeneration || !isAdmin()) {
@@ -2131,23 +2163,22 @@
     }
     const detail = results[0];
     const html = results[1] && typeof results[1].html === "string" ? results[1].html : "";
-    const sites = results[2];
-    const groups = results[3];
+    const groups = results[2];
     if (!detail || detail.id !== id || typeof detail.revision !== "number") {
       throw new Error("Dashboard changed while loading; reload and try again.");
     }
     const groupIds = Array.isArray(detail.group_ids) ? detail.group_ids.map(String) : [];
-    const siteSelect = byId("dashboard-site");
-    populateSiteSelect(siteSelect, sites, detail.site_id, true);
-    if (siteSelect) {
-      siteSelect.disabled = true;
-    }
     byId("dashboard-id").value = detail.id;
     byId("dashboard-form-title").textContent = "Edit dashboard";
     byId("dashboard-name").value = detail.name || "";
     byId("dashboard-slug").value = detail.slug || "";
     byId("dashboard-html").value = html || "";
+    const publicBox = byId("dashboard-public");
+    if (publicBox) {
+      publicBox.checked = detail.is_public === true;
+    }
     populateGroupCheckboxes(byId("dashboard-groups"), groups, groupIds);
+    syncDashboardSharingControls();
     byId("dashboard-ack").checked = false;
     clearFormError("dashboard-error");
     byId("dashboard-submit").textContent = "Save dashboard";
@@ -2163,6 +2194,7 @@
       slug: detail.slug || "",
       html: html || "",
       groupIds: groupIds,
+      isPublic: detail.is_public === true,
       revision: detail.revision
     };
     const adminBlock = byId("dashboard-admin");
@@ -2215,10 +2247,11 @@
       return;
     }
     const id = byId("dashboard-id").value;
-    const siteId = byId("dashboard-site").value;
     const name = byId("dashboard-name").value.trim();
     const slug = byId("dashboard-slug").value.trim();
     const html = byId("dashboard-html").value;
+    const publicBox = byId("dashboard-public");
+    const isPublic = !!(publicBox && publicBox.checked);
     const acknowledge = byId("dashboard-ack").checked;
     if (!name) {
       showFormError("dashboard-error", "Enter a dashboard name.");
@@ -2229,16 +2262,12 @@
       return;
     }
     if (!id) {
-      if (!siteId) {
-        showFormError("dashboard-error", "Select a site for the dashboard.");
-        return;
-      }
       const createBody = {
         name: name,
         html: html,
         group_ids: selectedDashboardGroupIds(),
-        acknowledge_data_disclosure: acknowledge,
-        site_id: siteId
+        is_public: isPublic,
+        acknowledge_data_disclosure: acknowledge
       };
       if (slug) {
         createBody.slug = slug;
@@ -2289,6 +2318,10 @@
     }
     if (!sameStringSet(currentGroups, original.groupIds)) {
       body.group_ids = currentGroups;
+      changed = true;
+    }
+    if (isPublic !== original.isPublic) {
+      body.is_public = isPublic;
       changed = true;
     }
     if (!changed) {
@@ -4639,6 +4672,10 @@
     bindDisclosure("group-toggle", "group-form-body", { errorId: "group-error" });
     bindDisclosure("token-toggle", "token-form-body", { errorId: "token-error" });
     byId("dashboard-form").addEventListener("submit", onDashboardSubmit);
+    const dashboardPublic = byId("dashboard-public");
+    if (dashboardPublic) {
+      dashboardPublic.addEventListener("change", syncDashboardSharingControls);
+    }
     byId("dashboard-cancel").addEventListener("click", function () {
       resetDashboardForm();
       loadDashboardOptions();

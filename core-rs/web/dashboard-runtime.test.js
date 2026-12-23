@@ -62,6 +62,11 @@ function createRuntime(entities) {
     "data-castellan-entity": "light.hallway",
     "data-castellan-action": "toggle"
   }, "Toggle");
+  const siteButtonNode = makeElement("button", {
+    "data-castellan-entity": "site2:light.hallway",
+    "data-castellan-action": "toggle"
+  }, "Site Toggle");
+  siteButtonNode.disabled = true;
   const viewerButton = makeElement("button", {
     "data-castellan-entity": "sensor.temp",
     "data-castellan-action": "toggle"
@@ -89,7 +94,7 @@ function createRuntime(entities) {
       docListeners[type].push(fn);
     },
     querySelectorAll(selector) {
-      if (selector === "[data-castellan-entity]") return [textNode, buttonNode, viewerButton];
+      if (selector === "[data-castellan-entity]") return [textNode, buttonNode, siteButtonNode, viewerButton];
       if (selector === "[data-castellan-message-for]") return [messageNode];
       return [];
     }
@@ -142,6 +147,7 @@ function createRuntime(entities) {
   return {
     textNode,
     buttonNode,
+    siteButtonNode,
     viewerButton,
     messageNode,
     sent,
@@ -343,4 +349,31 @@ test("viewer controls are disabled and do not send network actions", () => {
   assert.equal(env.viewerButton.disabled, true);
   env.click(env.viewerButton);
   assert.equal(env.actions.length, 0);
+});
+
+test("site-qualified bindings render, control and send the full binding key", () => {
+  const env = createRuntime({
+    "sensor.temp": { state: "21.5", can_control: false, attributes: {} },
+    "light.hallway": { state: "on", can_control: true, attributes: {} },
+    "site2:light.hallway": { state: "off", can_control: true, attributes: {} }
+  });
+  assert.equal(env.siteButtonNode.disabled, false);
+  assert.equal(env.click(env.siteButtonNode), true);
+  assert.equal(env.actions.length, 1);
+  assert.equal(env.actions[0].entity_id, "site2:light.hallway");
+  assert.equal(env.actions[0].action, "toggle");
+
+  env.sendResult({
+    type: "castellan:action-result",
+    request_id: env.actions[0].request_id,
+    entity_id: "site2:light.hallway",
+    action: "toggle",
+    ok: true,
+    state: "on",
+    attributes: {},
+    can_control: true,
+    read_back: true,
+    verified: false
+  });
+  assert.equal(env.siteButtonNode.hasAttribute("aria-busy"), false);
 });

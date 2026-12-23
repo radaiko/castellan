@@ -1505,7 +1505,6 @@ async fn dashboards_crud_visibility_and_csp() {
         "/api/v1/dashboards",
         Some(&w.admin_cookie),
         Some(json!({
-            "site_id": w.site1,
             "name": "Unacknowledged Share",
             "html": html,
             "group_ids": [w.group_a.clone()]
@@ -1527,7 +1526,6 @@ async fn dashboards_crud_visibility_and_csp() {
         "/api/v1/dashboards",
         Some(&w.admin_cookie),
         Some(json!({
-            "site_id": w.site1,
             "name": "  Home Board  ",
             "html": html,
             "group_ids": [w.group_a.clone()],
@@ -1554,7 +1552,6 @@ async fn dashboards_crud_visibility_and_csp() {
         "/api/v1/dashboards",
         Some(&w.admin_cookie),
         Some(json!({
-            "site_id": w.site1,
             "name": "Board Two",
             "html": "<p>two</p>",
             "slug": "board-two",
@@ -1571,7 +1568,6 @@ async fn dashboards_crud_visibility_and_csp() {
         "/api/v1/dashboards",
         Some(&w.admin_cookie),
         Some(json!({
-            "site_id": w.site1,
             "name": "Dup",
             "html": "<p>x</p>",
             "slug": "board-two"
@@ -1581,14 +1577,14 @@ async fn dashboards_crud_visibility_and_csp() {
     assert_eq!(status, StatusCode::CONFLICT);
 
     for bad in [
-        json!({ "site_id": w.site1, "name": "", "html": "<p>x</p>" }),
-        json!({ "site_id": w.site1, "name": "bad\nname", "html": "<p>x</p>" }),
-        json!({ "site_id": w.site1, "name": "ok", "html": "" }),
-        json!({ "site_id": w.site1, "name": "ok", "html": "a".repeat(1_000_001) }),
-        json!({ "site_id": w.site1, "name": "ok", "html": "<p>x</p>", "slug": "Bad Slug" }),
-        json!({ "site_id": w.site1, "name": "ok", "html": "<p>x</p>", "slug": "UPPER" }),
-        json!({ "site_id": "no-such-site", "name": "ok", "html": "<p>x</p>" }),
-        json!({ "site_id": w.site1, "name": "ok", "html": "<p>x</p>", "group_ids": ["no-such-group"], "acknowledge_data_disclosure": true }),
+        json!({ "name": "", "html": "<p>x</p>" }),
+        json!({ "name": "bad\nname", "html": "<p>x</p>" }),
+        json!({ "name": "ok", "html": "" }),
+        json!({ "name": "ok", "html": "a".repeat(1_000_001) }),
+        json!({ "name": "ok", "html": "<p>x</p>", "slug": "Bad Slug" }),
+        json!({ "name": "ok", "html": "<p>x</p>", "slug": "UPPER" }),
+        json!({ "name": "ok", "html": "<p>site_id</p>", "site_id": "no-such-site" }),
+        json!({ "name": "ok", "html": "<p>x</p>", "group_ids": ["no-such-group"], "acknowledge_data_disclosure": true }),
     ] {
         let (status, _, body) = call(
             &w.h.app,
@@ -1727,7 +1723,7 @@ async fn dashboards_crud_visibility_and_csp() {
         (
             Method::POST,
             "/api/v1/dashboards".to_string(),
-            Some(json!({ "site_id": w.site1, "name": "x", "html": "<p>x</p>" })),
+            Some(json!({ "name": "x", "html": "<p>x</p>" })),
         ),
         (
             Method::PATCH,
@@ -1948,7 +1944,6 @@ async fn dashboard_update_revision_conflict_and_field_diff() {
         "/api/v1/dashboards",
         Some(&w.admin_cookie),
         Some(json!({
-            "site_id": w.site1,
             "name": "Shared Board",
             "html": html,
             "slug": "shared-board",
@@ -2560,7 +2555,7 @@ async fn api_tokens_and_mcp_enforcement() {
         &w.h.app,
         &admin_read_token,
         "create_dashboard",
-        json!({ "site_id": w.site1, "name": "x", "html": "<p>x</p>" }),
+        json!({ "name": "x", "html": "<p>x</p>" }),
     )
     .await;
     assert_eq!(no_write_create["isError"], true);
@@ -2574,7 +2569,7 @@ async fn api_tokens_and_mcp_enforcement() {
         &w.h.app,
         &alice_token,
         "create_dashboard",
-        json!({ "site_id": w.site1, "name": "x", "html": "<p>x</p>" }),
+        json!({ "name": "x", "html": "<p>x</p>" }),
     )
     .await;
     assert_eq!(alice_write["isError"], true);
@@ -2598,7 +2593,6 @@ async fn api_tokens_and_mcp_enforcement() {
         "/api/v1/dashboards",
         Some(&w.admin_cookie),
         Some(json!({
-            "site_id": w.site1,
             "name": "Shared Board",
             "html": "<p>shared</p>",
             "group_ids": [w.group_a.clone()],
@@ -2625,7 +2619,6 @@ async fn api_tokens_and_mcp_enforcement() {
         &admin_write_token,
         "create_dashboard",
         json!({
-            "site_id": w.site1,
             "name": "MCP Unacked",
             "html": "<h1>secret</h1>",
             "group_ids": [w.group_a.clone()]
@@ -2641,7 +2634,6 @@ async fn api_tokens_and_mcp_enforcement() {
             &admin_write_token,
             "create_dashboard",
             json!({
-                "site_id": w.site1,
                 "name": "MCP Board",
                 "html": "<h1>AI</h1>",
                 "slug": "mcp-board",
@@ -2702,7 +2694,7 @@ async fn api_tokens_and_mcp_enforcement() {
         &w.h.app,
         &admin_write_token,
         "create_dashboard",
-        json!({ "site_id": w.site1, "name": "empty", "html": "" }),
+        json!({ "name": "empty", "html": "" }),
     )
     .await;
     assert_eq!(invalid["isError"], true);
@@ -3776,7 +3768,6 @@ async fn escaped_json_with_one_megabyte_html_is_accepted() {
     // encoded, exceeding the old 4 MiB limit while remaining valid input.
     let html = "\u{0001}".repeat(1_000_000);
     let payload = json!({
-        "site_id": w.site1,
         "name": "Max Escaped HTML",
         "html": html,
         "group_ids": []
@@ -4048,11 +4039,11 @@ async fn mcp_dashboard_write_rechecks_live_token_in_transaction() {
         &state,
         &w.admin_id,
         castellan_core::dashboards::CreateDashboardInput {
-            site_id: w.site1.clone(),
             name: "revoked write".to_string(),
             html: "<p>revoked</p>".to_string(),
             slug: None,
             group_ids: None,
+            is_public: false,
             acknowledge_data_disclosure: false,
         },
         Some(&write_auth),
@@ -4084,11 +4075,11 @@ async fn mcp_dashboard_write_rechecks_live_token_in_transaction() {
         &state,
         &w.admin_id,
         castellan_core::dashboards::CreateDashboardInput {
-            site_id: w.site1.clone(),
             name: "demoted write".to_string(),
             html: "<p>demoted</p>".to_string(),
             slug: None,
             group_ids: None,
+            is_public: false,
             acknowledge_data_disclosure: false,
         },
         Some(&demoted_auth),
@@ -4119,11 +4110,11 @@ async fn mcp_dashboard_write_rechecks_live_token_in_transaction() {
         &state,
         &w.admin_id,
         castellan_core::dashboards::CreateDashboardInput {
-            site_id: w.site1.clone(),
             name: "scope write".to_string(),
             html: "<p>scope</p>".to_string(),
             slug: None,
             group_ids: None,
+            is_public: false,
             acknowledge_data_disclosure: false,
         },
         Some(&missing_scope),
@@ -4272,7 +4263,6 @@ async fn mcp_oversized_batch_and_output_caps_reject_before_effects() {
         "params": {
             "name": "create_dashboard",
             "arguments": {
-                "site_id": w.site1,
                 "name": "must not exist",
                 "html": "<p>nope</p>",
                 "slug": "must-not-exist"
@@ -4337,7 +4327,6 @@ async fn mcp_oversized_batch_and_output_caps_reject_before_effects() {
         "params": {
             "name": "create_dashboard",
             "arguments": {
-                "site_id": w.site1,
                 "name": "after cap",
                 "html": "<p>after cap</p>",
                 "slug": "after-cap"
@@ -4386,7 +4375,6 @@ async fn mcp_sequential_writes_revocation_and_batch_auth_preservation() {
         &token,
         "create_dashboard",
         json!({
-            "site_id": w.site1,
             "name": "Sequential one",
             "html": "<p>one</p>",
             "slug": "sequential-one"
@@ -4412,7 +4400,6 @@ async fn mcp_sequential_writes_revocation_and_batch_auth_preservation() {
         "params": {
             "name": "create_dashboard",
             "arguments": {
-                "site_id": w.site1,
                 "name": "Sequential two",
                 "html": "<p>two</p>",
                 "slug": "sequential-two"
@@ -4456,7 +4443,6 @@ async fn mcp_sequential_writes_revocation_and_batch_auth_preservation() {
             "params": {
                 "name": "create_dashboard",
                 "arguments": {
-                    "site_id": w.site1,
                     "name": "Batch one",
                     "html": "<p>batch one</p>",
                     "slug": "batch-one"
@@ -4470,7 +4456,6 @@ async fn mcp_sequential_writes_revocation_and_batch_auth_preservation() {
             "params": {
                 "name": "create_dashboard",
                 "arguments": {
-                    "site_id": w.site1,
                     "name": "Batch two",
                     "html": "<p>batch two</p>",
                     "slug": "batch-two"
@@ -4484,7 +4469,6 @@ async fn mcp_sequential_writes_revocation_and_batch_auth_preservation() {
             "params": {
                 "name": "create_dashboard",
                 "arguments": {
-                    "site_id": w.site1,
                     "name": "Batch three",
                     "html": "<p>batch three</p>",
                     "slug": "batch-three"
@@ -4550,7 +4534,6 @@ async fn group_membership_expansion_requires_disclosure_acknowledgement() {
         "/api/v1/dashboards",
         Some(&w.admin_cookie),
         Some(json!({
-            "site_id": w.site1,
             "name": "Group A shared board",
             "html": "<p>shared secret</p>",
             "group_ids": [w.group_a.clone()],
@@ -5191,19 +5174,21 @@ async fn live_dashboard_values_and_actions_are_permission_filtered_and_verified(
     std::env::set_var(ENV_NAME, HA_TOKEN);
     let w = setup_world().await;
 
-    let html = r#"<h1>Live</h1>
-        <span data-castellan-entity="light.hallway"></span>
-        <span data-castellan-entity="sensor.temp" data-castellan-field="attributes.unit_of_measurement"></span>
-        <span data-castellan-entity="camera.garage"></span>
-        <span data-castellan-entity="sensor.orphan"></span>
-        <button data-castellan-entity="light.hallway" data-castellan-action="toggle">Hallway</button>"#;
+    let site_prefix = format!("{}:", w.site1);
+    let html = format!(
+        r#"<h1>Live</h1>
+        <span data-castellan-entity="{site_prefix}light.hallway"></span>
+        <span data-castellan-entity="{site_prefix}sensor.temp" data-castellan-field="attributes.unit_of_measurement"></span>
+        <span data-castellan-entity="{site_prefix}camera.garage"></span>
+        <span data-castellan-entity="{site_prefix}sensor.orphan"></span>
+        <button data-castellan-entity="{site_prefix}light.hallway" data-castellan-action="toggle">Hallway</button>"#
+    );
     let (status, _, made) = call(
         &w.h.app,
         Method::POST,
         "/api/v1/dashboards",
         Some(&w.admin_cookie),
         Some(json!({
-            "site_id": w.site1,
             "name": "Live board",
             "html": html,
             "group_ids": [w.group_a.clone(), w.group_b.clone()],
@@ -5219,7 +5204,7 @@ async fn live_dashboard_values_and_actions_are_permission_filtered_and_verified(
         Method::POST,
         "/api/v1/dashboards",
         Some(&w.admin_cookie),
-        Some(json!({ "site_id": w.site1, "name": "Private live", "html": html })),
+        Some(json!({ "name": "Private live", "html": html })),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{unshared}");
@@ -5259,7 +5244,8 @@ async fn live_dashboard_values_and_actions_are_permission_filtered_and_verified(
     let alice_live = live_config(&rendered);
     let alice_entities = alice_live["entities"].as_object().unwrap();
     assert_eq!(alice_entities.len(), 1, "{alice_live}");
-    let hallway = &alice_entities["light.hallway"];
+    let light_key = format!("{site_prefix}light.hallway");
+    let hallway = &alice_entities[&light_key];
     assert_eq!(hallway["state"], "on");
     assert_eq!(hallway["live"], true);
     assert_eq!(hallway["can_control"], false);
@@ -5276,10 +5262,11 @@ async fn live_dashboard_values_and_actions_are_permission_filtered_and_verified(
     let bob_live = live_config(&String::from_utf8(body).unwrap());
     let bob_entities = bob_live["entities"].as_object().unwrap();
     assert_eq!(bob_entities.len(), 1, "{bob_live}");
-    assert_eq!(bob_entities["sensor.temp"]["state"], "21.5");
-    assert_eq!(bob_entities["sensor.temp"]["can_control"], false);
+    let temp_key = format!("{site_prefix}sensor.temp");
+    assert_eq!(bob_entities[&temp_key]["state"], "21.5");
+    assert_eq!(bob_entities[&temp_key]["can_control"], false);
 
-    // Admin sees all bound entities; the orphan (no device) is read-only.
+    // Admin sees every bound site1 entity; the orphan (no device) is read-only.
     let (status, _, body) = call_raw_cookie(
         &w.h.app,
         &format!("/api/v1/dashboards/{dash_id}/html"),
@@ -5289,13 +5276,15 @@ async fn live_dashboard_values_and_actions_are_permission_filtered_and_verified(
     assert_eq!(status, StatusCode::OK);
     let admin_live = live_config(&String::from_utf8(body).unwrap());
     let admin_entities = admin_live["entities"].as_object().unwrap();
-    assert!(admin_entities.contains_key("light.hallway"));
-    assert!(admin_entities.contains_key("sensor.temp"));
-    assert!(admin_entities.contains_key("camera.garage"));
-    assert_eq!(admin_entities["light.hallway"]["can_control"], true);
-    assert_eq!(admin_entities["sensor.orphan"]["can_control"], false);
-    assert_eq!(admin_entities["sensor.orphan"]["live"], false);
-    assert_eq!(admin_entities["sensor.orphan"]["state"], "1");
+    let camera_key = format!("{site_prefix}camera.garage");
+    let orphan_key = format!("{site_prefix}sensor.orphan");
+    assert!(admin_entities.contains_key(&light_key));
+    assert!(admin_entities.contains_key(&temp_key));
+    assert!(admin_entities.contains_key(&camera_key));
+    assert_eq!(admin_entities[&light_key]["can_control"], true);
+    assert_eq!(admin_entities[&orphan_key]["can_control"], false);
+    assert_eq!(admin_entities[&orphan_key]["live"], false);
+    assert_eq!(admin_entities[&orphan_key]["state"], "1");
 
     let service_calls =
         |mock: &MockServer| -> Vec<Value> { mock.mock.lock().unwrap().service_calls.clone() };
@@ -5354,10 +5343,15 @@ async fn live_dashboard_values_and_actions_are_permission_filtered_and_verified(
         Method::POST,
         &format!("/api/v1/dashboards/{dash_id}/actions"),
         Some(&w.admin_cookie),
-        Some(json!({ "entity_id": "light.hallway", "action": "toggle" })),
+        Some(json!({
+            "site_id": w.site1,
+            "entity_id": "light.hallway",
+            "action": "toggle"
+        })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["site_id"], w.site1);
     // Read-back reports the observed state; it does not claim the action caused
     // a transition.
     assert_eq!(result["read_back"], true);
@@ -5385,4 +5379,864 @@ async fn live_dashboard_values_and_actions_are_permission_filtered_and_verified(
     assert_eq!(status, StatusCode::OK, "{result}");
     assert_eq!(result["state"], "on");
     assert_eq!(service_calls(&w.mock).len(), 2);
+}
+
+#[tokio::test]
+async fn global_dashboards_public_access_is_exclusive_acknowledged_and_migratable() {
+    let _env = ENV_LOCK.lock().await;
+    std::env::set_var(ENV_NAME, HA_TOKEN);
+    let w = setup_world().await;
+    let html = "<h1>Global board</h1>";
+
+    // Free-for-all sharing discloses the HTML to every active user and must be
+    // acknowledged. It cannot be combined with group grants.
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::POST,
+        "/api/v1/dashboards",
+        Some(&w.admin_cookie),
+        Some(json!({
+            "name": "Public unacked",
+            "html": html,
+            "is_public": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::POST,
+        "/api/v1/dashboards",
+        Some(&w.admin_cookie),
+        Some(json!({
+            "name": "Public with groups",
+            "html": html,
+            "is_public": true,
+            "group_ids": [w.group_a.clone()],
+            "acknowledge_data_disclosure": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let saved: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dashboards")
+        .fetch_one(&w.h.pool)
+        .await
+        .unwrap();
+    assert_eq!(saved, 0);
+
+    let (status, _, dash) = call(
+        &w.h.app,
+        Method::POST,
+        "/api/v1/dashboards",
+        Some(&w.admin_cookie),
+        Some(json!({
+            "name": "Public board",
+            "html": html,
+            "is_public": true,
+            "acknowledge_data_disclosure": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{dash}");
+    assert_eq!(dash["is_public"], true);
+    assert_eq!(dash["group_ids"], json!([]));
+    let dash_id = dash["id"].as_str().unwrap().to_string();
+
+    // Every active authenticated user sees a free-for-all dashboard, including
+    // an ungrouped user; group_ids stay hidden from non-admins.
+    for cookie in [
+        &w.admin_cookie,
+        &w.alice_cookie,
+        &w.bob_cookie,
+        &w.eve_cookie,
+    ] {
+        let (status, _, list) = call(
+            &w.h.app,
+            Method::GET,
+            "/api/v1/dashboards",
+            Some(cookie),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        assert_eq!(list["dashboards"].as_array().unwrap().len(), 1, "{list}");
+        assert_eq!(list["dashboards"][0]["is_public"], true);
+    }
+    let (status, _, eve_detail) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/dashboards/{dash_id}"),
+        Some(&w.eve_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{eve_detail}");
+    assert_eq!(eve_detail["is_public"], true);
+    assert!(eve_detail.get("group_ids").is_none());
+    let (status, _, _) = call_raw_cookie(
+        &w.h.app,
+        &format!("/api/v1/dashboards/{dash_id}/html"),
+        &w.eve_cookie,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Editing shared HTML still requires an explicit acknowledgement.
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::PATCH,
+        &format!("/api/v1/dashboards/{dash_id}"),
+        Some(&w.admin_cookie),
+        Some(json!({
+            "expected_revision": 1,
+            "html": "<h1>Changed</h1>"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (status, _, patched) = call(
+        &w.h.app,
+        Method::PATCH,
+        &format!("/api/v1/dashboards/{dash_id}"),
+        Some(&w.admin_cookie),
+        Some(json!({
+            "expected_revision": 1,
+            "html": "<h1>Changed</h1>",
+            "acknowledge_data_disclosure": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    assert_eq!(patched["revision"], 2);
+    assert_eq!(patched["is_public"], true);
+
+    // Adding groups while public is rejected; switching to selected groups is
+    // explicit, acknowledged and removes free-for-all visibility.
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::PUT,
+        &format!("/api/v1/dashboards/{dash_id}/groups"),
+        Some(&w.admin_cookie),
+        Some(json!({
+            "group_ids": [w.group_a.clone()],
+            "acknowledge_data_disclosure": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::PATCH,
+        &format!("/api/v1/dashboards/{dash_id}"),
+        Some(&w.admin_cookie),
+        Some(json!({
+            "expected_revision": 2,
+            "group_ids": [w.group_a.clone()],
+            "acknowledge_data_disclosure": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (status, _, switched) = call(
+        &w.h.app,
+        Method::PATCH,
+        &format!("/api/v1/dashboards/{dash_id}"),
+        Some(&w.admin_cookie),
+        Some(json!({
+            "expected_revision": 2,
+            "is_public": false,
+            "group_ids": [w.group_a.clone()],
+            "acknowledge_data_disclosure": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{switched}");
+    assert_eq!(switched["is_public"], false);
+    assert_eq!(switched["group_ids"], json!([w.group_a.clone()]));
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/dashboards/{dash_id}"),
+        Some(&w.eve_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/dashboards/{dash_id}"),
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Switching back to free-for-all clears group grants, requires ack, and
+    // reopens visibility to all active users.
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::PATCH,
+        &format!("/api/v1/dashboards/{dash_id}"),
+        Some(&w.admin_cookie),
+        Some(json!({
+            "expected_revision": 3,
+            "is_public": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (status, _, reopened) = call(
+        &w.h.app,
+        Method::PATCH,
+        &format!("/api/v1/dashboards/{dash_id}"),
+        Some(&w.admin_cookie),
+        Some(json!({
+            "expected_revision": 3,
+            "is_public": true,
+            "acknowledge_data_disclosure": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reopened}");
+    assert_eq!(reopened["is_public"], true);
+    assert_eq!(reopened["group_ids"], json!([]));
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/dashboards/{dash_id}"),
+        Some(&w.bob_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // MCP exposes the same tri-state semantics: omitted is_public stays false,
+    // explicit true requires ack, and update can switch it back off.
+    let (status, created) =
+        create_token(&w.h, &w.admin_cookie, &w.admin_id, &["write:dashboards"]).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let token = created["token"].as_str().unwrap().to_string();
+    let mcp_public = tool_text(
+        &mcp_tool(
+            &w.h.app,
+            &token,
+            "create_dashboard",
+            json!({
+                "name": "MCP public",
+                "html": "<h1>MCP public</h1>",
+                "slug": "mcp-public",
+                "is_public": true,
+                "acknowledge_data_disclosure": true
+            }),
+        )
+        .await,
+    );
+    assert_eq!(mcp_public["is_public"], true);
+    let mcp_id = mcp_public["id"].as_str().unwrap().to_string();
+    let mcp_private = tool_text(
+        &mcp_tool(
+            &w.h.app,
+            &token,
+            "update_dashboard",
+            json!({
+                "id": mcp_id,
+                "expected_revision": 1,
+                "is_public": false
+            }),
+        )
+        .await,
+    );
+    assert_eq!(mcp_private["is_public"], false);
+}
+
+#[tokio::test]
+async fn live_bindings_and_actions_disambiguate_sites_and_authorize_per_site() {
+    let _env = ENV_LOCK.lock().await;
+    std::env::set_var(ENV_NAME, HA_TOKEN);
+    let w = setup_world().await;
+    let site1_binding = format!("{}:light.hallway", w.site1);
+    let site2_binding = format!("{}:light.hallway", w.site2);
+    let html = format!(
+        "<span data-castellan-entity=\"light.hallway\"></span>\
+         <span data-castellan-entity=\"{site1_binding}\"></span>\
+         <span data-castellan-entity=\"{site2_binding}\"></span>\
+         <button data-castellan-entity=\"light.hallway\" data-castellan-action=\"toggle\">All</button>\
+         <button data-castellan-entity=\"{site1_binding}\" data-castellan-action=\"toggle\">Site 1</button>\
+         <button data-castellan-entity=\"{site2_binding}\" data-castellan-action=\"toggle\">Site 2</button>"
+    );
+    let (status, _, dash) = call(
+        &w.h.app,
+        Method::POST,
+        "/api/v1/dashboards",
+        Some(&w.admin_cookie),
+        Some(json!({
+            "name": "Cross-site board",
+            "html": html,
+            "group_ids": [w.group_a.clone()],
+            "acknowledge_data_disclosure": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{dash}");
+    let dash_id = dash["id"].as_str().unwrap().to_string();
+
+    fn live_config(rendered: &str) -> Value {
+        let marker = "window.__CASTELLAN_LIVE__ = ";
+        let start = rendered.find(marker).expect("live config") + marker.len();
+        let end = rendered[start..]
+            .find(";</script>")
+            .expect("live config terminator")
+            + start;
+        serde_json::from_str(&rendered[start..end]).expect("valid live config JSON")
+    }
+
+    // Admin sees both sites (same entity id on each). The unqualified binding
+    // is ambiguous and omitted; explicit site-qualified bindings resolve to
+    // their respective sites.
+    let (status, _, body) = call_raw_cookie(
+        &w.h.app,
+        &format!("/api/v1/dashboards/{dash_id}/html"),
+        &w.admin_cookie,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let admin_live = live_config(&String::from_utf8(body).unwrap());
+    let admin_entities = admin_live["entities"].as_object().unwrap();
+    assert!(
+        !admin_entities.contains_key("light.hallway"),
+        "ambiguous unqualified binding must be omitted: {admin_live}"
+    );
+    assert!(admin_entities.contains_key(&site1_binding), "{admin_live}");
+    assert!(admin_entities.contains_key(&site2_binding), "{admin_live}");
+    assert_eq!(admin_entities[&site1_binding]["can_control"], true);
+    assert_eq!(admin_entities[&site2_binding]["can_control"], true);
+
+    // Alice only has a role on site1's dev1 bucket. Unqualified resolves to
+    // her one visible site, while the site2 binding is omitted entirely.
+    let (status, _, body) = call_raw_cookie(
+        &w.h.app,
+        &format!("/api/v1/dashboards/{dash_id}/html"),
+        &w.alice_cookie,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let alice_live = live_config(&String::from_utf8(body).unwrap());
+    let alice_entities = alice_live["entities"].as_object().unwrap();
+    assert_eq!(
+        alice_entities.len(),
+        2,
+        "unqualified plus site1, not site2: {alice_live}"
+    );
+    assert_eq!(alice_entities["light.hallway"]["state"], "on");
+    assert_eq!(alice_entities["light.hallway"]["can_control"], false);
+    assert!(alice_entities.contains_key(&site1_binding));
+    assert!(!alice_entities.contains_key(&site2_binding));
+
+    // Viewer cannot act, even when selecting a site explicitly.
+    let service_calls =
+        |mock: &MockServer| -> Vec<Value> { mock.mock.lock().unwrap().service_calls.clone() };
+    for site in [&w.site1, &w.site2] {
+        let (status, _, body) = call(
+            &w.h.app,
+            Method::POST,
+            &format!("/api/v1/dashboards/{dash_id}/actions"),
+            Some(&w.alice_cookie),
+            Some(json!({
+                "site_id": site,
+                "entity_id": "light.hallway",
+                "action": "toggle"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{site}: {body}");
+    }
+    assert!(service_calls(&w.mock).is_empty());
+
+    // With interacter on site1's dev1 bucket, alice can act on site1's
+    // qualified binding but not site2's (no role there), and the unqualified
+    // binding is ambiguous for an admin (two visible sites) before any call.
+    let (status, body) = set_bucket_role(
+        &w.h,
+        &w.admin_cookie,
+        &w.bucket_a,
+        &w.alice_id,
+        "interacter",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::POST,
+        &format!("/api/v1/dashboards/{dash_id}/actions"),
+        Some(&w.alice_cookie),
+        Some(json!({
+            "site_id": w.site2,
+            "entity_id": "light.hallway",
+            "action": "toggle"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, _, result) = call(
+        &w.h.app,
+        Method::POST,
+        &format!("/api/v1/dashboards/{dash_id}/actions"),
+        Some(&w.alice_cookie),
+        Some(json!({
+            "site_id": w.site1,
+            "entity_id": "light.hallway",
+            "action": "toggle"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["site_id"], w.site1);
+    assert_eq!(result["read_back"], true);
+    assert_eq!(result["verified"], false);
+    assert_eq!(result["state"], "off");
+    assert_eq!(service_calls(&w.mock).len(), 1);
+
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::POST,
+        &format!("/api/v1/dashboards/{dash_id}/actions"),
+        Some(&w.admin_cookie),
+        Some(json!({ "entity_id": "light.hallway", "action": "toggle" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "validation_error");
+    let ambiguity_message = body["error"]["message"].as_str().unwrap();
+    assert!(
+        ambiguity_message.contains("qualify the HTML binding")
+            && ambiguity_message.contains("site_id:entity_id")
+            && !ambiguity_message.contains("specify site_id"),
+        "unqualified action ambiguity must instruct qualifying the HTML binding: {ambiguity_message}"
+    );
+    assert_eq!(service_calls(&w.mock).len(), 1);
+
+    // Admin explicit site2 action targets site2's connection and is read back.
+    let (status, _, result) = call(
+        &w.h.app,
+        Method::POST,
+        &format!("/api/v1/dashboards/{dash_id}/actions"),
+        Some(&w.admin_cookie),
+        Some(json!({
+            "site_id": w.site2,
+            "entity_id": "light.hallway",
+            "action": "toggle"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["site_id"], w.site2);
+    assert_eq!(result["read_back"], true);
+    assert_eq!(result["state"], "on");
+    assert_eq!(service_calls(&w.mock).len(), 2);
+
+    // Malformed site selection and non-allowlisted domains fail closed before
+    // calling Home Assistant.
+    let invalid_requests = [
+        json!({ "site_id": "bad site", "entity_id": "light.hallway", "action": "toggle" }),
+        json!({ "site_id": "x".repeat(81), "entity_id": "light.hallway", "action": "toggle" }),
+        json!({ "site_id": w.site1, "entity_id": "lock.front", "action": "toggle" }),
+        json!({ "site_id": w.site1, "entity_id": "light.hallway", "action": "delete" }),
+    ];
+    for payload in invalid_requests {
+        let (status, _, body) = call(
+            &w.h.app,
+            Method::POST,
+            &format!("/api/v1/dashboards/{dash_id}/actions"),
+            Some(&w.admin_cookie),
+            Some(payload.clone()),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{payload}: {body}"
+        );
+    }
+    assert_eq!(service_calls(&w.mock).len(), 2);
+}
+
+#[tokio::test]
+async fn legacy_dashboards_keep_original_site_scope_across_migration_edges() {
+    let _env = ENV_LOCK.lock().await;
+    std::env::set_var(ENV_NAME, HA_TOKEN);
+    let w = setup_world().await;
+    let service_calls =
+        |mock: &MockServer| -> Vec<Value> { mock.mock.lock().unwrap().service_calls.clone() };
+
+    let legacy_html = r#"<h1>Legacy</h1>
+        <span data-castellan-entity="light.hallway"></span>
+        <button data-castellan-entity="light.hallway" data-castellan-action="toggle">Toggle</button>"#;
+    let now = "2026-01-01T00:00:00Z";
+    sqlx::query(
+        "INSERT INTO dashboards (id, name, slug, html, created_by_user_id, created_at, updated_at, \
+         revision, is_public, legacy_site_id, legacy_scoped) \
+         VALUES ('legacy-dash', 'Legacy', 'legacy', ?, ?, ?, ?, 1, 0, ?, 1)",
+    )
+    .bind(legacy_html)
+    .bind(&w.admin_id)
+    .bind(now)
+    .bind(now)
+    .bind(&w.site1)
+    .execute(&w.h.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO dashboard_group_access (dashboard_id, group_id) VALUES ('legacy-dash', ?)",
+    )
+    .bind(&w.group_a)
+    .execute(&w.h.pool)
+    .await
+    .unwrap();
+
+    async fn live(app: &Router, cookie: &str) -> Value {
+        let (status, _, body) = call(
+            app,
+            Method::GET,
+            "/api/v1/dashboards/legacy-dash/live",
+            Some(cookie),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    }
+
+    // Admin sees light.hallway on both sites. A new global dashboard would omit
+    // the ambiguous unqualified binding, but the migrated dashboard stays
+    // pinned to its original site and resolves there.
+    let admin_live = live(&w.h.app, &w.admin_cookie).await;
+    assert!(
+        admin_live["entities"].get("light.hallway").is_some(),
+        "legacy binding must resolve on its original site: {admin_live}"
+    );
+    let (status, _, result) = call(
+        &w.h.app,
+        Method::POST,
+        "/api/v1/dashboards/legacy-dash/actions",
+        Some(&w.admin_cookie),
+        Some(json!({ "entity_id": "light.hallway", "action": "toggle" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(
+        result["site_id"], w.site1,
+        "legacy unqualified action must target the original site"
+    );
+    assert_eq!(service_calls(&w.mock).len(), 1);
+
+    // Alice initially sees only site1's light. If site2 becomes her only
+    // visible site (and she can control it), the legacy binding must still
+    // target site1: it is omitted and actions are refused, never retargeted.
+    let (status, _, alice_live) = call(
+        &w.h.app,
+        Method::GET,
+        "/api/v1/dashboards/legacy-dash/live",
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{alice_live}");
+    assert!(alice_live["entities"].get("light.hallway").is_some());
+    assert_eq!(
+        alice_live["entities"]["light.hallway"]["can_control"],
+        false
+    );
+
+    let bucket_c = create_bucket(&w.h, &w.admin_cookie, "Site Two", None).await;
+    let (status, body) =
+        set_device_bucket(&w.h, &w.admin_cookie, &w.site2, "dev1", &bucket_c).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) =
+        set_bucket_role(&w.h, &w.admin_cookie, &bucket_c, &w.alice_id, "interacter").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    sqlx::query("DELETE FROM bucket_user_roles WHERE bucket_id = ? AND user_id = ?")
+        .bind(&w.bucket_a)
+        .bind(&w.alice_id)
+        .execute(&w.h.pool)
+        .await
+        .unwrap();
+
+    let (status, _, alice_live) = call(
+        &w.h.app,
+        Method::GET,
+        "/api/v1/dashboards/legacy-dash/live",
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{alice_live}");
+    assert!(
+        alice_live["entities"].get("light.hallway").is_none(),
+        "visibility change must not retarget a legacy binding to site2: {alice_live}"
+    );
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::POST,
+        "/api/v1/dashboards/legacy-dash/actions",
+        Some(&w.alice_cookie),
+        Some(json!({ "entity_id": "light.hallway", "action": "toggle" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(service_calls(&w.mock).len(), 1);
+
+    // Original entity disappears from site1 while site2 still has the same id.
+    sqlx::query("DELETE FROM entities WHERE site_id = ? AND entity_id = 'light.hallway'")
+        .bind(&w.site1)
+        .execute(&w.h.pool)
+        .await
+        .unwrap();
+    let admin_live = live(&w.h.app, &w.admin_cookie).await;
+    assert!(
+        admin_live["entities"].get("light.hallway").is_none(),
+        "disappeared original entity must fail closed, not resolve site2: {admin_live}"
+    );
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::POST,
+        "/api/v1/dashboards/legacy-dash/actions",
+        Some(&w.admin_cookie),
+        Some(json!({ "entity_id": "light.hallway", "action": "toggle" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(service_calls(&w.mock).len(), 1);
+
+    // A new dashboard is not restricted: the same unqualified binding resolves
+    // to the only remaining visible site (site2) and can act on it.
+    let (status, _, global) = call(
+        &w.h.app,
+        Method::POST,
+        "/api/v1/dashboards",
+        Some(&w.admin_cookie),
+        Some(json!({
+            "name": "Global duplicate",
+            "html": legacy_html,
+            "group_ids": [w.group_a.clone()],
+            "acknowledge_data_disclosure": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{global}");
+    let global_id = global["id"].as_str().unwrap().to_string();
+    let (status, _, global_live) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/dashboards/{global_id}/live"),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{global_live}");
+    assert!(
+        global_live["entities"].get("light.hallway").is_some(),
+        "new global dashboard must still resolve the remaining site: {global_live}"
+    );
+    let (status, _, result) = call(
+        &w.h.app,
+        Method::POST,
+        &format!("/api/v1/dashboards/{global_id}/actions"),
+        Some(&w.admin_cookie),
+        Some(json!({ "entity_id": "light.hallway", "action": "toggle" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["site_id"], w.site2);
+    assert_eq!(service_calls(&w.mock).len(), 2);
+
+    // HTML updates keep the legacy scope, while explicit site-qualified
+    // bindings in the new HTML still target their named site.
+    let updated_html = format!(
+        r#"<p>Edited</p>
+        <span data-castellan-entity="light.hallway"></span>
+        <span data-castellan-entity="{}:light.hallway"></span>"#,
+        w.site2
+    );
+    let (status, _, patched) = call(
+        &w.h.app,
+        Method::PATCH,
+        "/api/v1/dashboards/legacy-dash",
+        Some(&w.admin_cookie),
+        Some(json!({
+            "expected_revision": 1,
+            "html": updated_html,
+            "acknowledge_data_disclosure": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    assert_eq!(patched["revision"], 2);
+    let (legacy_site_id, legacy_scoped): (Option<String>, i64) = sqlx::query_as(
+        "SELECT legacy_site_id, legacy_scoped FROM dashboards WHERE id = 'legacy-dash'",
+    )
+    .fetch_one(&w.h.pool)
+    .await
+    .unwrap();
+    assert_eq!((legacy_site_id, legacy_scoped), (Some(w.site1.clone()), 1));
+
+    let admin_live = live(&w.h.app, &w.admin_cookie).await;
+    assert!(
+        admin_live["entities"].get("light.hallway").is_none(),
+        "edited HTML still pins unqualified bindings to the legacy site: {admin_live}"
+    );
+    let explicit_key = format!("{}:light.hallway", w.site2);
+    assert!(
+        admin_live["entities"].get(&explicit_key).is_some(),
+        "explicit site-qualified binding must still target site2: {admin_live}"
+    );
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::POST,
+        "/api/v1/dashboards/legacy-dash/actions",
+        Some(&w.admin_cookie),
+        Some(json!({
+            "site_id": w.site2,
+            "entity_id": "light.hallway",
+            "action": "toggle"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["site_id"], w.site2);
+    assert_eq!(service_calls(&w.mock).len(), 3);
+
+    // Deleting the former site clears only legacy_site_id; legacy_scoped
+    // remains set so unqualified bindings fail closed instead of becoming global.
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::DELETE,
+        &format!("/api/v1/sites/{}", w.site1),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (legacy_site_id, legacy_scoped): (Option<String>, i64) = sqlx::query_as(
+        "SELECT legacy_site_id, legacy_scoped FROM dashboards WHERE id = 'legacy-dash'",
+    )
+    .fetch_one(&w.h.pool)
+    .await
+    .unwrap();
+    assert_eq!(legacy_site_id, None);
+    assert_eq!(legacy_scoped, 1);
+
+    let admin_live = live(&w.h.app, &w.admin_cookie).await;
+    assert!(
+        admin_live["entities"].get("light.hallway").is_none(),
+        "deleted former site must not make a legacy binding global: {admin_live}"
+    );
+    assert!(admin_live["entities"].get(&explicit_key).is_some());
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::POST,
+        "/api/v1/dashboards/legacy-dash/actions",
+        Some(&w.admin_cookie),
+        Some(json!({ "entity_id": "light.hallway", "action": "toggle" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(service_calls(&w.mock).len(), 3);
+}
+
+#[tokio::test]
+async fn dashboard_actions_are_narrowed_to_actual_html_bindings() {
+    let _env = ENV_LOCK.lock().await;
+    std::env::set_var(ENV_NAME, HA_TOKEN);
+    let w = setup_world().await;
+    let service_calls =
+        |mock: &MockServer| -> Vec<Value> { mock.mock.lock().unwrap().service_calls.clone() };
+
+    let site2_binding = format!("{}:light.hallway", w.site2);
+    let html = format!("<span data-castellan-entity=\"{site2_binding}\"></span>");
+    let (status, _, dash) = call(
+        &w.h.app,
+        Method::POST,
+        "/api/v1/dashboards",
+        Some(&w.admin_cookie),
+        Some(json!({ "name": "Bound only to site2", "html": html })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{dash}");
+    let dash_id = dash["id"].as_str().unwrap().to_string();
+
+    // Admin can control site1's light, but this dashboard does not bind it.
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::POST,
+        &format!("/api/v1/dashboards/{dash_id}/actions"),
+        Some(&w.admin_cookie),
+        Some(json!({
+            "site_id": w.site1,
+            "entity_id": "light.hallway",
+            "action": "toggle"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(service_calls(&w.mock).is_empty());
+
+    // An entity that is not bound at all is rejected before any HA call even
+    // when the actor would otherwise be allowed to control it.
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::POST,
+        &format!("/api/v1/dashboards/{dash_id}/actions"),
+        Some(&w.admin_cookie),
+        Some(json!({ "entity_id": "light.other", "action": "toggle" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(service_calls(&w.mock).is_empty());
+
+    // The actual bound site works.
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::POST,
+        &format!("/api/v1/dashboards/{dash_id}/actions"),
+        Some(&w.admin_cookie),
+        Some(json!({
+            "site_id": w.site2,
+            "entity_id": "light.hallway",
+            "action": "toggle"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["site_id"], w.site2);
+    assert_eq!(service_calls(&w.mock).len(), 1);
+
+    // Bindings stripped by sanitization (here inside a removed script) do not
+    // count as actual dashboard bindings.
+    let hidden_html =
+        format!("<script>var x = 'data-castellan-entity=\"{site2_binding}\"';</script><p>none</p>");
+    let (status, _, hidden) = call(
+        &w.h.app,
+        Method::POST,
+        "/api/v1/dashboards",
+        Some(&w.admin_cookie),
+        Some(json!({ "name": "Script binding", "html": hidden_html })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{hidden}");
+    let hidden_id = hidden["id"].as_str().unwrap().to_string();
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::POST,
+        &format!("/api/v1/dashboards/{hidden_id}/actions"),
+        Some(&w.admin_cookie),
+        Some(json!({
+            "site_id": w.site2,
+            "entity_id": "light.hallway",
+            "action": "toggle"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(service_calls(&w.mock).len(), 1);
 }

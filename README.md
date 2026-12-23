@@ -159,40 +159,50 @@ The core is a Rust service (axum + sqlx/SQLite).
     (1–500, default 100) and
     `offset`; counts and rows are read in one transaction for
     snapshot-consistent pages. Groups no longer grant device access.
-- **Dashboards** (`/api/v1/dashboards`): admin-only authoring, editing,
-  deletion and group sharing; non-admins see a dashboard only when a group they
-  belong to is granted it. **A dashboard is an arbitrary, admin-authored HTML
-  document, not a permission-filtered view of HA data.** It can contain copied
-  privileged HA data (including AI-generated content). Dashboard group grants
-  are independent of device/bucket grants, and viewing a dashboard returns the
-  whole HTML body regardless of which devices the viewer can see. Live bindings
-  add server-filtered values and allowlisted actions on top of that document,
-  but they do not remove or filter static HTML content. Therefore sharing with
-  any group, changing the HTML of a dashboard that is already shared, or
-  expanding group membership of a group with shared dashboards (see Groups
-  above) requires `acknowledge_data_disclosure: true` from a trusted admin;
-  nothing is ever auto-shared. Static dashboard content remains a possible
-  disclosure vector via content deliberately granted to a group. Dashboard
+- **Dashboards** (`/api/v1/dashboards`): global across sites; admin-only
+  authoring, editing, deletion and sharing. Non-admins see a dashboard when a
+  group they belong to is granted it, or when it is free-for-all
+  (`is_public=true`, visible to every active authenticated account). **A
+  dashboard is an arbitrary, admin-authored HTML document, not a
+  permission-filtered view of HA data.** It can contain copied privileged HA
+  data (including AI-generated content). Dashboard grants are independent of
+  device/bucket grants, and viewing a dashboard returns the whole HTML body
+  regardless of which devices the viewer can see. Live bindings add
+  server-filtered values and allowlisted actions on top of that document, but
+  they do not remove or filter static HTML content. Therefore enabling
+  free-for-all, setting group grants, changing the HTML of a dashboard that is
+  already shared, or expanding group membership of a group with shared
+  dashboards (see Groups above) requires `acknowledge_data_disclosure: true`
+  from a trusted admin; nothing is ever auto-shared. Free-for-all and non-empty
+  group grants are mutually exclusive (switch to selected groups before adding
+  grants). Static dashboard content remains a possible disclosure vector via
+  content deliberately shared with a group or all active users. Dashboard
   markup is allowlist-sanitized and live values/actions are permission-checked
   and isolated, but copied literal content in shared HTML is still visible to
-  every group member.
-  Authoring/sharing of dashboards is deliberately restricted to admins.
+  every group member or, for free-for-all dashboards, every active signed-in
+  user. Authoring/sharing of dashboards is deliberately restricted to admins.
   - `POST /api/v1/dashboards` body
-    `{site_id, name, html, slug?, group_ids?, acknowledge_data_disclosure?}`:
-    site must exist, name 1–80 chars without control characters, slug
-    `[a-z0-9-]{1,80}` (unique; defaults to `dash-<first8uuid>`), HTML 1–1,000,000
-    bytes. `GET /api/v1/dashboards` lists paginated metadata (never the HTML
-    body) filtered by visibility; `GET /api/v1/dashboards/{id}` returns metadata
-    (plus `group_ids` for admins); `PATCH` changes
-    `name/slug/html/group_ids` and bumps `revision`. `PATCH` requires
+    `{name, html, slug?, group_ids?, is_public?, acknowledge_data_disclosure?}`:
+    name 1–80 chars without control characters, slug `[a-z0-9-]{1,80}` (unique;
+    defaults to `dash-<first8uuid>`), HTML 1–1,000,000 bytes; `is_public`
+    defaults to `false`. `GET /api/v1/dashboards` lists paginated metadata
+    (never the HTML body) filtered by visibility; `GET /api/v1/dashboards/{id}`
+    returns metadata (plus `group_ids` for admins); `PATCH` changes
+    `name/slug/html/group_ids/is_public` and bumps `revision`. `PATCH` requires
     `expected_revision` (the `revision` the editor loaded) and returns `409`
     with a clear conflict message when the stored revision differs, so
     concurrent edits cannot silently overwrite each other; a missing
-    `expected_revision` is rejected (422). `PUT /groups` also bumps `revision`
-    (the revision covers grants too). An existing slug cannot be cleared: an
-    empty `slug` is rejected (422), while omitting `slug` leaves it unchanged.
-    `DELETE` removes it; `PUT /api/v1/dashboards/{id}/groups` replaces grants
-    with `{"group_ids": [...], "acknowledge_data_disclosure"?: bool}`.
+    `expected_revision` is rejected (422). To switch a free-for-all dashboard
+    to selected groups in one PATCH, send `is_public:false` and `group_ids`
+    together; to switch back, send `is_public:true` (groups are cleared). A
+    PATCH that adds non-empty groups while the resulting state is still public
+    is rejected (422). `PUT /groups` also bumps `revision` (the revision covers
+    grants too), requires `acknowledge_data_disclosure` for non-empty grants,
+    and rejects non-empty grants on a free-for-all dashboard (clear
+    `is_public` first). An existing slug cannot be cleared: an empty `slug` is
+    rejected (422), while omitting `slug` leaves it unchanged. `DELETE` removes
+    it; `PUT /api/v1/dashboards/{id}/groups` replaces grants with
+    `{"group_ids": [...], "acknowledge_data_disclosure"?: bool}`.
   - `GET /api/v1/dashboards/{id}/html` (auth, 404 if not visible) parses the
     stored HTML with a spec-compliant HTML5 sanitizer (`ammonia`), keeping only
     an explicit allowlist of presentation tags/attributes and the
@@ -207,16 +217,23 @@ The core is a Rust service (axum + sqlx/SQLite).
     `sandbox allow-scripts; default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; img-src data:; font-src data:; media-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; child-src 'none'; object-src 'none'; worker-src 'none'; manifest-src 'none'; frame-ancestors 'self'`.
     There is deliberately no `allow-same-origin`, so the document has an
     opaque origin. Untrusted literal text in the HTML is shared with every
-    member of a granted group and is not permission-filtered; live bindings
-    are filtered per viewer. Legacy static HTML remains deliberate
-    admin-authored content and should not contain privileged copied data.
+    member of a granted group or, for free-for-all dashboards, every active
+    signed-in user, and is not permission-filtered; live bindings are filtered
+    per viewer. Legacy static HTML remains deliberate admin-authored content
+    and should not contain privileged copied data.
   - **Live bindings and actions**: the server sanitizes HTML before extracting
-    plain quoted `data-castellan-entity` bindings (valid HA entity id grammar,
-    deduplicated, at most 64). `GET /api/v1/dashboards/{id}/live` (and the
-    `/html` response) includes values only for bound entities the current
-    viewer can see through a present-device bucket role (or admin); hidden,
-    absent and non-admin orphan entities are omitted. State/attributes are
-    bounded and sanitized; failed fetches degrade to cached state. Global
+    plain quoted `data-castellan-entity` bindings. A binding is
+    `domain.object_id` (unqualified) or `site_id:domain.object_id` (explicit
+    site; site id restricted to ASCII alphanumerics, `_` and `-`, max 80 chars);
+    bindings are deduplicated and capped at 64. Unqualified bindings resolve
+    only when the entity id matches exactly one entity the viewer can see across
+    visible sites (duplicate ids on multiple visible sites are omitted, never
+    guessed); site-qualified bindings resolve only on that exact site and only
+    with the viewer's normal entity permission. `GET /api/v1/dashboards/{id}/live`
+    (and the `/html` response) includes values only for bound entities the
+    current viewer can see through a present-device bucket role (or admin);
+    hidden, absent and non-admin orphan entities are omitted. State/attributes
+    are bounded and sanitized; failed fetches degrade to cached state. Global
     admission caps live requests at 8 and outbound HA state fetches at 16, with
     429 backpressure, to bound fan-out. The built-in UI polls `/live` every 10
     seconds only while the viewer is open and document visible, updating values
@@ -225,12 +242,21 @@ The core is a Rust service (axum + sqlx/SQLite).
     dedicated `MessagePort`; it ignores replacement handshakes and never sends
     live data to an unauthenticated or navigated document. Unsupported actions
     are rejected.
-  - `POST /api/v1/dashboards/{id}/actions` body `{entity_id, action}` (auth;
-    dashboard must be visible to the caller or 404) is the only state-changing
-    HA path. `entity_id` must be a valid entity id whose domain maps to an
+  - `POST /api/v1/dashboards/{id}/actions` body `{entity_id, action, site_id?}`
+    (auth; dashboard must be visible to the caller or 404) is the only
+    state-changing HA path. The built-in runtime splits a site-qualified HTML
+    binding before calling REST, sending the plain `entity_id` plus optional
+    `site_id`. `entity_id` must be a valid entity id whose domain maps to an
     allowlisted entity type (`switch`, `light`, `fan`, `input_boolean`) and
     `action` must be `toggle`, `turn_on` or `turn_off` (otherwise 422 before any
-    HA call). The server re-checks the live principal (session/account/admin/
+    HA call). Without `site_id`, the entity id must be unambiguous among the
+    caller's visible sites; an unqualified HTML binding that matches multiple
+    sites returns 422 and the author must qualify the HTML binding as
+    `site_id:domain.object_id` (sending `site_id` does not override an
+    unqualified binding). If the same entity id is bound on multiple sites via
+    explicit bindings, omitting `site_id` also returns 422 and the caller must
+    specify `site_id`. An invalid `site_id` is rejected 422. The resolved site is included in the
+    result. The server re-checks the live principal (session/account/admin/
     bucket role/device presence) in a fresh `BEGIN IMMEDIATE` transaction just
     before the outbound call: a viewer or non-admin without a direct
     `interacter` role on the entity's present-device bucket is rejected with
@@ -308,12 +334,13 @@ The core is a Rust service (axum + sqlx/SQLite).
   - `list_dashboards` — `read:inventory`; paginated metadata only, visible
     dashboards.
   - `list_groups` — `write:dashboards` + admin token owner; paginated.
-  - `create_dashboard` (`site_id,name,html`, optional
-    `slug,group_ids,acknowledge_data_disclosure`) and `update_dashboard` (`id`,
-    required `expected_revision`, optional `name,slug,html,group_ids,acknowledge_data_disclosure`) —
+  - `create_dashboard` (`name,html`, optional
+    `slug,group_ids,is_public,acknowledge_data_disclosure`) and `update_dashboard` (`id`,
+    required `expected_revision`, optional `name,slug,html,group_ids,is_public,acknowledge_data_disclosure`) —
     `write:dashboards` + admin token owner; same validation, optimistic
     concurrency (stale `expected_revision` returns an error instead of
-    overwriting) and explicit disclosure acknowledgement as REST.
+    overwriting) and explicit disclosure acknowledgement as REST. `is_public`
+    defaults to false on create; omitting it on update leaves it unchanged.
 - **Connector** (agentless; sync is read-only): GET `/api/config` and
   `/api/states` over REST plus WebSocket registry reads (`config/entity_registry/list`,
   `device_registry/list`, `area_registry/list`, `floor_registry/list`).
@@ -391,6 +418,16 @@ The core is a Rust service (axum + sqlx/SQLite).
     device visibility. Back up the database (including any WAL/SHM sidecars if
     you stop the service) before upgrading; migration 0006 itself is one-way
     unless you restore that backup.
+  - **Migration 0008 (global dashboards)**: removes dashboard site ownership and
+    adds `is_public`; existing dashboard HTML, names, slugs, revisions and group
+    grants are preserved, and legacy dashboards remain group-scoped
+    (`is_public = 0`) rather than becoming visible to all signed-in users.
+    Migrated dashboards' unqualified live bindings stay pinned to their original
+    site; if that site is later deleted they fail closed instead of retargeting
+    another site or becoming global (explicit site-qualified bindings still
+    work). A formerly owning site's deletion after upgrade no longer deletes its
+    dashboards. Back up the database before upgrading; the schema change is
+    one-way unless you restore that backup.
 - **Not in this slice yet**: fine-grained allow/deny RBAC policy engine, audit
   log, TOTP/passkeys, OIDC, Postgres. Dashboard HTML still carries arbitrary
   admin-authored content; live bindings/actions exist through the
@@ -668,19 +705,27 @@ What the UI supports (all management areas except Dashboards live under
 Tokens and Account subtabs):
 
 - **Dashboards** — list visible dashboards and view a selected dashboard in a
-  same-origin iframe pointing at `GET /api/v1/dashboards/{id}/html`. The server
-  CSP sandbox allows only the nonce-protected trusted runtime and blocks network,
-  form and frame access; the runtime renders server-filtered live values for
-  bound entities (`data-castellan-entity` elements) and enables allowlisted
-  action controls only for admins or direct `interacter` bucket roles, posting
-  actions to the parent app for the server-checked
-  `POST /api/v1/dashboards/{id}/actions` endpoint. The UI polls live values every 10 seconds while viewing and shows the read-back state after an action.
+  sandboxed (opaque-origin) iframe pointing at `GET /api/v1/dashboards/{id}/html`.
+  The server CSP sandbox allows only the nonce-protected trusted runtime and
+  blocks network, form and frame access; the runtime renders server-filtered
+  live values for bound entities (`data-castellan-entity` elements, optionally
+  site-qualified as `site_id:domain.object_id`) and enables allowlisted action
+  controls only for admins or direct `interacter` bucket roles, posting actions
+  to the parent app for the server-checked
+  `POST /api/v1/dashboards/{id}/actions` endpoint (with `site_id` when the
+  binding is site-qualified). The UI polls live values every 10 seconds while
+  viewing and shows the read-back state after an action.
   Static HTML in the dashboard is still arbitrary admin-authored content and is
-  not filtered by device permissions. Admins can create/edit/delete metadata,
-  HTML and group grants, choosing from visible sites and all groups.
-  Setting/changing groups or HTML on a shared dashboard shows a clear warning
-  that dashboard HTML can embed copied privileged data and requires an explicit
-  acknowledgement checkbox (`acknowledge_data_disclosure`); sharing is never
+  not filtered by device permissions. Admins can create/edit/delete global
+  dashboards, HTML, and either selected-group grants or free-for-all
+  (`is_public`) sharing with all active authenticated users (the two modes are
+  mutually exclusive; when free-for-all is checked group selection is disabled
+  and group grants are cleared).
+  Setting/changing grants, enabling free-for-all, or changing HTML on a shared
+  dashboard shows a clear warning that dashboard HTML can embed copied
+  privileged data (visible to group members or all active signed-in users) and
+  requires an explicit acknowledgement checkbox (`acknowledge_data_disclosure`);
+  sharing is never
   automatic. The edit form sends only fields that actually changed (so a
   rename-only edit on a shared dashboard does not trigger the HTML/group
   disclosure acknowledgement) and sends the loaded `revision` as
@@ -758,11 +803,11 @@ names).
 | GET | `/api/v1/sites/{id}/entities` | paginated visible cached entities (`domain`, `q`, `area_id`, `limit`, `offset`) |
 | GET | `/api/v1/sites/{id}/areas` | paginated visible areas + floors (independent `area_limit`/`area_offset`, `floor_limit`/`floor_offset`; legacy `limit`/`offset` still accepted) |
 | DELETE | `/api/v1/sites/{id}` | remove site and cache (admin; cascades devices/bucket assignments) |
-| GET/POST | `/api/v1/dashboards` | paginated visible metadata / create dashboard (admin; group sharing needs ack) |
-| GET/PATCH/DELETE | `/api/v1/dashboards/{id}` | metadata / update+bump revision (admin; requires `expected_revision`, 409 on stale) / delete (admin) |
-| PUT | `/api/v1/dashboards/{id}/groups` | replace dashboard grants `{group_ids, acknowledge_data_disclosure?}` (admin) |
-| GET | `/api/v1/dashboards/{id}/html` | stored HTML plus nonce-protected live runtime with filtered config (404 if not visible; SAMEORIGIN) |
-| POST | `/api/v1/dashboards/{id}/actions` | allowlisted live action re-checked by bucket role, calls HA service and reads state back |
+| GET/POST | `/api/v1/dashboards` | paginated visible metadata (group grants or free-for-all `is_public`) / create global dashboard (admin; sharing needs ack) |
+| GET/PATCH/DELETE | `/api/v1/dashboards/{id}` | metadata / update+bump revision incl. `is_public` and grants (admin; requires `expected_revision`, 409 on stale) / delete (admin) |
+| PUT | `/api/v1/dashboards/{id}/groups` | replace dashboard grants `{group_ids, acknowledge_data_disclosure?}` (admin; cannot combine with free-for-all) |
+| GET | `/api/v1/dashboards/{id}/html` | stored HTML plus nonce-protected live runtime with filtered global config (404 if not visible; sandboxed CSP, SAMEORIGIN) |
+| POST | `/api/v1/dashboards/{id}/actions` | allowlisted live action `{entity_id, action, site_id?}` re-checked by bucket role, calls HA service on resolved site and reads state back |
 | GET/POST | `/api/v1/api-tokens` | paginated token metadata / create token (admin; plaintext once) |
 | DELETE | `/api/v1/api-tokens/{id}` | revoke token (admin) |
 | POST | `/mcp` | scoped MCP JSON-RPC endpoint (`Authorization: Bearer <token>`) |
@@ -797,11 +842,11 @@ curl -s -b cookies.txt \
   "localhost:8080/api/v1/sites/$SITE_ID/devices/$DEVICE_ID/bucket"
 curl -s -b cookies.txt "localhost:8080/api/v1/sites/$SITE_ID/devices"
 
-# Create a dashboard visible to that group (explicit disclosure ack required);
+# Create a global dashboard visible to that group (explicit disclosure ack required);
 # fetch metadata and sandboxed HTML.
 curl -s -b cookies.txt -X POST localhost:8080/api/v1/dashboards \
   -H 'content-type: application/json' \
-  -d '{"site_id":"'"$SITE_ID"'","name":"Home","slug":"home", \
+  -d '{"name":"Home","slug":"home", \
        "html":"<h1>Home</h1>","group_ids":["'"$GROUP_ID"'"], \
        "acknowledge_data_disclosure":true}'
 curl -s -b cookies.txt "localhost:8080/api/v1/dashboards/$DASH_ID"

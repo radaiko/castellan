@@ -18,12 +18,12 @@ pub const MAX_JSON_BODY_BYTES: usize = 6 * MAX_HTML_BYTES + 64 * 1024;
 pub const MAX_GROUPS: usize = 100;
 
 const ACK_HINT: &str = "non-admin dashboard sharing requires acknowledge_data_disclosure=true \
-    from a trusted admin confirming the HTML contains no data those groups may not see";
+    from a trusted admin confirming the HTML contains no privileged data that \
+    group or all-user viewers may not see";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DashboardView {
     pub id: String,
-    pub site_id: String,
     pub name: String,
     pub slug: String,
     pub created_by_user_id: Option<String>,
@@ -31,16 +31,36 @@ pub struct DashboardView {
     pub updated_at: String,
     pub revision: i64,
     pub has_html: bool,
+    pub is_public: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group_ids: Option<Vec<String>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DashboardScope {
+    /// A dashboard created after global dashboards shipped: unqualified
+    /// bindings resolve across the viewer's visible sites.
+    Global,
+    /// A migrated dashboard whose unqualified bindings stay pinned to the
+    /// site that owned it before migration.
+    LegacySite(String),
+    /// A migrated dashboard whose original site was deleted. The legacy flag
+    /// remains set, so unqualified bindings fail closed rather than becoming
+    /// global and retargeting another site.
+    LegacySiteRemoved,
+}
+
+pub struct StoredDashboard {
+    pub html: String,
+    pub scope: DashboardScope,
+}
+
 pub struct CreateDashboardInput {
-    pub site_id: String,
     pub name: String,
     pub html: String,
     pub slug: Option<String>,
     pub group_ids: Option<Vec<String>>,
+    pub is_public: bool,
     pub acknowledge_data_disclosure: bool,
 }
 
@@ -53,6 +73,7 @@ pub struct UpdateDashboardInput {
     pub slug: Option<String>,
     pub html: Option<String>,
     pub group_ids: Option<Vec<String>>,
+    pub is_public: Option<bool>,
     pub acknowledge_data_disclosure: bool,
 }
 
@@ -170,14 +191,13 @@ async fn validate_group_ids_in(
     crate::visibility::validate_group_ids(conn, raw).await
 }
 
-const DASHBOARD_COLUMNS: &str = "id, site_id, name, slug, \
+const DASHBOARD_COLUMNS: &str = "id, name, slug, \
     CASE WHEN length(html) > 0 THEN 1 ELSE 0 END AS has_html, \
-    created_by_user_id, created_at, updated_at, revision";
+    created_by_user_id, created_at, updated_at, revision, is_public";
 
 fn dashboard_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<DashboardView, sqlx::Error> {
     Ok(DashboardView {
         id: row.try_get("id")?,
-        site_id: row.try_get("site_id")?,
         name: row.try_get("name")?,
         slug: row.try_get("slug")?,
         created_by_user_id: row.try_get("created_by_user_id")?,
@@ -185,6 +205,7 @@ fn dashboard_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<DashboardView, sq
         updated_at: row.try_get("updated_at")?,
         revision: row.try_get("revision")?,
         has_html: row.try_get::<i64, _>("has_html")? != 0,
+        is_public: row.try_get::<i64, _>("is_public")? != 0,
         group_ids: None,
     })
 }
@@ -223,7 +244,7 @@ pub async fn list_dashboards(
         (total, rows)
     } else {
         let total: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM dashboards d WHERE EXISTS ( \
+            "SELECT COUNT(*) FROM dashboards d WHERE d.is_public = 1 OR EXISTS ( \
                SELECT 1 FROM dashboard_group_access dga \
                JOIN group_members gm ON gm.group_id = dga.group_id \
                WHERE dga.dashboard_id = d.id AND gm.user_id = ? \
@@ -234,7 +255,7 @@ pub async fn list_dashboards(
         .await?;
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {DASHBOARD_COLUMNS} FROM dashboards d \
-             WHERE EXISTS ( \
+             WHERE d.is_public = 1 OR EXISTS ( \
                SELECT 1 FROM dashboard_group_access dga \
                JOIN group_members gm ON gm.group_id = dga.group_id \
                WHERE dga.dashboard_id = d.id AND gm.user_id = ? \
@@ -271,11 +292,11 @@ pub async fn get_dashboard(
         .await?
     } else {
         sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT {DASHBOARD_COLUMNS} FROM dashboards d WHERE d.id = ? AND EXISTS ( \
+            "SELECT {DASHBOARD_COLUMNS} FROM dashboards d WHERE d.id = ? AND (d.is_public = 1 OR EXISTS ( \
                SELECT 1 FROM dashboard_group_access dga \
                JOIN group_members gm ON gm.group_id = dga.group_id \
                WHERE dga.dashboard_id = d.id AND gm.user_id = ? \
-             )"
+             ))"
         )))
         .bind(id)
         .bind(&user.id)
@@ -293,30 +314,45 @@ pub async fn get_dashboard(
     Ok(Some(view))
 }
 
-pub async fn get_dashboard_html(
+pub async fn get_dashboard_content(
     state: &AppState,
     id: &str,
     user: &UserView,
-) -> Result<Option<String>, AppError> {
-    let html: Option<String> = if user.is_admin {
-        sqlx::query_scalar("SELECT html FROM dashboards WHERE id = ?")
+) -> Result<Option<StoredDashboard>, AppError> {
+    let row = if user.is_admin {
+        sqlx::query("SELECT html, legacy_site_id, legacy_scoped FROM dashboards WHERE id = ?")
             .bind(id)
             .fetch_optional(&state.pool)
             .await?
     } else {
-        sqlx::query_scalar(
-            "SELECT d.html FROM dashboards d WHERE d.id = ? AND EXISTS ( \
+        sqlx::query(
+            "SELECT d.html, d.legacy_site_id, d.legacy_scoped FROM dashboards d \
+             WHERE d.id = ? AND (d.is_public = 1 OR EXISTS ( \
                SELECT 1 FROM dashboard_group_access dga \
                JOIN group_members gm ON gm.group_id = dga.group_id \
                WHERE dga.dashboard_id = d.id AND gm.user_id = ? \
-             )",
+             ))",
         )
         .bind(id)
         .bind(&user.id)
         .fetch_optional(&state.pool)
         .await?
     };
-    Ok(html)
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let html: String = row.try_get("html")?;
+    let legacy_scoped: i64 = row.try_get("legacy_scoped")?;
+    let legacy_site_id: Option<String> = row.try_get("legacy_site_id")?;
+    let scope = if legacy_scoped != 0 {
+        match legacy_site_id {
+            Some(site_id) => DashboardScope::LegacySite(site_id),
+            None => DashboardScope::LegacySiteRemoved,
+        }
+    } else {
+        DashboardScope::Global
+    };
+    Ok(Some(StoredDashboard { html, scope }))
 }
 
 async fn insert_dashboard_groups(
@@ -348,19 +384,15 @@ pub async fn create_dashboard(
         Some(raw) => Some(validate_slug(raw)?),
         None => None,
     };
-    let site_exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM sites WHERE id = ?")
-        .bind(&input.site_id)
-        .fetch_optional(&state.pool)
-        .await?;
-    if site_exists.is_none() {
-        return Err(AppError::Unprocessable(
-            "site_id does not reference an existing site".to_string(),
-        ));
-    }
-
+    let is_public = input.is_public;
     let group_ids = input.group_ids.unwrap_or_default();
     validate_raw_group_ids(&group_ids)?;
-    if !group_ids.is_empty() && !input.acknowledge_data_disclosure {
+    if is_public && !group_ids.is_empty() {
+        return Err(AppError::Unprocessable(
+            "free-for-all dashboards cannot also have group grants".to_string(),
+        ));
+    }
+    if (is_public || !group_ids.is_empty()) && !input.acknowledge_data_disclosure {
         return Err(AppError::Unprocessable(ACK_HINT.to_string()));
     }
 
@@ -382,17 +414,17 @@ pub async fn create_dashboard(
     };
     let result = sqlx::query(
         "INSERT INTO dashboards \
-         (id, site_id, name, slug, html, created_by_user_id, created_at, updated_at, revision) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)",
+         (id, name, slug, html, created_by_user_id, created_at, updated_at, revision, is_public) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)",
     )
     .bind(&id)
-    .bind(&input.site_id)
     .bind(&name)
     .bind(&slug)
     .bind(&html)
     .bind(created_by_user_id)
     .bind(&now)
     .bind(&now)
+    .bind(is_public)
     .execute(&mut *tx)
     .await;
     match result {
@@ -440,10 +472,11 @@ pub async fn update_dashboard(
         tx.rollback().await?;
         return Err(err);
     }
-    let row = sqlx::query("SELECT name, slug, html, revision FROM dashboards WHERE id = ?")
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?;
+    let row =
+        sqlx::query("SELECT name, slug, html, revision, is_public FROM dashboards WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
     let Some(row) = row else {
         tx.rollback().await?;
         return Err(AppError::NotFound("dashboard not found".to_string()));
@@ -452,6 +485,7 @@ pub async fn update_dashboard(
     let old_slug: String = row.try_get("slug")?;
     let old_html: String = row.try_get("html")?;
     let current_revision: i64 = row.try_get("revision")?;
+    let old_public = row.try_get::<i64, _>("is_public")? != 0;
     if input.expected_revision != current_revision {
         tx.rollback().await?;
         return Err(AppError::Conflict(format!(
@@ -501,33 +535,47 @@ pub async fn update_dashboard(
         },
         None => None,
     };
+    let resulting_public = input.is_public.unwrap_or(old_public);
+    if validated_groups.as_ref().is_some_and(|ids| !ids.is_empty()) && resulting_public {
+        tx.rollback().await?;
+        return Err(AppError::Unprocessable(
+            "free-for-all dashboards cannot also have group grants".to_string(),
+        ));
+    }
 
     // Fail closed on disclosure: changing the HTML of a dashboard that is (or
-    // remains) shared with non-admin groups, or adding group grants, requires
-    // an explicit trusted-admin acknowledgement each time.
+    // remains) shared with non-admin groups or all users, switching sharing on,
+    // or setting non-empty group grants requires an explicit trusted-admin
+    // acknowledgement each time.
     let existing_groups: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM dashboard_group_access WHERE dashboard_id = ?")
             .bind(id)
             .fetch_one(&mut *tx)
             .await?;
-    let resulting_shared = match &validated_groups {
-        Some(ids) => !ids.is_empty(),
-        None => existing_groups > 0,
+    let resulting_groups = match &validated_groups {
+        Some(ids) => ids.len() as i64,
+        None if resulting_public => 0,
+        None => existing_groups,
     };
-    let adding_groups = validated_groups.as_ref().is_some_and(|ids| !ids.is_empty());
+    let resulting_shared = resulting_public || resulting_groups > 0;
+    let enabling_public = resulting_public && !old_public;
+    let setting_groups = validated_groups.as_ref().is_some_and(|ids| !ids.is_empty());
     let changing_html_on_shared = resulting_shared && input.html.is_some();
-    if (adding_groups || changing_html_on_shared) && !input.acknowledge_data_disclosure {
+    if (enabling_public || setting_groups || changing_html_on_shared)
+        && !input.acknowledge_data_disclosure
+    {
         tx.rollback().await?;
         return Err(AppError::Unprocessable(ACK_HINT.to_string()));
     }
 
     let result = sqlx::query(
-        "UPDATE dashboards SET name = ?, slug = ?, html = ?, updated_at = ?, \
+        "UPDATE dashboards SET name = ?, slug = ?, html = ?, is_public = ?, updated_at = ?, \
          revision = revision + 1 WHERE id = ? AND revision = ?",
     )
     .bind(&name)
     .bind(&slug)
     .bind(&html)
+    .bind(resulting_public)
     .bind(crate::auth::now_iso())
     .bind(id)
     .bind(input.expected_revision)
@@ -551,12 +599,13 @@ pub async fn update_dashboard(
         }
         Err(err) => return Err(err.into()),
     }
-    if let Some(group_ids) = validated_groups {
+    if resulting_public || validated_groups.is_some() {
+        let groups_to_write = validated_groups.unwrap_or_default();
         sqlx::query("DELETE FROM dashboard_group_access WHERE dashboard_id = ?")
             .bind(id)
             .execute(&mut *tx)
             .await?;
-        insert_dashboard_groups(&mut tx, id, &group_ids).await?;
+        insert_dashboard_groups(&mut tx, id, &groups_to_write).await?;
     }
     let created_by: Option<String> =
         sqlx::query_scalar("SELECT created_by_user_id FROM dashboards WHERE id = ?")
@@ -601,14 +650,17 @@ pub async fn set_dashboard_groups(
         tx.rollback().await?;
         return Err(err);
     }
-    let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM dashboards WHERE id = ?")
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?;
-    if exists.is_none() {
+    let exists: Option<i64> = sqlx::query_scalar(
+        "SELECT CASE WHEN is_public = 1 THEN 2 ELSE 1 END FROM dashboards WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(exists) = exists else {
         tx.rollback().await?;
         return Ok(None);
-    }
+    };
+    let is_public = exists == 2;
     let group_ids = match validate_group_ids_in(&mut tx, raw_group_ids).await {
         Ok(ids) => ids,
         Err(err) => {
@@ -616,6 +668,13 @@ pub async fn set_dashboard_groups(
             return Err(err);
         }
     };
+    if is_public && !group_ids.is_empty() {
+        tx.rollback().await?;
+        return Err(AppError::Unprocessable(
+            "free-for-all dashboards cannot also have group grants; switch to selected groups first"
+                .to_string(),
+        ));
+    }
     if !group_ids.is_empty() && !acknowledge_data_disclosure {
         tx.rollback().await?;
         return Err(AppError::Unprocessable(ACK_HINT.to_string()));

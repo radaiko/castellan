@@ -134,6 +134,14 @@ fn optional_bool(args: &Value, key: &str) -> Result<bool, String> {
     }
 }
 
+fn optional_optional_bool(args: &Value, key: &str) -> Result<Option<bool>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(v)) => Ok(Some(*v)),
+        Some(_) => Err(format!("{key} must be a boolean")),
+    }
+}
+
 fn optional_i64(args: &Value, key: &str) -> Result<Option<i64>, String> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -254,11 +262,10 @@ fn tools_definition() -> Value {
         },
         {
             "name": "create_dashboard",
-            "description": "Create a sandboxed HTML dashboard (requires write:dashboards and an admin token owner). Sharing with non-admin groups requires acknowledge_data_disclosure=true from a trusted admin; dashboard HTML can contain copied privileged HA data and is NOT permission-filtered for viewers.",
+            "description": "Create a sandboxed HTML dashboard spanning all sites (requires write:dashboards and an admin token owner). Sharing with non-admin groups or all active users (is_public=true) requires acknowledge_data_disclosure=true from a trusted admin; dashboard HTML can contain copied privileged HA data and is NOT permission-filtered for viewers.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "site_id": { "type": "string" },
                     "name": { "type": "string" },
                     "html": { "type": "string" },
                     "slug": { "type": "string" },
@@ -266,15 +273,16 @@ fn tools_definition() -> Value {
                         "type": "array",
                         "items": { "type": "string" }
                     },
+                    "is_public": { "type": "boolean" },
                     "acknowledge_data_disclosure": { "type": "boolean" }
                 },
-                "required": ["site_id", "name", "html"],
+                "required": ["name", "html"],
                 "additionalProperties": false
             }
         },
         {
             "name": "update_dashboard",
-            "description": "Update a dashboard's name, slug, HTML and/or group grants (requires write:dashboards and an admin token owner). expected_revision is required and must match the dashboard's current revision; a stale revision returns an error instead of overwriting another edit. Adding group grants or changing HTML of a shared dashboard requires acknowledge_data_disclosure=true.",
+            "description": "Update a dashboard's name, slug, HTML, free-for-all access and/or group grants (requires write:dashboards and an admin token owner). expected_revision is required and must match the dashboard's current revision; a stale revision returns an error instead of overwriting another edit. Free-for-all access and group grants are exclusive. Enabling free-for-all, adding group grants, or changing HTML of a shared dashboard requires acknowledge_data_disclosure=true.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -287,6 +295,7 @@ fn tools_definition() -> Value {
                         "type": "array",
                         "items": { "type": "string" }
                     },
+                    "is_public": { "type": "boolean" },
                     "acknowledge_data_disclosure": { "type": "boolean" }
                 },
                 "required": ["id", "expected_revision"],
@@ -480,22 +489,29 @@ async fn call_tool(
         }
         "create_dashboard" => {
             require_write_admin(auth)?;
-            let site_id = required_string(args, "site_id")?;
+            if args.get("site_id").is_some() {
+                return Err(
+                    "site_id is no longer accepted for dashboards (dashboards are global)"
+                        .to_string()
+                        .into(),
+                );
+            }
             let name = required_string(args, "name")?;
             let html = required_string(args, "html")?;
             let slug = optional_string(args, "slug")?;
             let group_ids = optional_group_ids(args)?;
+            let is_public = optional_optional_bool(args, "is_public")?.unwrap_or(false);
             let acknowledge_data_disclosure = optional_bool(args, "acknowledge_data_disclosure")?;
             let write_auth = WriteAuth::token(&auth.token_hash, SCOPE_WRITE_DASHBOARDS, true);
             let view = dashboards::create_dashboard(
                 state,
                 &auth.user.id,
                 CreateDashboardInput {
-                    site_id,
                     name,
                     html,
                     slug,
                     group_ids,
+                    is_public,
                     acknowledge_data_disclosure,
                 },
                 Some(&write_auth),
@@ -508,6 +524,13 @@ async fn call_tool(
         }
         "update_dashboard" => {
             require_write_admin(auth)?;
+            if args.get("site_id").is_some() {
+                return Err(
+                    "site_id is no longer accepted for dashboards (dashboards are global)"
+                        .to_string()
+                        .into(),
+                );
+            }
             let id = required_string(args, "id")?;
             let expected_revision = optional_i64(args, "expected_revision")?
                 .ok_or_else(|| "expected_revision is required for dashboard updates".to_string())?;
@@ -515,6 +538,7 @@ async fn call_tool(
             let slug = optional_string(args, "slug")?;
             let html = optional_string(args, "html")?;
             let group_ids = optional_group_ids(args)?;
+            let is_public = optional_optional_bool(args, "is_public")?;
             let acknowledge_data_disclosure = optional_bool(args, "acknowledge_data_disclosure")?;
             let write_auth = WriteAuth::token(&auth.token_hash, SCOPE_WRITE_DASHBOARDS, true);
             let view = dashboards::update_dashboard(
@@ -526,6 +550,7 @@ async fn call_tool(
                     slug,
                     html,
                     group_ids,
+                    is_public,
                     acknowledge_data_disclosure,
                 },
                 Some(&write_auth),

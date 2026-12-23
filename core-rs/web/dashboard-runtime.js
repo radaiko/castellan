@@ -20,7 +20,7 @@
   ACTIONS.toggle = true;
   ACTIONS.turn_on = true;
   ACTIONS.turn_off = true;
-  var ENTITY_RE = /^[a-z_][a-z0-9_]*\.[a-z0-9_]+$/;
+  var ENTITY_RE = /^(?:[A-Za-z0-9_-]{1,80}:)?[a-z_][a-z0-9_]*\.[a-z0-9_]+$/;
   var REQUEST_RE = /^[A-Za-z0-9_-]{8,80}$/;
   var pending = Object.create(null);
   var entities = sanitizeEntities(config.entities);

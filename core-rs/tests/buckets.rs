@@ -181,7 +181,7 @@ async fn seeded_pre_0006_pool(path: &Path) -> SqlitePool {
     }
     sqlx::query(
         "INSERT INTO dashboards (id, site_id, name, slug, html, created_by_user_id, created_at, updated_at, revision) \
-         VALUES ('d1', 's1', 'Shared', 'shared', '<h1>Shared</h1>', 'u-admin', ?, ?, 1)",
+         VALUES ('d1', 's1', 'Shared', 'shared', '<h1>Shared</h1><span data-castellan-entity=\"light.hallway\"></span>', 'u-admin', ?, ?, 1)",
     )
     .bind(now)
     .bind(now)
@@ -248,7 +248,16 @@ async fn populated_pre_0006_upgrade_assigns_every_device_to_unassigned_and_drops
             .unwrap();
     assert_eq!(
         migration_versions,
-        vec![(1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (6, 1), (7, 1)],
+        vec![
+            (1, 1),
+            (2, 1),
+            (3, 1),
+            (4, 1),
+            (5, 1),
+            (6, 1),
+            (7, 1),
+            (8, 1)
+        ],
         "upgrade must preserve migration history and apply remaining migrations exactly once"
     );
 
@@ -343,6 +352,57 @@ async fn populated_pre_0006_upgrade_assigns_every_device_to_unassigned_and_drops
         dashboard_grants, 1,
         "existing dashboard group sharing must be preserved"
     );
+    let dashboard_columns: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('dashboards') ORDER BY cid")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert!(
+        dashboard_columns.contains(&"is_public".to_string()),
+        "migration 0008 must add is_public: {dashboard_columns:?}"
+    );
+    assert!(
+        !dashboard_columns.contains(&"site_id".to_string()),
+        "migration 0008 must remove dashboard site ownership: {dashboard_columns:?}"
+    );
+    assert!(
+        dashboard_columns.contains(&"legacy_site_id".to_string())
+            && dashboard_columns.contains(&"legacy_scoped".to_string()),
+        "migration 0008 must preserve legacy binding scope metadata: {dashboard_columns:?}"
+    );
+    let (dashboard_name, dashboard_html, is_public, legacy_site_id, legacy_scoped): (
+        String,
+        String,
+        i64,
+        Option<String>,
+        i64,
+    ) = sqlx::query_as(
+        "SELECT name, html, is_public, legacy_site_id, legacy_scoped FROM dashboards WHERE id = 'd1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(dashboard_name, "Shared");
+    assert_eq!(
+        dashboard_html,
+        "<h1>Shared</h1><span data-castellan-entity=\"light.hallway\"></span>"
+    );
+    assert_eq!(
+        is_public, 0,
+        "legacy dashboards must remain group-scoped, not become free-for-all"
+    );
+    assert_eq!(
+        (legacy_site_id, legacy_scoped),
+        (Some("s1".to_string()), 1),
+        "migrated dashboards must stay pinned to their former site"
+    );
+    let grant: (String, String) = sqlx::query_as(
+        "SELECT dashboard_id, group_id FROM dashboard_group_access WHERE dashboard_id = 'd1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(grant, ("d1".to_string(), "g-viewers".to_string()));
 
     // The bucket column is now mandatory, and Unassigned cannot be deleted
     // while devices still reference it.
@@ -372,6 +432,29 @@ async fn populated_pre_0006_upgrade_assigns_every_device_to_unassigned_and_drops
     assert!(
         delete_system.is_err(),
         "Unassigned must not be deletable while devices reference it"
+    );
+
+    // Global dashboards survive deletion of the site that formerly owned them.
+    sqlx::query("DELETE FROM sites WHERE id = 's1'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let remaining_dashboard: (String, String, i64, Option<String>, i64) = sqlx::query_as(
+        "SELECT name, html, is_public, legacy_site_id, legacy_scoped FROM dashboards WHERE id = 'd1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        remaining_dashboard,
+        (
+            "Shared".to_string(),
+            "<h1>Shared</h1><span data-castellan-entity=\"light.hallway\"></span>".to_string(),
+            0,
+            None,
+            1
+        ),
+        "deleting the former site clears only the FK; legacy_scoped stays set so unqualified bindings fail closed"
     );
 }
 
