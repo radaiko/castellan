@@ -45,6 +45,10 @@ pub struct CreateDashboardInput {
 }
 
 pub struct UpdateDashboardInput {
+    /// Revision the caller loaded before editing. Updates are optimistic-
+    /// concurrency checked inside the write transaction; a stale value returns
+    /// 409 instead of silently overwriting another admin's changes.
+    pub expected_revision: i64,
     pub name: Option<String>,
     pub slug: Option<String>,
     pub html: Option<String>,
@@ -436,7 +440,7 @@ pub async fn update_dashboard(
         tx.rollback().await?;
         return Err(err);
     }
-    let row = sqlx::query("SELECT name, slug, html FROM dashboards WHERE id = ?")
+    let row = sqlx::query("SELECT name, slug, html, revision FROM dashboards WHERE id = ?")
         .bind(id)
         .fetch_optional(&mut *tx)
         .await?;
@@ -447,6 +451,15 @@ pub async fn update_dashboard(
     let old_name: String = row.try_get("name")?;
     let old_slug: String = row.try_get("slug")?;
     let old_html: String = row.try_get("html")?;
+    let current_revision: i64 = row.try_get("revision")?;
+    if input.expected_revision != current_revision {
+        tx.rollback().await?;
+        return Err(AppError::Conflict(format!(
+            "dashboard revision conflict: expected revision {}, current revision {}; \
+             reload the dashboard and retry",
+            input.expected_revision, current_revision
+        )));
+    }
 
     let name = match &input.name {
         Some(raw) => match validate_name(raw) {
@@ -510,20 +523,25 @@ pub async fn update_dashboard(
 
     let result = sqlx::query(
         "UPDATE dashboards SET name = ?, slug = ?, html = ?, updated_at = ?, \
-         revision = revision + 1 WHERE id = ?",
+         revision = revision + 1 WHERE id = ? AND revision = ?",
     )
     .bind(&name)
     .bind(&slug)
     .bind(&html)
     .bind(crate::auth::now_iso())
     .bind(id)
+    .bind(input.expected_revision)
     .execute(&mut *tx)
     .await;
     match result {
         Ok(done) if done.rows_affected() == 1 => {}
         Ok(_) => {
             tx.rollback().await?;
-            return Err(AppError::NotFound("dashboard not found".to_string()));
+            return Err(AppError::Conflict(format!(
+                "dashboard revision conflict: expected revision {}; \
+                 reload the dashboard and retry",
+                input.expected_revision
+            )));
         }
         Err(err) if is_unique_violation(&err) => {
             tx.rollback().await?;
@@ -607,6 +625,11 @@ pub async fn set_dashboard_groups(
         .execute(&mut *tx)
         .await?;
     insert_dashboard_groups(&mut tx, id, &group_ids).await?;
+    sqlx::query("UPDATE dashboards SET revision = revision + 1, updated_at = ? WHERE id = ?")
+        .bind(crate::auth::now_iso())
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
     let created_by: Option<String> =
         sqlx::query_scalar("SELECT created_by_user_id FROM dashboards WHERE id = ?")
             .bind(id)

@@ -270,12 +270,14 @@ fn tools_definition() -> Value {
         },
         {
             "name": "update_dashboard",
-            "description": "Update a dashboard's name, HTML and/or group grants (requires write:dashboards and an admin token owner). Adding group grants or changing HTML of a shared dashboard requires acknowledge_data_disclosure=true.",
+            "description": "Update a dashboard's name, slug, HTML and/or group grants (requires write:dashboards and an admin token owner). expected_revision is required and must match the dashboard's current revision; a stale revision returns an error instead of overwriting another edit. Adding group grants or changing HTML of a shared dashboard requires acknowledge_data_disclosure=true.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "id": { "type": "string" },
+                    "expected_revision": { "type": "integer" },
                     "name": { "type": "string" },
+                    "slug": { "type": "string" },
                     "html": { "type": "string" },
                     "group_ids": {
                         "type": "array",
@@ -283,7 +285,7 @@ fn tools_definition() -> Value {
                     },
                     "acknowledge_data_disclosure": { "type": "boolean" }
                 },
-                "required": ["id"],
+                "required": ["id", "expected_revision"],
                 "additionalProperties": false
             }
         }
@@ -492,7 +494,10 @@ async fn call_tool(
         "update_dashboard" => {
             require_write_admin(auth)?;
             let id = required_string(args, "id")?;
+            let expected_revision = optional_i64(args, "expected_revision")?
+                .ok_or_else(|| "expected_revision is required for dashboard updates".to_string())?;
             let name = optional_string(args, "name")?;
+            let slug = optional_string(args, "slug")?;
             let html = optional_string(args, "html")?;
             let group_ids = optional_group_ids(args)?;
             let acknowledge_data_disclosure = optional_bool(args, "acknowledge_data_disclosure")?;
@@ -501,8 +506,9 @@ async fn call_tool(
                 state,
                 &id,
                 UpdateDashboardInput {
+                    expected_revision,
                     name,
-                    slug: None,
+                    slug,
                     html,
                     group_ids,
                     acknowledge_data_disclosure,

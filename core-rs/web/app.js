@@ -1,0 +1,2059 @@
+/* Castellan built-in admin UI. Source-available, All Rights Reserved (see LICENSE). */
+(function () {
+  "use strict";
+
+  const PAGE_SIZE = 100;
+  const OPTION_PAGE_SIZE = 500;
+  const MAX_OPTION_PAGES = 50;
+  const TABS = ["dashboards", "sites", "users", "tokens", "account"];
+  const SAFE_PROPERTIES = {
+    class: true,
+    id: true,
+    type: true,
+    value: true,
+    placeholder: true,
+    title: true,
+    role: true,
+    name: true,
+    for: true,
+    maxlength: true,
+    minlength: true,
+    pattern: true,
+    autocomplete: true,
+    spellcheck: true,
+    tabindex: true,
+    checked: true,
+    disabled: true,
+    hidden: true,
+    selected: true,
+    readOnly: true
+  };
+  const SAFE_ATTRIBUTE_PREFIXES = ["aria-", "data-"];
+
+  const state = {
+    user: null,
+    activeTab: "dashboards",
+    selectedDashboardId: null,
+    selectedSiteId: null,
+    selectedSiteName: "",
+    selectedGroupId: null,
+    selectedGroupName: "",
+    dashboardOriginal: null,
+    dashboardEditGeneration: 0,
+    deviceListGeneration: 0,
+    offsets: {
+      dashboards: 0,
+      sites: 0,
+      devices: 0,
+      users: 0,
+      groups: 0,
+      tokens: 0
+    },
+    tokenUsers: []
+  };
+
+  function byId(id) {
+    return document.getElementById(id);
+  }
+
+  function isAdmin() {
+    return !!(state.user && state.user.is_admin);
+  }
+
+  function clearNode(node) {
+    if (node) {
+      node.textContent = "";
+    }
+  }
+
+  function assertSafeProperty(key) {
+    if (typeof key !== "string" || !key) {
+      throw new Error("Unsafe attribute is not allowed");
+    }
+    const lower = key.toLowerCase();
+    if (lower.indexOf("on") === 0 || lower === "style") {
+      throw new Error("Unsafe attribute is not allowed");
+    }
+    if (SAFE_PROPERTIES[key] || SAFE_PROPERTIES[lower]) {
+      return;
+    }
+    for (let i = 0; i < SAFE_ATTRIBUTE_PREFIXES.length; i += 1) {
+      if (lower.indexOf(SAFE_ATTRIBUTE_PREFIXES[i]) === 0) {
+        return;
+      }
+    }
+    throw new Error("Unsafe attribute is not allowed");
+  }
+
+  function make(tag, props) {
+    const node = document.createElement(tag);
+    if (props) {
+      Object.keys(props).forEach(function (key) {
+        const value = props[key];
+        if (value === null || value === undefined || value === false) {
+          return;
+        }
+        if (key !== "text") {
+          assertSafeProperty(key);
+        }
+        if (key === "text") {
+          node.textContent = String(value);
+        } else if (key === "class") {
+          node.className = String(value);
+        } else if (key === "value") {
+          node.value = String(value);
+        } else if (key === "checked" || key === "disabled" || key === "hidden" || key === "selected" || key === "readOnly") {
+          node[key] = Boolean(value);
+        } else if (value === true) {
+          node.setAttribute(key, "");
+        } else {
+          node.setAttribute(key, String(value));
+        }
+      });
+    }
+    for (let i = 2; i < arguments.length; i += 1) {
+      const child = arguments[i];
+      if (child === null || child === undefined) {
+        continue;
+      }
+      if (typeof child === "string" || typeof child === "number") {
+        node.appendChild(document.createTextNode(String(child)));
+      } else {
+        node.appendChild(child);
+      }
+    }
+    return node;
+  }
+
+  function makeButton(label, className, handler, props) {
+    const buttonProps = Object.assign({ type: "button", class: className || "btn" }, props || {});
+    const button = make("button", buttonProps, label);
+    button.addEventListener("click", handler);
+    return button;
+  }
+
+  function clearNotification() {
+    const banner = byId("notification");
+    if (!banner) {
+      return;
+    }
+    banner.hidden = true;
+    banner.textContent = "";
+    banner.className = "notification";
+  }
+
+  function notify(message, kind) {
+    const banner = byId("notification");
+    if (!banner) {
+      return;
+    }
+    banner.textContent = message;
+    banner.className = "notification " + (kind === "error" ? "is-error" : "is-info");
+    banner.setAttribute("role", kind === "error" ? "alert" : "status");
+    banner.hidden = false;
+  }
+
+  function showListMessage(containerId, text) {
+    const container = byId(containerId);
+    clearNode(container);
+    if (text) {
+      container.appendChild(make("p", { class: "status" }, text));
+    }
+  }
+
+  function extractMessage(payload) {
+    if (payload && typeof payload === "object") {
+      const errorValue = payload.error;
+      if (errorValue && typeof errorValue === "object" && typeof errorValue.message === "string") {
+        return errorValue.message;
+      }
+      if (typeof errorValue === "string") {
+        if (typeof payload.message === "string" && payload.message) {
+          return payload.message;
+        }
+        return errorValue;
+      }
+      if (typeof payload.message === "string") {
+        return payload.message;
+      }
+    } else if (typeof payload === "string" && payload.trim()) {
+      return payload.trim();
+    }
+    return "";
+  }
+
+  function ApiError(status, message) {
+    this.name = "ApiError";
+    this.status = status;
+    this.message = message;
+  }
+  ApiError.prototype = Object.create(Error.prototype);
+  ApiError.prototype.constructor = ApiError;
+
+  async function buildApiError(response) {
+    let payload = null;
+    const contentType = response.headers.get("content-type") || "";
+    try {
+      if (contentType.indexOf("application/json") !== -1) {
+        payload = await response.json();
+      } else {
+        const text = await response.text();
+        if (text && text.length <= 300 && text.indexOf("<") === -1 && text.indexOf(">") === -1) {
+          payload = text;
+        }
+      }
+    } catch (err) {
+      payload = null;
+    }
+    let message = extractMessage(payload);
+    const retryAfter = response.headers.get("retry-after");
+    if (retryAfter) {
+      message = (message ? message + " " : "") + "Retry after " + retryAfter + " seconds.";
+    }
+    if (!message) {
+      message = response.statusText || "Request failed.";
+    }
+    return new ApiError(response.status, "HTTP " + response.status + ": " + message);
+  }
+
+  async function api(path, options) {
+    const opts = options || {};
+    const method = opts.method || "GET";
+    const init = {
+      method: method,
+      credentials: "same-origin",
+      headers: {}
+    };
+    if (opts.body !== undefined) {
+      init.headers["Content-Type"] = "application/json";
+      init.body = JSON.stringify(opts.body);
+    }
+    let response;
+    try {
+      response = await fetch(path, init);
+    } catch (err) {
+      throw new Error("Network error: could not reach the server.");
+    }
+    if (!response.ok) {
+      throw await buildApiError(response);
+    }
+    if (response.status === 204) {
+      return null;
+    }
+    if (opts.expectText) {
+      return response.text();
+    }
+    const contentType = response.headers.get("content-type") || "";
+    if (contentType.indexOf("application/json") !== -1) {
+      return response.json();
+    }
+    return response.text();
+  }
+
+  async function fetchAll(path, key) {
+    const all = [];
+    let offset = 0;
+    let total = null;
+    for (let pageIndex = 0; pageIndex < MAX_OPTION_PAGES; pageIndex += 1) {
+      if (total !== null && offset >= total) {
+        break;
+      }
+      const separator = path.indexOf("?") === -1 ? "?" : "&";
+      const page = await api(path + separator + "limit=" + OPTION_PAGE_SIZE + "&offset=" + offset);
+      const items = page && Array.isArray(page[key]) ? page[key] : null;
+      if (!items) {
+        throw new Error("Unexpected response from server while loading a complete list.");
+      }
+      items.forEach(function (item) {
+        all.push(item);
+      });
+      total = typeof page.total === "number" ? page.total : all.length;
+      offset += items.length;
+      if (items.length === 0 || items.length < OPTION_PAGE_SIZE || offset >= total) {
+        break;
+      }
+    }
+    if (total === null) {
+      total = all.length;
+    }
+    if (offset < total || all.length < total) {
+      throw new Error(
+        "List is too large or changed while loading; refusing to use an incomplete list (" +
+        all.length + " of " + total + " loaded). Narrow the result or retry."
+      );
+    }
+    return all;
+  }
+
+  async function reloadIfOffsetClamped(offsetKey, data, items, reload) {
+    if (!items || items.length !== 0) {
+      return false;
+    }
+    const total = data && typeof data.total === "number" ? data.total : 0;
+    const limit = data && typeof data.limit === "number" && data.limit > 0 ? data.limit : PAGE_SIZE;
+    const current = state.offsets[offsetKey] || 0;
+    if (current <= 0) {
+      state.offsets[offsetKey] = 0;
+      return false;
+    }
+    const lastOffset = total > 0 ? Math.floor((total - 1) / limit) * limit : 0;
+    const target = lastOffset < current ? lastOffset : 0;
+    state.offsets[offsetKey] = target;
+    await reload();
+    return true;
+  }
+
+  function applySessionUser(user) {
+    const wasAdmin = isAdmin();
+    state.user = user;
+    renderUserIdentity();
+    applyAdminVisibility();
+    const nowAdmin = isAdmin();
+    if (wasAdmin && !nowAdmin) {
+      resetDashboardForm();
+      const target = (state.activeTab === "users" || state.activeTab === "tokens") ? "dashboards" : state.activeTab;
+      switchTab(target);
+    }
+    return { wasAdmin: wasAdmin, changed: wasAdmin !== nowAdmin };
+  }
+
+  async function handleActionError(err) {
+    if (err && err.status === 401) {
+      enterLoginView("Your session has expired. Please sign in again.", "error");
+      return;
+    }
+    if (err && err.status === 403) {
+      const original = err.message || "Request forbidden.";
+      let user;
+      try {
+        user = await api("/api/v1/auth/me");
+      } catch (refreshErr) {
+        if (refreshErr && refreshErr.status === 401) {
+          enterLoginView("Your session has expired. Please sign in again.", "error");
+        } else {
+          enterLoginView("Your permissions could not be verified. Please sign in again.", "error");
+        }
+        return;
+      }
+      const result = applySessionUser(user);
+      let suffix = "";
+      if (!isAdmin()) {
+        suffix = result.wasAdmin
+          ? " Your permissions changed; admin controls were hidden."
+          : " Your session does not have permission for that action.";
+      }
+      notify(original + suffix, "error");
+      return;
+    }
+    notify(err && err.message ? err.message : "Request failed.", "error");
+  }
+
+  async function runAction(action, options) {
+    const opts = options || {};
+    try {
+      return await action();
+    } catch (err) {
+      if (err && err.status === 401 && !opts.keepLogin) {
+        enterLoginView("Your session has expired. Please sign in again.", "error");
+        return undefined;
+      }
+      await handleActionError(err);
+      return undefined;
+    }
+  }
+
+  function resetOffsets() {
+    Object.keys(state.offsets).forEach(function (key) {
+      state.offsets[key] = 0;
+    });
+  }
+
+  function clearTokenReveal() {
+    const field = byId("new-token-field");
+    if (field) {
+      field.value = "";
+    }
+    const panel = byId("token-reveal");
+    if (panel) {
+      panel.hidden = true;
+    }
+    const status = byId("copy-status");
+    if (status) {
+      status.textContent = "";
+    }
+  }
+
+  function closeDashboardViewer() {
+    state.selectedDashboardId = null;
+    const viewer = byId("dashboard-viewer");
+    if (viewer) {
+      viewer.hidden = true;
+    }
+    const frame = byId("dashboard-frame");
+    if (frame) {
+      frame.removeAttribute("src");
+    }
+    const title = byId("viewer-title");
+    if (title) {
+      title.textContent = "Dashboard";
+    }
+    const meta = byId("viewer-meta");
+    if (meta) {
+      meta.textContent = "";
+    }
+  }
+
+  function clearAppContent() {
+    state.dashboardEditGeneration += 1;
+    state.deviceListGeneration += 1;
+    state.dashboardOriginal = null;
+    ["dashboards-list", "dashboards-pager", "sites-list", "sites-pager",
+      "devices-list", "devices-pager", "users-list", "users-pager",
+      "groups-list", "groups-pager", "group-members-list", "tokens-list",
+      "tokens-pager", "dashboard-groups", "add-member-user", "token-user"].forEach(function (id) {
+      clearNode(byId(id));
+    });
+    const viewer = byId("dashboard-viewer");
+    if (viewer) {
+      viewer.hidden = true;
+    }
+    const frame = byId("dashboard-frame");
+    if (frame) {
+      frame.removeAttribute("src");
+    }
+    const membersPanel = byId("group-members-panel");
+    if (membersPanel) {
+      membersPanel.hidden = true;
+    }
+    ["dashboard-form", "site-form", "user-form", "group-form", "token-form", "password-form", "add-member-form"].forEach(function (id) {
+      const form = byId(id);
+      if (form) {
+        form.reset();
+      }
+    });
+    const dashboardId = byId("dashboard-id");
+    if (dashboardId) {
+      dashboardId.value = "";
+    }
+    const dashboardTitle = byId("dashboard-form-title");
+    if (dashboardTitle) {
+      dashboardTitle.textContent = "Create dashboard";
+    }
+    const dashboardSubmit = byId("dashboard-submit");
+    if (dashboardSubmit) {
+      dashboardSubmit.textContent = "Create dashboard";
+    }
+    const dashboardCancel = byId("dashboard-cancel");
+    if (dashboardCancel) {
+      dashboardCancel.hidden = true;
+    }
+    const dashboardReload = byId("dashboard-reload");
+    if (dashboardReload) {
+      dashboardReload.hidden = true;
+    }
+    const dashboardSite = byId("dashboard-site");
+    if (dashboardSite) {
+      dashboardSite.disabled = false;
+    }
+    clearTokenReveal();
+    state.tokenUsers = [];
+    state.selectedDashboardId = null;
+    state.selectedSiteId = null;
+    state.selectedSiteName = "";
+    state.selectedGroupId = null;
+    state.selectedGroupName = "";
+  }
+
+  function resetDashboardForm() {
+    state.dashboardEditGeneration += 1;
+    state.dashboardOriginal = null;
+    const form = byId("dashboard-form");
+    if (form) {
+      form.reset();
+    }
+    const idField = byId("dashboard-id");
+    if (idField) {
+      idField.value = "";
+    }
+    const title = byId("dashboard-form-title");
+    if (title) {
+      title.textContent = "Create dashboard";
+    }
+    const submit = byId("dashboard-submit");
+    if (submit) {
+      submit.textContent = "Create dashboard";
+    }
+    const cancel = byId("dashboard-cancel");
+    if (cancel) {
+      cancel.hidden = true;
+    }
+    const reload = byId("dashboard-reload");
+    if (reload) {
+      reload.hidden = true;
+    }
+    const site = byId("dashboard-site");
+    if (site) {
+      site.disabled = false;
+    }
+    clearNode(byId("dashboard-groups"));
+  }
+
+  function renderUserIdentity() {
+    const user = state.user;
+    const label = byId("user-label");
+    const role = byId("user-role");
+    const accountUser = byId("account-user");
+    if (!user) {
+      if (label) {
+        label.textContent = "";
+      }
+      if (role) {
+        role.textContent = "";
+      }
+      if (accountUser) {
+        accountUser.textContent = "";
+      }
+      return;
+    }
+    const base = user.display_name ? user.display_name + " (" + user.username + ")" : user.username;
+    if (label) {
+      label.textContent = base;
+    }
+    if (role) {
+      role.textContent = user.is_admin ? "Admin" : "Member";
+    }
+    if (accountUser) {
+      accountUser.textContent = base;
+    }
+  }
+
+  function applyAdminVisibility() {
+    const admin = isAdmin();
+    document.querySelectorAll(".admin-only").forEach(function (node) {
+      node.hidden = !admin;
+    });
+  }
+
+  function enterLoginView(message, kind) {
+    state.user = null;
+    state.activeTab = "dashboards";
+    resetOffsets();
+    clearAppContent();
+    const loginView = byId("login-view");
+    if (loginView) {
+      loginView.hidden = false;
+    }
+    const header = byId("app-header");
+    if (header) {
+      header.hidden = true;
+    }
+    const main = byId("app-main");
+    if (main) {
+      main.hidden = true;
+    }
+    const password = byId("login-password");
+    if (password) {
+      password.value = "";
+    }
+    renderUserIdentity();
+    clearNotification();
+    if (message) {
+      notify(message, kind || "error");
+    }
+  }
+
+  function enterApp() {
+    resetOffsets();
+    clearAppContent();
+    const loginView = byId("login-view");
+    if (loginView) {
+      loginView.hidden = true;
+    }
+    const header = byId("app-header");
+    if (header) {
+      header.hidden = false;
+    }
+    const main = byId("app-main");
+    if (main) {
+      main.hidden = false;
+    }
+    renderUserIdentity();
+    applyAdminVisibility();
+    clearNotification();
+    switchTab("dashboards");
+  }
+
+  async function checkSession() {
+    try {
+      const user = await api("/api/v1/auth/me");
+      state.user = user;
+      enterApp();
+    } catch (err) {
+      if (err && err.status === 401) {
+        enterLoginView("");
+      } else {
+        enterLoginView(err && err.message ? err.message : "Unable to check session.", "error");
+      }
+    }
+  }
+
+  function renderPager(containerId, data, count, offsetKey, reload) {
+    const container = byId(containerId);
+    if (!container) {
+      return;
+    }
+    clearNode(container);
+    const total = data && typeof data.total === "number" ? data.total : 0;
+    const limit = data && typeof data.limit === "number" ? data.limit : PAGE_SIZE;
+    const offset = data && typeof data.offset === "number" ? data.offset : state.offsets[offsetKey];
+    const start = count === 0 ? 0 : offset + 1;
+    const end = offset + count;
+    const info = make("span", { class: "meta" }, count === 0 ? "0 of " + total : start + "-" + end + " of " + total);
+    const controls = make("div", { class: "pager-controls" });
+    const prev = make("button", {
+      type: "button",
+      class: "btn",
+      disabled: offset <= 0
+    }, "Previous");
+    prev.addEventListener("click", function () {
+      state.offsets[offsetKey] = Math.max(0, offset - limit);
+      reload();
+    });
+    const next = make("button", {
+      type: "button",
+      class: "btn",
+      disabled: total === 0 || offset + limit >= total
+    }, "Next");
+    next.addEventListener("click", function () {
+      state.offsets[offsetKey] = offset + limit;
+      reload();
+    });
+    controls.appendChild(prev);
+    controls.appendChild(info);
+    controls.appendChild(next);
+    container.appendChild(controls);
+  }
+
+  function populateSiteSelect(select, sites, selectedId, includePlaceholder) {
+    clearNode(select);
+    if (includePlaceholder) {
+      select.appendChild(make("option", { value: "" }, "Select a site"));
+    }
+    sites.forEach(function (site) {
+      let label = site.name || "Unnamed site";
+      if (site.ok === false) {
+        label += " (sync issue)";
+      }
+      select.appendChild(make("option", { value: String(site.id) }, label));
+    });
+    if (selectedId) {
+      let found = false;
+      for (let i = 0; i < select.options.length; i += 1) {
+        if (select.options[i].value === String(selectedId)) {
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        select.appendChild(make("option", { value: String(selectedId) }, "Site " + selectedId));
+      }
+      select.value = String(selectedId);
+    }
+  }
+
+  function populateGroupCheckboxes(container, groups, selectedIds) {
+    clearNode(container);
+    if (!groups.length) {
+      container.appendChild(make("span", { class: "muted" }, "No groups exist yet."));
+      return;
+    }
+    const selected = {};
+    selectedIds.forEach(function (id) {
+      selected[String(id)] = true;
+    });
+    groups.forEach(function (group) {
+      const checkbox = make("input", { type: "checkbox", value: String(group.id) });
+      checkbox.checked = !!selected[String(group.id)];
+      container.appendChild(make("label", { class: "checkbox-label" }, checkbox, " " + (group.name || "Unnamed group")));
+    });
+  }
+
+  function selectedDashboardGroupIds() {
+    const ids = [];
+    const container = byId("dashboard-groups");
+    if (!container) {
+      return ids;
+    }
+    container.querySelectorAll("input[type=checkbox]").forEach(function (checkbox) {
+      if (checkbox.checked && checkbox.value) {
+        ids.push(checkbox.value);
+      }
+    });
+    return ids;
+  }
+
+  async function loadDashboardOptions() {
+    if (!isAdmin()) {
+      return;
+    }
+    const idField = byId("dashboard-id");
+    const editing = !!(idField && idField.value);
+    await runAction(async function () {
+      const sites = await fetchAll("/api/v1/sites", "sites");
+      const groups = await fetchAll("/api/v1/groups", "groups");
+      if (!editing) {
+        populateSiteSelect(byId("dashboard-site"), sites, "", true);
+        populateGroupCheckboxes(byId("dashboard-groups"), groups, []);
+        const siteSelect = byId("dashboard-site");
+        if (siteSelect) {
+          siteSelect.disabled = false;
+        }
+      }
+    });
+  }
+
+  function renderDashboards(data) {
+    const items = data && Array.isArray(data.dashboards) ? data.dashboards : [];
+    const list = byId("dashboards-list");
+    clearNode(list);
+    if (!items.length) {
+      list.appendChild(make("p", { class: "status" }, "No dashboards are visible to you."));
+    } else {
+      const ul = make("ul", { class: "card-list" });
+      items.forEach(function (item) {
+        const li = make("li", { class: "card" });
+        li.appendChild(make("h3", null, item.name || "Untitled dashboard"));
+        const metaParts = [];
+        if (item.slug) {
+          metaParts.push("Slug: " + item.slug);
+        }
+        if (typeof item.revision === "number") {
+          metaParts.push("Revision " + item.revision);
+        }
+        if (item.updated_at) {
+          metaParts.push("Updated: " + item.updated_at);
+        }
+        if (metaParts.length) {
+          li.appendChild(make("p", { class: "meta" }, metaParts.join(" | ")));
+        }
+        const actions = make("div", { class: "actions" });
+        actions.appendChild(makeButton("View", "btn primary", function () {
+          viewDashboard(item);
+        }));
+        if (isAdmin()) {
+          actions.appendChild(makeButton("Edit", "btn", function () {
+            runAction(function () {
+              return openDashboardEdit(item.id);
+            });
+          }));
+          actions.appendChild(makeButton("Delete", "btn danger", function () {
+            deleteDashboard(item);
+          }));
+        }
+        li.appendChild(actions);
+        ul.appendChild(li);
+      });
+      list.appendChild(ul);
+    }
+    renderPager("dashboards-pager", data, items.length, "dashboards", loadDashboards);
+  }
+
+  async function loadDashboards() {
+    showListMessage("dashboards-list", "Loading dashboards...");
+    await runAction(async function () {
+      const offset = state.offsets.dashboards;
+      const data = await api("/api/v1/dashboards?limit=" + PAGE_SIZE + "&offset=" + offset);
+      if (!data || !Array.isArray(data.dashboards)) {
+        throw new Error("Unexpected response from server.");
+      }
+      if (await reloadIfOffsetClamped("dashboards", data, data.dashboards, loadDashboards)) {
+        return;
+      }
+      renderDashboards(data);
+    });
+  }
+
+  function viewDashboard(item) {
+    state.selectedDashboardId = item.id;
+    const viewer = byId("dashboard-viewer");
+    const title = byId("viewer-title");
+    const meta = byId("viewer-meta");
+    if (title) {
+      title.textContent = item.name || "Dashboard";
+    }
+    if (meta) {
+      const parts = [];
+      if (item.slug) {
+        parts.push("Slug: " + item.slug);
+      }
+      if (typeof item.revision === "number") {
+        parts.push("Revision " + item.revision);
+      }
+      meta.textContent = parts.join(" | ");
+    }
+    const frame = byId("dashboard-frame");
+    if (frame) {
+      frame.setAttribute("src", "/api/v1/dashboards/" + encodeURIComponent(item.id) + "/html");
+    }
+    if (viewer) {
+      viewer.hidden = false;
+      viewer.scrollIntoView({ block: "nearest" });
+    }
+  }
+
+  function sameStringSet(left, right) {
+    const a = left.slice().map(String).sort();
+    const b = right.slice().map(String).sort();
+    if (a.length !== b.length) {
+      return false;
+    }
+    for (let i = 0; i < a.length; i += 1) {
+      if (a[i] !== b[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  async function openDashboardEdit(id) {
+    const generation = state.dashboardEditGeneration + 1;
+    state.dashboardEditGeneration = generation;
+    const results = await Promise.all([
+      api("/api/v1/dashboards/" + encodeURIComponent(id)),
+      api("/api/v1/dashboards/" + encodeURIComponent(id) + "/html", { expectText: true }),
+      fetchAll("/api/v1/sites", "sites"),
+      fetchAll("/api/v1/groups", "groups")
+    ]);
+    if (generation !== state.dashboardEditGeneration || !isAdmin()) {
+      return;
+    }
+    const detail = results[0];
+    const html = results[1];
+    const sites = results[2];
+    const groups = results[3];
+    if (!detail || detail.id !== id || typeof detail.revision !== "number") {
+      throw new Error("Dashboard changed while loading; reload and try again.");
+    }
+    const groupIds = Array.isArray(detail.group_ids) ? detail.group_ids.map(String) : [];
+    const siteSelect = byId("dashboard-site");
+    populateSiteSelect(siteSelect, sites, detail.site_id, true);
+    if (siteSelect) {
+      siteSelect.disabled = true;
+    }
+    byId("dashboard-id").value = detail.id;
+    byId("dashboard-form-title").textContent = "Edit dashboard";
+    byId("dashboard-name").value = detail.name || "";
+    byId("dashboard-slug").value = detail.slug || "";
+    byId("dashboard-html").value = html || "";
+    populateGroupCheckboxes(byId("dashboard-groups"), groups, groupIds);
+    byId("dashboard-ack").checked = false;
+    byId("dashboard-submit").textContent = "Save dashboard";
+    byId("dashboard-cancel").hidden = false;
+    const reloadButton = byId("dashboard-reload");
+    if (reloadButton) {
+      reloadButton.hidden = true;
+    }
+    state.dashboardOriginal = {
+      id: detail.id,
+      name: detail.name || "",
+      slug: detail.slug || "",
+      html: html || "",
+      groupIds: groupIds,
+      revision: detail.revision
+    };
+    const adminBlock = byId("dashboard-admin");
+    if (adminBlock) {
+      adminBlock.scrollIntoView({ block: "start" });
+    }
+  }
+
+  async function deleteDashboard(item) {
+    const name = item && typeof item.name === "string" ? item.name : "this dashboard";
+    if (!window.confirm("Delete dashboard \"" + name + "\"? This cannot be undone.")) {
+      return;
+    }
+    try {
+      await api("/api/v1/dashboards/" + encodeURIComponent(item.id), { method: "DELETE" });
+      if (state.selectedDashboardId === item.id) {
+        closeDashboardViewer();
+      }
+      notify("Dashboard deleted.", "info");
+      state.offsets.dashboards = 0;
+      if (byId("dashboard-id") && byId("dashboard-id").value === item.id) {
+        resetDashboardForm();
+      }
+      await loadDashboardOptions();
+      await loadDashboards();
+    } catch (err) {
+      handleActionError(err);
+    }
+  }
+
+  function showDashboardConflict(err) {
+    const reloadButton = byId("dashboard-reload");
+    if (reloadButton) {
+      reloadButton.hidden = false;
+    }
+    const message = err && err.message ? err.message : "Dashboard was changed by another request.";
+    notify(message + " Your edits are preserved. Use Reload latest to discard them and edit the current version.", "error");
+  }
+
+  async function onDashboardSubmit(event) {
+    event.preventDefault();
+    clearNotification();
+    const id = byId("dashboard-id").value;
+    const siteId = byId("dashboard-site").value;
+    const name = byId("dashboard-name").value.trim();
+    const slug = byId("dashboard-slug").value.trim();
+    const html = byId("dashboard-html").value;
+    const acknowledge = byId("dashboard-ack").checked;
+    if (!name) {
+      notify("Enter a dashboard name.", "error");
+      return;
+    }
+    if (!html) {
+      notify("Enter dashboard HTML.", "error");
+      return;
+    }
+    const button = byId("dashboard-submit");
+    if (!id) {
+      if (!siteId) {
+        notify("Select a site for the dashboard.", "error");
+        return;
+      }
+      const createBody = {
+        name: name,
+        html: html,
+        group_ids: selectedDashboardGroupIds(),
+        acknowledge_data_disclosure: acknowledge,
+        site_id: siteId
+      };
+      if (slug) {
+        createBody.slug = slug;
+      }
+      button.disabled = true;
+      try {
+        await api("/api/v1/dashboards", { method: "POST", body: createBody });
+        notify("Dashboard created.", "info");
+        closeDashboardViewer();
+        resetDashboardForm();
+        state.offsets.dashboards = 0;
+        await loadDashboardOptions();
+        await loadDashboards();
+      } catch (err) {
+        handleActionError(err);
+      } finally {
+        button.disabled = false;
+      }
+      return;
+    }
+
+    const original = state.dashboardOriginal;
+    if (!original || original.id !== id || typeof original.revision !== "number") {
+      notify("Reload this dashboard before saving so the current revision is known.", "error");
+      return;
+    }
+    if (slug !== original.slug && !slug) {
+      notify("A dashboard slug cannot be cleared once set. Enter a new 1-80 character [a-z0-9-] slug or restore the existing one.", "error");
+      return;
+    }
+    const currentGroups = selectedDashboardGroupIds();
+    const body = { expected_revision: original.revision };
+    let changed = false;
+    if (name !== original.name) {
+      body.name = name;
+      changed = true;
+    }
+    if (slug !== original.slug) {
+      body.slug = slug;
+      changed = true;
+    }
+    if (html !== original.html) {
+      body.html = html;
+      changed = true;
+    }
+    if (!sameStringSet(currentGroups, original.groupIds)) {
+      body.group_ids = currentGroups;
+      changed = true;
+    }
+    if (!changed) {
+      notify("No dashboard changes to save.", "info");
+      return;
+    }
+    body.acknowledge_data_disclosure = acknowledge;
+    button.disabled = true;
+    try {
+      const updated = await api("/api/v1/dashboards/" + encodeURIComponent(id), { method: "PATCH", body: body });
+      let latest = updated;
+      try {
+        latest = await api("/api/v1/dashboards/" + encodeURIComponent(id));
+      } catch (readErr) {
+        if (readErr && readErr.status === 401) {
+          await handleActionError(readErr);
+          return;
+        }
+      }
+      const revision = latest && typeof latest.revision === "number"
+        ? latest.revision
+        : (updated && typeof updated.revision === "number" ? updated.revision : "unknown");
+      notify("Dashboard updated. Revision " + revision + " read back from server.", "info");
+      closeDashboardViewer();
+      resetDashboardForm();
+      state.offsets.dashboards = 0;
+      await loadDashboardOptions();
+      await loadDashboards();
+    } catch (err) {
+      if (err && err.status === 409) {
+        showDashboardConflict(err);
+      } else {
+        await handleActionError(err);
+      }
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  function renderSites(data) {
+    const items = data && Array.isArray(data.sites) ? data.sites : [];
+    const list = byId("sites-list");
+    clearNode(list);
+    if (!items.length) {
+      list.appendChild(make("p", { class: "status" }, "No sites are visible to you."));
+    } else {
+      const ul = make("ul", { class: "card-list" });
+      items.forEach(function (site) {
+        const li = make("li", { class: "card" });
+        li.appendChild(make("h3", null, site.name || "Unnamed site"));
+        li.appendChild(make("p", { class: "meta" }, site.ok ? "Status: ok" : "Status: sync issue or pending"));
+        if (isAdmin()) {
+          const details = [];
+          if (site.url) {
+            details.push("URL: " + site.url);
+          }
+          if (site.token_env) {
+            details.push("Token env: " + site.token_env);
+          }
+          if (site.ha_version) {
+            details.push("HA version: " + site.ha_version);
+          }
+          if (site.location_name) {
+            details.push("Location: " + site.location_name);
+          }
+          if (typeof site.entity_count === "number") {
+            details.push("Entities: " + site.entity_count + " (unavailable: " + (site.unavailable_count || 0) + ")");
+          }
+          if (typeof site.area_count === "number") {
+            details.push("Areas: " + site.area_count + " | Floors: " + (site.floor_count || 0));
+          }
+          if (site.last_seen_at) {
+            details.push("Last seen: " + site.last_seen_at);
+          }
+          if (site.error) {
+            details.push("Error: " + site.error);
+          }
+          if (details.length) {
+            li.appendChild(make("p", { class: "meta" }, details.join(" | ")));
+          }
+        }
+        const actions = make("div", { class: "actions" });
+        actions.appendChild(makeButton("View devices", "btn", function () {
+          selectSite(site);
+        }));
+        if (isAdmin()) {
+          actions.appendChild(makeButton("Sync now", "btn", function () {
+            syncSite(site);
+          }));
+        }
+        li.appendChild(actions);
+        ul.appendChild(li);
+      });
+      list.appendChild(ul);
+    }
+    renderPager("sites-pager", data, items.length, "sites", loadSites);
+  }
+
+  async function loadSites() {
+    showListMessage("sites-list", "Loading sites...");
+    await runAction(async function () {
+      const offset = state.offsets.sites;
+      const data = await api("/api/v1/sites?limit=" + PAGE_SIZE + "&offset=" + offset);
+      if (!data || !Array.isArray(data.sites)) {
+        throw new Error("Unexpected response from server.");
+      }
+      if (await reloadIfOffsetClamped("sites", data, data.sites, loadSites)) {
+        return;
+      }
+      renderSites(data);
+    });
+  }
+
+  function selectSite(site) {
+    state.selectedSiteId = site.id;
+    state.selectedSiteName = site.name || "site";
+    state.offsets.devices = 0;
+    loadDevices(site.id);
+  }
+
+  async function syncSite(site) {
+    try {
+      const result = await api("/api/v1/sites/" + encodeURIComponent(site.id) + "/sync", { method: "POST" });
+      if (result && result.ok === true) {
+        notify("Sync completed successfully.", "info");
+      } else {
+        notify("Sync finished with an error; see the site status.", "error");
+      }
+      await loadSites();
+      if (state.selectedSiteId === site.id) {
+        await loadDevices(site.id);
+      }
+    } catch (err) {
+      handleActionError(err);
+    }
+  }
+
+  function renderDevices(siteId, data) {
+    const items = data && Array.isArray(data.devices) ? data.devices : [];
+    const list = byId("devices-list");
+    clearNode(list);
+    if (!items.length) {
+      list.appendChild(make("p", { class: "status" }, "No devices are visible at this site."));
+    } else {
+      const ul = make("ul", { class: "card-list" });
+      items.forEach(function (device) {
+        const li = make("li", { class: "card" });
+        const deviceId = String(device.device_id || "");
+        const title = device.name || device.device_id || "Unnamed device";
+        li.appendChild(make("h3", null, title));
+        const details = [];
+        if (device.device_id) {
+          details.push("Device ID: " + device.device_id);
+        }
+        if (device.manufacturer) {
+          details.push("Manufacturer: " + device.manufacturer);
+        }
+        if (device.model) {
+          details.push("Model: " + device.model);
+        }
+        if (device.area_name) {
+          details.push("Area: " + device.area_name);
+        }
+        if (device.floor_name) {
+          details.push("Floor: " + device.floor_name);
+        }
+        if (details.length) {
+          li.appendChild(make("p", { class: "meta" }, details.join(" | ")));
+        }
+        const actions = make("div", { class: "actions" });
+        if (isAdmin()) {
+          const panel = make("div", { class: "device-group-editor" });
+          actions.appendChild(makeButton("Edit group access", "btn", function () {
+            openDeviceGroupEditor(panel, siteId, deviceId, title);
+          }));
+          li.appendChild(actions);
+          li.appendChild(panel);
+        } else {
+          li.appendChild(actions);
+        }
+        ul.appendChild(li);
+      });
+      list.appendChild(ul);
+    }
+    renderPager("devices-pager", data, items.length, "devices", function () {
+      if (state.selectedSiteId) {
+        loadDevices(state.selectedSiteId);
+      }
+    });
+  }
+
+  async function loadDevices(siteId) {
+    const generation = state.deviceListGeneration + 1;
+    state.deviceListGeneration = generation;
+    const title = byId("devices-title");
+    if (title) {
+      title.textContent = state.selectedSiteName ? "Devices in " + state.selectedSiteName : "Devices";
+    }
+    showListMessage("devices-list", "Loading devices...");
+    clearNode(byId("devices-pager"));
+    await runAction(async function () {
+      const offset = state.offsets.devices;
+      const data = await api("/api/v1/sites/" + encodeURIComponent(siteId) + "/devices?limit=" + PAGE_SIZE + "&offset=" + offset);
+      if (generation !== state.deviceListGeneration || state.selectedSiteId !== siteId) {
+        return;
+      }
+      if (!data || !Array.isArray(data.devices)) {
+        throw new Error("Unexpected response from server.");
+      }
+      if (await reloadIfOffsetClamped("devices", data, data.devices, function () {
+        return loadDevices(siteId);
+      })) {
+        return;
+      }
+      if (generation !== state.deviceListGeneration || state.selectedSiteId !== siteId) {
+        return;
+      }
+      renderDevices(siteId, data);
+    });
+  }
+
+  function groupNameFor(groups, groupId) {
+    for (let i = 0; i < groups.length; i += 1) {
+      if (String(groups[i].id) === String(groupId)) {
+        return groups[i].name || String(groupId);
+      }
+    }
+    return String(groupId);
+  }
+
+  function renderDeviceGroupEditor(panel, siteId, deviceId, deviceTitle, groups, currentIds, message) {
+    clearNode(panel);
+    const fieldset = make("fieldset", { class: "group-picker" });
+    fieldset.appendChild(make("legend", null, "Groups allowed to see " + deviceTitle));
+    const selected = {};
+    currentIds.forEach(function (id) {
+      selected[String(id)] = true;
+    });
+    if (!groups.length) {
+      fieldset.appendChild(make("p", { class: "muted" }, "No groups exist yet. Create groups in Users & Groups first."));
+    }
+    groups.forEach(function (group) {
+      const checkbox = make("input", { type: "checkbox", value: String(group.id) });
+      checkbox.checked = !!selected[String(group.id)];
+      fieldset.appendChild(make("label", { class: "checkbox-label" }, checkbox, " " + (group.name || "Unnamed group")));
+    });
+    panel.appendChild(fieldset);
+    if (message) {
+      panel.appendChild(make("p", { class: "status" }, message));
+    }
+    const actions = make("div", { class: "actions" });
+    const saveButton = makeButton("Save group access", "btn primary", function () {
+      const ids = [];
+      fieldset.querySelectorAll("input[type=checkbox]").forEach(function (checkbox) {
+        if (checkbox.checked) {
+          ids.push(checkbox.value);
+        }
+      });
+      saveButton.disabled = true;
+      saveDeviceGroups(panel, siteId, deviceId, deviceTitle, groups, ids, saveButton);
+    });
+    actions.appendChild(saveButton);
+    actions.appendChild(makeButton("Cancel", "btn", function () {
+      clearNode(panel);
+    }));
+    panel.appendChild(actions);
+  }
+
+  async function openDeviceGroupEditor(panel, siteId, deviceId, deviceTitle) {
+    clearNode(panel);
+    panel.appendChild(make("p", { class: "status" }, "Loading group access..."));
+    try {
+      const results = await Promise.all([
+        fetchAll("/api/v1/groups", "groups"),
+        api("/api/v1/sites/" + encodeURIComponent(siteId) + "/devices/" + encodeURIComponent(deviceId) + "/groups")
+      ]);
+      const groups = results[0];
+      const grants = results[1];
+      renderDeviceGroupEditor(panel, siteId, deviceId, deviceTitle, groups, Array.isArray(grants.group_ids) ? grants.group_ids : [], "");
+    } catch (err) {
+      clearNode(panel);
+      panel.appendChild(make("p", { class: "status is-error" }, "Could not load group access."));
+      handleActionError(err);
+    }
+  }
+
+  async function saveDeviceGroups(panel, siteId, deviceId, deviceTitle, groups, groupIds, saveButton) {
+    try {
+      const basePath = "/api/v1/sites/" + encodeURIComponent(siteId) + "/devices/" + encodeURIComponent(deviceId) + "/groups";
+      await api(basePath, { method: "PUT", body: { group_ids: groupIds } });
+      const readBack = await api(basePath);
+      const actual = Array.isArray(readBack.group_ids) ? readBack.group_ids : [];
+      const names = actual.map(function (id) {
+        return groupNameFor(groups, id);
+      });
+      const message = actual.length
+        ? "Saved. Current grants read back from server: " + names.join(", ") + "."
+        : "Saved. Current grants read back from server: no groups.";
+      renderDeviceGroupEditor(panel, siteId, deviceId, deviceTitle, groups, actual, message);
+      notify("Device group access updated and verified by read-back.", "info");
+    } catch (err) {
+      if (saveButton) {
+        saveButton.disabled = false;
+      }
+      handleActionError(err);
+    }
+  }
+
+  async function onSiteSubmit(event) {
+    event.preventDefault();
+    clearNotification();
+    const name = byId("site-name").value.trim();
+    const url = byId("site-url").value.trim();
+    const tokenEnv = byId("site-token-env").value.trim();
+    if (!name || !url || !tokenEnv) {
+      notify("Enter site name, URL and token environment variable name.", "error");
+      return;
+    }
+    const button = byId("site-submit");
+    button.disabled = true;
+    try {
+      await api("/api/v1/sites", {
+        method: "POST",
+        body: { name: name, url: url, token_env: tokenEnv }
+      });
+      notify("Site created. The sync status shown in the list is read back from the server.", "info");
+      byId("site-form").reset();
+      state.offsets.sites = 0;
+      await loadSites();
+    } catch (err) {
+      handleActionError(err);
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  function renderUsers(data) {
+    const items = data && Array.isArray(data.users) ? data.users : [];
+    const list = byId("users-list");
+    clearNode(list);
+    if (!items.length) {
+      list.appendChild(make("p", { class: "status" }, "No users found."));
+    } else {
+      const ul = make("ul", { class: "card-list" });
+      items.forEach(function (user) {
+        const li = make("li", { class: "card" });
+        const heading = user.display_name
+          ? user.display_name + " (" + user.username + ")"
+          : user.username;
+        li.appendChild(make("h3", null, heading));
+        const parts = [];
+        parts.push("Username: " + user.username);
+        parts.push(user.is_admin ? "Role: admin" : "Role: member");
+        parts.push(user.is_active ? "Active" : "Inactive");
+        if (user.created_at) {
+          parts.push("Created: " + user.created_at);
+        }
+        parts.push("Last login: " + (user.last_login_at || "never"));
+        li.appendChild(make("p", { class: "meta" }, parts.join(" | ")));
+        const actions = make("div", { class: "actions" });
+        actions.appendChild(makeButton(user.is_active ? "Deactivate" : "Activate", "btn", function () {
+          updateUser(user, { is_active: !user.is_active }, user.is_active ? "User deactivated." : "User activated.");
+        }));
+        actions.appendChild(makeButton(user.is_admin ? "Remove admin" : "Make admin", "btn", function () {
+          updateUser(user, { is_admin: !user.is_admin }, user.is_admin ? "Admin role removed." : "Admin role granted.");
+        }));
+        actions.appendChild(makeButton("Delete user", "btn danger", function () {
+          deleteUser(user);
+        }));
+        li.appendChild(actions);
+        ul.appendChild(li);
+      });
+      list.appendChild(ul);
+    }
+    renderPager("users-pager", data, items.length, "users", loadUsers);
+  }
+
+  async function loadUsers() {
+    showListMessage("users-list", "Loading users...");
+    await runAction(async function () {
+      const offset = state.offsets.users;
+      const data = await api("/api/v1/users?limit=" + PAGE_SIZE + "&offset=" + offset);
+      if (!data || !Array.isArray(data.users)) {
+        throw new Error("Unexpected response from server.");
+      }
+      if (await reloadIfOffsetClamped("users", data, data.users, loadUsers)) {
+        return;
+      }
+      renderUsers(data);
+    });
+  }
+
+  async function updateUser(user, patch, successMessage) {
+    try {
+      const updated = await api("/api/v1/users/" + encodeURIComponent(user.id), { method: "PATCH", body: patch });
+      let roleChanged = false;
+      if (state.user && updated && updated.id === state.user.id) {
+        let current = updated;
+        try {
+          current = await api("/api/v1/auth/me");
+        } catch (refreshErr) {
+          if (refreshErr && refreshErr.status === 401) {
+            enterLoginView("Your session has expired. Please sign in again.", "error");
+            return;
+          }
+          await handleActionError(refreshErr);
+          return;
+        }
+        const result = applySessionUser(current);
+        roleChanged = result.changed && !isAdmin();
+      }
+      notify(roleChanged ? successMessage + " Admin controls were hidden." : successMessage, "info");
+      if (roleChanged) {
+        return;
+      }
+      await loadUsers();
+      if (state.selectedGroupId) {
+        loadGroupMembers(state.selectedGroupId);
+      }
+    } catch (err) {
+      await handleActionError(err);
+    }
+  }
+
+  async function deleteUser(user) {
+    if (!window.confirm("Delete user " + user.username + "? This cannot be undone.")) {
+      return;
+    }
+    try {
+      await api("/api/v1/users/" + encodeURIComponent(user.id), { method: "DELETE" });
+      notify("User deleted.", "info");
+      state.offsets.users = 0;
+      await loadUsers();
+      await loadGroups();
+      if (state.selectedGroupId) {
+        loadGroupMembers(state.selectedGroupId);
+      }
+    } catch (err) {
+      handleActionError(err);
+    }
+  }
+
+  async function onUserSubmit(event) {
+    event.preventDefault();
+    clearNotification();
+    const username = byId("user-username").value.trim();
+    const displayName = byId("user-display-name").value.trim();
+    const passwordInput = byId("user-password");
+    const password = passwordInput.value;
+    const adminFlag = byId("user-is-admin").checked;
+    if (!username || !password) {
+      notify("Enter username and password.", "error");
+      return;
+    }
+    const body = { username: username, password: password, is_admin: adminFlag };
+    if (displayName) {
+      body.display_name = displayName;
+    }
+    const button = byId("user-submit");
+    button.disabled = true;
+    try {
+      await api("/api/v1/users", { method: "POST", body: body });
+      notify("User created.", "info");
+      byId("user-form").reset();
+      state.offsets.users = 0;
+      await loadUsers();
+      await loadGroups();
+    } catch (err) {
+      handleActionError(err);
+    } finally {
+      passwordInput.value = "";
+      button.disabled = false;
+    }
+  }
+
+  function renderGroups(data) {
+    const items = data && Array.isArray(data.groups) ? data.groups : [];
+    const list = byId("groups-list");
+    clearNode(list);
+    if (!items.length) {
+      list.appendChild(make("p", { class: "status" }, "No groups exist yet."));
+    } else {
+      const ul = make("ul", { class: "card-list" });
+      items.forEach(function (group) {
+        const li = make("li", { class: "card" });
+        li.appendChild(make("h3", null, group.name || "Unnamed group"));
+        const parts = [];
+        if (group.description) {
+          parts.push(group.description);
+        }
+        parts.push("Members: " + (typeof group.member_count === "number" ? group.member_count : 0));
+        li.appendChild(make("p", { class: "meta" }, parts.join(" | ")));
+        const actions = make("div", { class: "actions" });
+        actions.appendChild(makeButton("Manage members", "btn primary", function () {
+          selectGroup(group);
+        }));
+        actions.appendChild(makeButton("Delete group", "btn danger", function () {
+          deleteGroup(group);
+        }));
+        li.appendChild(actions);
+        ul.appendChild(li);
+      });
+      list.appendChild(ul);
+    }
+    renderPager("groups-pager", data, items.length, "groups", loadGroups);
+  }
+
+  async function loadGroups() {
+    showListMessage("groups-list", "Loading groups...");
+    await runAction(async function () {
+      const offset = state.offsets.groups;
+      const data = await api("/api/v1/groups?limit=" + PAGE_SIZE + "&offset=" + offset);
+      if (!data || !Array.isArray(data.groups)) {
+        throw new Error("Unexpected response from server.");
+      }
+      if (await reloadIfOffsetClamped("groups", data, data.groups, loadGroups)) {
+        return;
+      }
+      renderGroups(data);
+    });
+  }
+
+  async function loadUsersAndGroups() {
+    await loadUsers();
+    if (!state.user) {
+      return;
+    }
+    await loadGroups();
+    if (!state.user) {
+      return;
+    }
+    if (state.selectedGroupId) {
+      loadGroupMembers(state.selectedGroupId);
+    }
+  }
+
+  async function onGroupSubmit(event) {
+    event.preventDefault();
+    clearNotification();
+    const name = byId("group-name").value.trim();
+    const description = byId("group-description").value.trim();
+    if (!name) {
+      notify("Enter a group name.", "error");
+      return;
+    }
+    const body = { name: name };
+    if (description) {
+      body.description = description;
+    }
+    const button = byId("group-submit");
+    button.disabled = true;
+    try {
+      await api("/api/v1/groups", { method: "POST", body: body });
+      notify("Group created.", "info");
+      byId("group-form").reset();
+      state.offsets.groups = 0;
+      await loadGroups();
+    } catch (err) {
+      handleActionError(err);
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  function selectGroup(group) {
+    state.selectedGroupId = group.id;
+    state.selectedGroupName = group.name || "group";
+    const panel = byId("group-members-panel");
+    if (panel) {
+      panel.hidden = false;
+    }
+    const title = byId("group-members-title");
+    if (title) {
+      title.textContent = "Members of " + state.selectedGroupName;
+    }
+    byId("add-member-ack").checked = false;
+    loadGroupMembers(group.id);
+  }
+
+  function renderGroupMembers(groupId, members, users) {
+    const list = byId("group-members-list");
+    clearNode(list);
+    const memberIds = {};
+    members.forEach(function (member) {
+      memberIds[String(member.id)] = true;
+    });
+    if (!members.length) {
+      list.appendChild(make("p", { class: "status" }, "No members in this group."));
+    } else {
+      const ul = make("ul", { class: "card-list" });
+      members.forEach(function (member) {
+        const li = make("li", { class: "card compact-card" });
+        const label = member.display_name
+          ? member.display_name + " (" + member.username + ")"
+          : member.username;
+        li.appendChild(make("h3", null, label));
+        const parts = [];
+        parts.push(member.is_admin ? "admin" : "member");
+        parts.push(member.is_active ? "active" : "inactive");
+        li.appendChild(make("p", { class: "meta" }, parts.join(" | ")));
+        const actions = make("div", { class: "actions" });
+        actions.appendChild(makeButton("Remove from group", "btn danger", function () {
+          removeGroupMember(groupId, member);
+        }));
+        li.appendChild(actions);
+        ul.appendChild(li);
+      });
+      list.appendChild(ul);
+    }
+
+    const select = byId("add-member-user");
+    clearNode(select);
+    const candidates = users.filter(function (user) {
+      return !memberIds[String(user.id)];
+    });
+    if (!candidates.length) {
+      select.appendChild(make("option", { value: "" }, "No users available to add"));
+      byId("add-member-submit").disabled = true;
+      return;
+    }
+    byId("add-member-submit").disabled = false;
+    select.appendChild(make("option", { value: "" }, "Select a user"));
+    candidates.forEach(function (user) {
+      let text = user.username;
+      if (user.display_name) {
+        text += " (" + user.display_name + ")";
+      }
+      if (!user.is_active) {
+        text += " [inactive]";
+      }
+      select.appendChild(make("option", { value: String(user.id) }, text));
+    });
+  }
+
+  async function loadGroupMembers(groupId) {
+    await runAction(async function () {
+      const results = await Promise.all([
+        fetchAll("/api/v1/groups/" + encodeURIComponent(groupId) + "/members", "members"),
+        fetchAll("/api/v1/users", "users")
+      ]);
+      if (state.selectedGroupId !== groupId) {
+        return;
+      }
+      renderGroupMembers(groupId, results[0], results[1]);
+    });
+  }
+
+  async function onAddMemberSubmit(event) {
+    event.preventDefault();
+    clearNotification();
+    const groupId = state.selectedGroupId;
+    if (!groupId) {
+      return;
+    }
+    const userId = byId("add-member-user").value;
+    if (!userId) {
+      notify("Select a user to add.", "error");
+      return;
+    }
+    const acknowledge = byId("add-member-ack").checked;
+    const button = byId("add-member-submit");
+    button.disabled = true;
+    try {
+      await api("/api/v1/groups/" + encodeURIComponent(groupId) + "/members/" + encodeURIComponent(userId), {
+        method: "PUT",
+        body: { acknowledge_data_disclosure: acknowledge }
+      });
+      notify("Member added. Member list read back from server.", "info");
+      byId("add-member-ack").checked = false;
+      await loadGroupMembers(groupId);
+      await loadGroups();
+    } catch (err) {
+      handleActionError(err);
+    } finally {
+      const select = byId("add-member-user");
+      button.disabled = !select || select.options.length <= 1;
+    }
+  }
+
+  async function removeGroupMember(groupId, member) {
+    try {
+      await api("/api/v1/groups/" + encodeURIComponent(groupId) + "/members/" + encodeURIComponent(member.id), {
+        method: "DELETE"
+      });
+      notify("Member removed.", "info");
+      await loadGroupMembers(groupId);
+      await loadGroups();
+    } catch (err) {
+      handleActionError(err);
+    }
+  }
+
+  async function deleteGroup(group) {
+    const name = group && typeof group.name === "string" ? group.name : "this group";
+    if (!window.confirm("Delete group \"" + name + "\"? Membership and grants to this group will be removed. This cannot be undone.")) {
+      return;
+    }
+    try {
+      await api("/api/v1/groups/" + encodeURIComponent(group.id), { method: "DELETE" });
+      notify("Group deleted.", "info");
+      if (state.selectedGroupId === group.id) {
+        state.selectedGroupId = null;
+        state.selectedGroupName = "";
+        const panel = byId("group-members-panel");
+        if (panel) {
+          panel.hidden = true;
+        }
+        clearNode(byId("group-members-list"));
+      }
+      state.offsets.groups = 0;
+      await loadGroups();
+    } catch (err) {
+      handleActionError(err);
+    }
+  }
+
+  function deleteSelectedGroup() {
+    const groupId = state.selectedGroupId;
+    if (!groupId) {
+      return;
+    }
+    deleteGroup({ id: groupId, name: state.selectedGroupName || "this group" });
+  }
+
+  function populateTokenUserSelect(users, preserveValue) {
+    const select = byId("token-user");
+    clearNode(select);
+    select.appendChild(make("option", { value: "" }, "Select a user"));
+    users.forEach(function (user) {
+      let text = user.username;
+      if (user.display_name) {
+        text += " (" + user.display_name + ")";
+      }
+      if (user.is_admin) {
+        text += " [admin]";
+      }
+      if (!user.is_active) {
+        text += " [inactive]";
+      }
+      select.appendChild(make("option", { value: String(user.id) }, text));
+    });
+    if (preserveValue) {
+      for (let i = 0; i < select.options.length; i += 1) {
+        if (select.options[i].value === preserveValue) {
+          select.value = preserveValue;
+          break;
+        }
+      }
+    }
+  }
+
+  function usernameFor(users, userId) {
+    for (let i = 0; i < users.length; i += 1) {
+      if (String(users[i].id) === String(userId)) {
+        return users[i].username;
+      }
+    }
+    return String(userId);
+  }
+
+  function renderTokens(data, users) {
+    const items = data && Array.isArray(data.tokens) ? data.tokens : [];
+    const list = byId("tokens-list");
+    clearNode(list);
+    if (!items.length) {
+      list.appendChild(make("p", { class: "status" }, "No API tokens exist yet."));
+    } else {
+      const ul = make("ul", { class: "card-list" });
+      items.forEach(function (token) {
+        const li = make("li", { class: "card" });
+        li.appendChild(make("h3", null, token.name || "Unnamed token"));
+        const parts = [];
+        parts.push("Owner: " + usernameFor(users, token.user_id));
+        parts.push("Scopes: " + (Array.isArray(token.scopes) ? token.scopes.join(", ") : ""));
+        if (token.created_at) {
+          parts.push("Created: " + token.created_at);
+        }
+        parts.push("Last used: " + (token.last_used_at || "never"));
+        if (token.revoked_at) {
+          parts.push("Revoked: " + token.revoked_at);
+        }
+        li.appendChild(make("p", { class: "meta" }, parts.join(" | ")));
+        li.appendChild(make("p", { class: "meta" }, "Token ID: " + token.id));
+        if (!token.revoked_at) {
+          const actions = make("div", { class: "actions" });
+          actions.appendChild(makeButton("Revoke", "btn danger", function () {
+            revokeToken(token);
+          }));
+          li.appendChild(actions);
+        }
+        ul.appendChild(li);
+      });
+      list.appendChild(ul);
+    }
+    renderPager("tokens-pager", data, items.length, "tokens", loadTokens);
+  }
+
+  async function loadTokens() {
+    showListMessage("tokens-list", "Loading API tokens...");
+    await runAction(async function () {
+      const offset = state.offsets.tokens;
+      const results = await Promise.all([
+        api("/api/v1/api-tokens?limit=" + PAGE_SIZE + "&offset=" + offset),
+        fetchAll("/api/v1/users", "users")
+      ]);
+      const data = results[0];
+      const users = results[1];
+      if (!data || !Array.isArray(data.tokens)) {
+        throw new Error("Unexpected response from server.");
+      }
+      if (await reloadIfOffsetClamped("tokens", data, data.tokens, loadTokens)) {
+        return;
+      }
+      state.tokenUsers = users;
+      const select = byId("token-user");
+      const previous = select ? select.value : "";
+      populateTokenUserSelect(users, previous);
+      renderTokens(data, users);
+    });
+  }
+
+  async function onTokenSubmit(event) {
+    event.preventDefault();
+    clearNotification();
+    const userId = byId("token-user").value;
+    const name = byId("token-name").value.trim();
+    const scopes = [];
+    if (byId("scope-read").checked) {
+      scopes.push("read:inventory");
+    }
+    if (byId("scope-write").checked) {
+      scopes.push("write:dashboards");
+    }
+    if (!userId) {
+      notify("Select a token owner.", "error");
+      return;
+    }
+    if (!name) {
+      notify("Enter a token name.", "error");
+      return;
+    }
+    if (!scopes.length) {
+      notify("Select at least one scope.", "error");
+      return;
+    }
+    const button = byId("token-submit");
+    button.disabled = true;
+    try {
+      const created = await api("/api/v1/api-tokens", {
+        method: "POST",
+        body: { user_id: userId, name: name, scopes: scopes }
+      });
+      clearTokenReveal();
+      if (created && typeof created.token === "string") {
+        byId("new-token-field").value = created.token;
+        byId("token-reveal").hidden = false;
+        byId("copy-status").textContent = "";
+        notify("API token created. Copy it now; it will not be shown again.", "info");
+      } else {
+        notify("Token created, but no plaintext token was returned.", "error");
+      }
+      byId("token-form").reset();
+      await loadTokens();
+    } catch (err) {
+      handleActionError(err);
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  async function revokeToken(token) {
+    const name = token && typeof token.name === "string" ? token.name : "this token";
+    if (!window.confirm("Revoke token \"" + name + "\"? This cannot be undone.")) {
+      return;
+    }
+    try {
+      await api("/api/v1/api-tokens/" + encodeURIComponent(token.id), { method: "DELETE" });
+      notify("Token revoked. Token list read back from server.", "info");
+      await loadTokens();
+    } catch (err) {
+      handleActionError(err);
+    }
+  }
+
+  async function onCopyToken() {
+    const field = byId("new-token-field");
+    const status = byId("copy-status");
+    const value = field.value;
+    if (!value) {
+      status.textContent = "No token to copy.";
+      return;
+    }
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(value);
+        status.textContent = "Token copied to clipboard.";
+      } else {
+        field.focus();
+        field.select();
+        status.textContent = "Clipboard unavailable; the token is selected in the field, copy it manually.";
+      }
+    } catch (err) {
+      field.focus();
+      field.select();
+      status.textContent = "Copy failed; the token is selected in the field, copy it manually.";
+    }
+  }
+
+  async function onPasswordSubmit(event) {
+    event.preventDefault();
+    clearNotification();
+    const currentInput = byId("password-current");
+    const newInput = byId("password-new");
+    const confirmInput = byId("password-confirm");
+    const currentPassword = currentInput.value;
+    const newPassword = newInput.value;
+    const confirmPassword = confirmInput.value;
+    if (!currentPassword || !newPassword) {
+      notify("Enter your current and new password.", "error");
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      notify("New passwords do not match.", "error");
+      return;
+    }
+    const button = byId("password-submit");
+    button.disabled = true;
+    try {
+      await api("/api/v1/auth/password", {
+        method: "POST",
+        body: { current_password: currentPassword, new_password: newPassword }
+      });
+      notify("Password changed. Other sessions and your API tokens were revoked.", "info");
+      byId("password-form").reset();
+    } catch (err) {
+      if (err && err.status === 401 && err.message && err.message.indexOf("current password") !== -1) {
+        notify(err.message, "error");
+      } else {
+        handleActionError(err);
+      }
+    } finally {
+      currentInput.value = "";
+      newInput.value = "";
+      confirmInput.value = "";
+      button.disabled = false;
+    }
+  }
+
+  async function onLogout() {
+    const button = byId("logout-btn");
+    button.disabled = true;
+    clearTokenReveal();
+    try {
+      await api("/api/v1/auth/logout", { method: "POST" });
+      enterLoginView("Signed out.", "info");
+    } catch (err) {
+      if (err && err.status === 401) {
+        enterLoginView("Signed out.", "info");
+      } else {
+        notify(err && err.message ? err.message : "Sign out failed.", "error");
+      }
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  async function onLogin(event) {
+    event.preventDefault();
+    clearNotification();
+    const username = byId("login-username").value.trim();
+    const passwordInput = byId("login-password");
+    const password = passwordInput.value;
+    if (!username || !password) {
+      notify("Enter your username and password.", "error");
+      return;
+    }
+    const button = byId("login-submit");
+    button.disabled = true;
+    try {
+      await api("/api/v1/auth/login", {
+        method: "POST",
+        body: { username: username, password: password }
+      });
+      passwordInput.value = "";
+      const user = await api("/api/v1/auth/me");
+      state.user = user;
+      enterApp();
+    } catch (err) {
+      passwordInput.value = "";
+      notify(err && err.message ? err.message : "Sign in failed.", "error");
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  function switchTab(tab) {
+    if ((tab === "users" || tab === "tokens") && !isAdmin()) {
+      tab = "dashboards";
+    }
+    if (TABS.indexOf(tab) === -1) {
+      tab = "dashboards";
+    }
+    clearTokenReveal();
+    clearNotification();
+    state.activeTab = tab;
+    document.querySelectorAll(".nav-tab").forEach(function (button) {
+      const active = button.getAttribute("data-tab") === tab;
+      button.classList.toggle("is-active", active);
+      if (active) {
+        button.setAttribute("aria-current", "page");
+      } else {
+        button.removeAttribute("aria-current");
+      }
+    });
+    TABS.forEach(function (name) {
+      const section = byId("section-" + name);
+      if (section) {
+        section.hidden = name !== tab;
+      }
+    });
+    if (tab === "dashboards") {
+      loadDashboards();
+      loadDashboardOptions();
+    } else if (tab === "sites") {
+      loadSites();
+      if (state.selectedSiteId) {
+        loadDevices(state.selectedSiteId);
+      } else {
+        showListMessage("devices-list", "Select a site to view its devices.");
+        clearNode(byId("devices-pager"));
+      }
+    } else if (tab === "users") {
+      loadUsersAndGroups();
+    } else if (tab === "tokens") {
+      loadTokens();
+    } else if (tab === "account") {
+      renderUserIdentity();
+    }
+  }
+
+  function init() {
+    byId("login-form").addEventListener("submit", onLogin);
+    byId("logout-btn").addEventListener("click", onLogout);
+    document.querySelectorAll(".nav-tab").forEach(function (button) {
+      button.addEventListener("click", function () {
+        switchTab(button.getAttribute("data-tab"));
+      });
+    });
+    byId("close-viewer-btn").addEventListener("click", closeDashboardViewer);
+    byId("dashboard-form").addEventListener("submit", onDashboardSubmit);
+    byId("dashboard-cancel").addEventListener("click", function () {
+      resetDashboardForm();
+      loadDashboardOptions();
+      clearNotification();
+    });
+    byId("dashboard-reload").addEventListener("click", function () {
+      const id = byId("dashboard-id").value;
+      if (!id) {
+        return;
+      }
+      runAction(function () {
+        return openDashboardEdit(id);
+      });
+    });
+    byId("site-form").addEventListener("submit", onSiteSubmit);
+    byId("user-form").addEventListener("submit", onUserSubmit);
+    byId("group-form").addEventListener("submit", onGroupSubmit);
+    byId("add-member-form").addEventListener("submit", onAddMemberSubmit);
+    byId("group-delete-btn").addEventListener("click", deleteSelectedGroup);
+    byId("token-form").addEventListener("submit", onTokenSubmit);
+    byId("copy-token-btn").addEventListener("click", onCopyToken);
+    byId("dismiss-token-btn").addEventListener("click", clearTokenReveal);
+    byId("password-form").addEventListener("submit", onPasswordSubmit);
+    window.addEventListener("pagehide", clearTokenReveal);
+    checkSession();
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", init);
+  } else {
+    init();
+  }
+})();
