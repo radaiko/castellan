@@ -216,6 +216,10 @@ fn embedded_ui_has_no_inline_script_or_unsafe_rendering() {
     assert!(html.contains("shown only once"));
     assert!(html.contains("Reload latest"));
     assert!(html.contains("existing slug cannot be cleared"));
+    assert!(html.contains("id=\"dashboard-public\""));
+    assert!(html.contains("id=\"dashboard-groups\""));
+    assert!(!html.contains("id=\"dashboard-site\""));
+    assert!(html.contains("site_id:sensor.example"));
     assert!(!html.contains("<style"));
     assert!(!html.contains(" style="));
     assert!(!html.contains("javascript:"));
@@ -480,7 +484,8 @@ fn embedded_ui_has_no_inline_script_or_unsafe_rendering() {
     assert!(js.contains("toast._hovered"));
     assert!(js.contains("toast._focused"));
     assert!(js.contains("encodeURIComponent"));
-    // Dashboard optimistic concurrency / diff-patch / conflict recovery.
+    // Dashboard optimistic concurrency / diff-patch / conflict recovery and
+    // global/free-for-all sharing UI.
     assert!(js.contains("expected_revision"));
     assert!(js.contains("dashboardOriginal"));
     assert!(js.contains("showDashboardConflict"));
@@ -488,6 +493,10 @@ fn embedded_ui_has_no_inline_script_or_unsafe_rendering() {
     assert!(js.contains("err.status === 403"));
     assert!(js.contains("Reload latest"));
     assert!(js.contains("sameStringSet"));
+    assert!(js.contains("is_public"));
+    assert!(js.contains("syncDashboardSharingControls"));
+    assert!(js.contains("selectedDashboardGroupIds"));
+    assert!(js.contains("parseDashboardBinding"));
     assert!(js.contains("/api/v1/auth/me"));
     // Out-of-order response guards, pagination truncation/offset clamping and
     // attribute allowlist validation.

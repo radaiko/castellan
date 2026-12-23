@@ -5,14 +5,17 @@ unmodified Home Assistant instances. This guide covers installation, first
 login, managing Home Assistant sites, buckets and device visibility, users and
 groups, live-bound dashboards, API tokens and the MCP endpoint.
 
-> **Status:** dashboards are admin-authored HTML with optional server-filtered
-> live bindings and a small allowlist of actions. Dashboard scripts are blocked
-> by the server CSP except for a server-injected trusted runtime; the runtime
-> cannot fetch the network. There is no built-in AI model. Static HTML copied
-> into a dashboard is **not** filtered by device permissions, so treat
-> dashboard HTML and its group sharing as potentially sensitive. Markup is
-> allowlist-sanitized and live values/actions are permission-checked and
-> isolated, but copied literal content remains visible to every group member.
+> **Status:** dashboards are global, admin-authored HTML with optional
+> server-filtered live bindings and a small allowlist of actions. They can be
+> shared with selected groups or made free-for-all for all active authenticated
+> users. Dashboard scripts are blocked by the server CSP except for a
+> server-injected trusted runtime; the runtime cannot fetch the network. There
+> is no built-in AI model. Static HTML copied into a dashboard is **not**
+> filtered by device permissions, so treat dashboard HTML, group sharing and
+> free-for-all sharing as potentially sensitive. Markup is allowlist-sanitized
+> and live values/actions are permission-checked and isolated, but copied
+> literal content remains visible to every group member or, for free-for-all
+> dashboards, every active signed-in user.
 
 ## Requirements
 
@@ -203,47 +206,78 @@ before upgrading; the migration is one-way unless you restore that backup. After
 starting the upgraded service, create buckets, assign devices from
 **Unassigned**, grant `viewer`/`interacter` roles, and verify each user's view.
 
+Migration 0008 also makes dashboards global across sites. Existing dashboards
+keep their HTML, slug, revision and group grants; they are **not** made
+free-for-all automatically (`is_public = 0`). Existing dashboards are no longer
+site-owned, but their unqualified live bindings stay pinned to the dashboard's
+original site: they resolve only against that site and fail closed if it is
+deleted (they never retarget another site or become global); explicit
+site-qualified bindings keep working. New global dashboards resolve unqualified
+bindings when they match one entity the viewer can see; if the same entity id
+exists on multiple visible sites they are omitted until you edit the dashboard
+to use a site-qualified binding (`site_id:entity_id`).
+
 ## 5. Dashboards
 
-Dashboards are admin-authored HTML documents, optionally shared with groups,
-with optional live bindings to Home Assistant entities. Live binding values and
-actions are filtered by the server per viewer, but **static HTML in the
-dashboard is not filtered by device permissions**.
+Dashboards are global across all sites and are admin-authored HTML documents,
+optionally shared with selected groups or made free-for-all for all active
+authenticated users, with optional live bindings to Home Assistant entities on
+any site. Live binding values and actions are filtered by the server per viewer,
+but **static HTML in the dashboard is not filtered by device permissions**.
 
 - Open **Dashboards → New dashboard**.
-- Choose the site, enter a name, an optional slug and HTML.
+- Enter a name, an optional slug, HTML and sharing settings. Free-for-all and
+  selected-group sharing are mutually exclusive.
 - **Live bindings (optional):** add `data-castellan-entity="domain.object_id"`
-  to an element to display that entity's state. Optionally add
-  `data-castellan-field` (`state` is the default; also `friendly_name`,
-  `last_updated` or `attributes.<key>`). Add
+  to an element to display that entity's state. To disambiguate the same entity
+  id across sites, use `data-castellan-entity="site_id:domain.object_id"` (use
+  the site id shown in site details/API metadata, not the display name).
+  Optionally add `data-castellan-field` (`state` is the default; also
+  `friendly_name`, `last_updated` or `attributes.<key>`). Add
   `data-castellan-action="toggle|turn_on|turn_off"` to a control element for
-  allowlisted `switch`, `light`, `fan` or `input_boolean` entities. Up to 64
-  distinct valid entity ids are bound per dashboard.
+  allowlisted `switch`, `light`, `fan` or `input_boolean` entities, optionally
+  site-qualified as `site_id:domain.object_id`. Up to 64 distinct valid
+  bindings are allowed per dashboard.
+- Unqualified bindings resolve against the viewer's visible sites only. If an
+  entity id matches multiple sites the viewer can see, the binding is omitted
+  (and an unqualified action is rejected as ambiguous); use a site-qualified
+  binding. Site-qualified bindings resolve only if the viewer can see that
+  entity on that exact site.
+- Sharing: selected groups require `group_ids`; free-for-all sets
+  `is_public=true` and exposes the dashboard to every active authenticated
+  account, including users who join later. Inactive users cannot sign in and
+  cannot view it.
 - The server includes live values only for bound entities the current viewer can
   see through a present-device bucket role (admins can see all bound entities;
   entities without a device stay read-only even for admins). Hidden or absent
   entities are omitted, and action controls are enabled only for admins or users
   with a direct `interacter` role on that entity's bucket.
-- An allowed action is re-checked by the server, sent to Home Assistant, and its
-  state is read back and shown. The dashboard frame updates live values in place about every 10 seconds while open. These actions change Home Assistant state; normal sync remains
-  read-only.
+- An allowed action is re-checked by the server, sent to Home Assistant on the
+  resolved site, and its state is read back and shown. The dashboard frame
+  updates live values in place about every 10 seconds while open. These actions
+  change Home Assistant state; normal sync remains read-only.
 - If you change HTML or sharing on a dashboard that is already shared, confirm
   the data-disclosure warning: dashboard HTML can contain copied privileged
-  data, visible to any group granted the dashboard regardless of its device
-  bucket roles.
-- Choose **View** to render the dashboard in a same-origin sandbox. Arbitrary
-  dashboard scripts, network access, form submissions and framing are blocked;
-  only the server-injected trusted runtime runs, and it cannot fetch the network.
+  data, visible to every member of the granted groups or, for a free-for-all
+  dashboard, every active signed-in user, regardless of device bucket roles.
+  Switching a dashboard to free-for-all, setting group grants, or editing shared
+  HTML all require fresh acknowledgement through REST/MCP
+  (`acknowledge_data_disclosure=true`).
+- Choose **View** to render the dashboard in a sandboxed frame (CSP
+  `sandbox allow-scripts` without same-origin). Arbitrary dashboard scripts,
+  network access, form submissions and framing are blocked; only the
+  server-injected trusted runtime runs, and it cannot fetch the network.
 - **Edit** sends only changed fields and includes the loaded revision. If
   someone else changed the dashboard first, Castellan shows a conflict and
   offers **Reload latest** so you can merge your changes deliberately.
 - Deleting a dashboard, user or group, revoking a token and removing a member
   use press-and-hold confirmation to avoid accidental clicks.
 
-Share dashboards only with groups that should see the information embedded in
-the HTML. Dashboard group access is separate from bucket/device access. Treat
-dashboard HTML and sharing as sensitive; copied literal content is not
-permission-filtered, even though live bindings and actions are.
+Share dashboards only with groups (or all active users, for free-for-all) that
+should see the information embedded in the HTML. Dashboard access is separate
+from bucket/device access. Treat dashboard HTML and sharing as sensitive; copied
+literal content is not permission-filtered, even though live bindings and actions
+are.
 
 ## 6. API tokens and MCP
 
@@ -296,8 +330,10 @@ encrypted (see section 3).
 | Dashboard update shows conflict | Reload latest, merge changes, save with the new revision |
 | User sees no devices | Assign the device to a bucket and give the user a direct `viewer`/`interacter` role on that bucket; roles do not inherit; check the device is present (not absent) |
 | User lost devices after upgrade | Migration 0006 moved all devices to Unassigned and deleted old group grants; reassign buckets and roles |
-| User cannot see a dashboard | Grant the dashboard to a group the user belongs to |
-| User can see a dashboard but cannot control | Give the user an `interacter` role on the entity's present-device bucket (viewer is read-only) |
+| User cannot see a dashboard | Grant the dashboard to a group the user belongs to, or use free-for-all sharing for all active signed-in users |
+| Dashboard free-for-all and groups cannot be combined | Switch to selected groups (clear free-for-all) before adding groups; set `is_public=false` and `group_ids` together |
+| Live value missing on global dashboard | The unqualified entity id exists on multiple visible sites or the viewer lacks that site's bucket role; use `site_id:entity_id` and check bucket roles |
+| User can see a dashboard but cannot control | Give the user an `interacter` role on the entity's present-device bucket (viewer is read-only); for a site-qualified binding, verify the role on that exact site's device bucket |
 | User sees unexpected live values/controls | Check bucket roles and roles on Unassigned; a role there exposes every present device in Unassigned |
 | Login locked after failures | Wait for the throttle window; the in-process throttle is per username/instance |
 | `/healthz` fails | Check `docker compose ps` / SQLite volume and container logs |

@@ -394,7 +394,6 @@ async fn privileged_mutations_reject_admin_demoted_while_paused_after_extractor(
         "/api/v1/dashboards",
         Some(&owner),
         Some(json!({
-            "site_id": site_id,
             "name": "baseline-dashboard",
             "html": "<p>baseline</p>"
         })),
@@ -506,7 +505,6 @@ async fn privileged_mutations_reject_admin_demoted_while_paused_after_extractor(
             Method::POST,
             "/api/v1/dashboards".to_string(),
             Some(json!({
-                "site_id": site_id,
                 "name": "stale-dashboard",
                 "html": "<p>stale</p>"
             })),

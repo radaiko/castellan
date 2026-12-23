@@ -252,12 +252,14 @@ fn new_nonce() -> String {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateDashboardRequest {
-    pub site_id: String,
     pub name: String,
     pub html: String,
     pub slug: Option<String>,
     pub group_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub is_public: bool,
     #[serde(default)]
     pub acknowledge_data_disclosure: bool,
 }
@@ -272,11 +274,11 @@ pub async fn create_dashboard(
         &state,
         &admin.0.user.id,
         CreateDashboardInput {
-            site_id: req.site_id,
             name: req.name,
             html: req.html,
             slug: req.slug,
             group_ids: req.group_ids,
+            is_public: req.is_public,
             acknowledge_data_disclosure: req.acknowledge_data_disclosure,
         },
         Some(&write_auth),
@@ -318,12 +320,14 @@ pub async fn get_dashboard(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateDashboardRequest {
     pub expected_revision: Option<i64>,
     pub name: Option<String>,
     pub slug: Option<String>,
     pub html: Option<String>,
     pub group_ids: Option<Vec<String>>,
+    pub is_public: Option<bool>,
     #[serde(default)]
     pub acknowledge_data_disclosure: bool,
 }
@@ -351,6 +355,7 @@ pub async fn update_dashboard(
             slug: req.slug,
             html: req.html,
             group_ids: req.group_ids,
+            is_public: req.is_public,
             acknowledge_data_disclosure: req.acknowledge_data_disclosure,
         },
         Some(&write_auth),
@@ -403,15 +408,12 @@ pub async fn get_dashboard_html(
     current: CurrentUser,
     Path(id): Path<String>,
 ) -> Result<Response, AppError> {
-    let dashboard = dashboards::get_dashboard(&state, &id, &current.user)
+    let stored = dashboards::get_dashboard_content(&state, &id, &current.user)
         .await?
         .ok_or_else(|| AppError::NotFound("dashboard not found".to_string()))?;
-    let stored_html = dashboards::get_dashboard_html(&state, &id, &current.user)
-        .await?
-        .ok_or_else(|| AppError::NotFound("dashboard not found".to_string()))?;
-    let sanitized = sanitize_dashboard_html(&stored_html);
+    let sanitized = sanitize_dashboard_html(&stored.html);
     let live_config =
-        crate::live::live_config_sanitized(&state, &dashboard.site_id, &current.user, &sanitized)
+        crate::live::live_config_global_sanitized(&state, &current.user, &sanitized, &stored.scope)
             .await?;
     let nonce = new_nonce();
     let html = crate::live::inject_runtime(&sanitized, &live_config, &nonce);
@@ -441,15 +443,12 @@ pub async fn get_dashboard_live(
     current: CurrentUser,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let dashboard = dashboards::get_dashboard(&state, &id, &current.user)
+    let stored = dashboards::get_dashboard_content(&state, &id, &current.user)
         .await?
         .ok_or_else(|| AppError::NotFound("dashboard not found".to_string()))?;
-    let stored_html = dashboards::get_dashboard_html(&state, &id, &current.user)
-        .await?
-        .ok_or_else(|| AppError::NotFound("dashboard not found".to_string()))?;
-    let sanitized = sanitize_dashboard_html(&stored_html);
+    let sanitized = sanitize_dashboard_html(&stored.html);
     let live_config =
-        crate::live::live_config_sanitized(&state, &dashboard.site_id, &current.user, &sanitized)
+        crate::live::live_config_global_sanitized(&state, &current.user, &sanitized, &stored.scope)
             .await?;
     Ok(Json(live_config))
 }
@@ -465,16 +464,18 @@ pub async fn get_dashboard_source(
     let _ = dashboards::get_dashboard(&state, &id, &admin.0.user)
         .await?
         .ok_or_else(|| AppError::NotFound("dashboard not found".to_string()))?;
-    let html = dashboards::get_dashboard_html(&state, &id, &admin.0.user)
+    let stored = dashboards::get_dashboard_content(&state, &id, &admin.0.user)
         .await?
         .ok_or_else(|| AppError::NotFound("dashboard not found".to_string()))?;
-    Ok(Json(serde_json::json!({ "html": html })))
+    Ok(Json(serde_json::json!({ "html": stored.html })))
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DashboardActionRequest {
     pub entity_id: String,
     pub action: String,
+    pub site_id: Option<String>,
 }
 
 pub async fn dashboard_action(
@@ -483,12 +484,14 @@ pub async fn dashboard_action(
     Path(id): Path<String>,
     Json(req): Json<DashboardActionRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let dashboard = dashboards::get_dashboard(&state, &id, &current.user)
+    let stored = dashboards::get_dashboard_content(&state, &id, &current.user)
         .await?
         .ok_or_else(|| AppError::NotFound("dashboard not found".to_string()))?;
-    let result = crate::live::perform_action(
+    let result = crate::live::perform_dashboard_action(
         &state,
-        &dashboard.site_id,
+        &stored.html,
+        &stored.scope,
+        req.site_id.as_deref(),
         &current,
         &req.entity_id,
         &req.action,

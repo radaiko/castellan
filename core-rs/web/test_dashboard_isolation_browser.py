@@ -346,7 +346,6 @@ def create_shared_dashboard(client: httpx.Client, html: str) -> tuple[str, str, 
     resp = client.post(
         "/api/v1/dashboards",
         json={
-            "site_id": SITE_ID,
             "name": "Adversarial Board",
             "slug": DASHBOARD_SLUG,
             "html": html,
@@ -393,6 +392,82 @@ def stack(tmp_path: pathlib.Path):
         yield s
     finally:
         s.close()
+
+
+def test_global_dashboard_ui_creates_free_for_all_with_disclosure_acknowledgement(stack: Stack):
+    client = stack.admin_client()
+    try:
+        resp = client.post(
+            "/api/v1/users",
+            json={
+                "username": "freeviewer",
+                "password": "free viewer password 42",
+                "display_name": "Free Viewer",
+                "is_admin": False,
+            },
+        )
+        assert resp.status_code == 201, resp.text
+    finally:
+        client.close()
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True, args=["--no-sandbox"])
+        context = browser.new_context()
+        page = context.new_page()
+        page.goto(stack.base_url + "/")
+        page.locator("#login-username").fill(ADMIN_USER)
+        page.locator("#login-password").fill(ADMIN_PASSWORD)
+        page.locator("#login-submit").click()
+        page.locator("#dashboard-toggle").wait_for(state="visible", timeout=15000)
+        page.locator("#dashboard-toggle").click()
+        page.locator("#dashboard-name").fill("Free Board")
+        page.locator("#dashboard-slug").fill("free-board")
+        page.locator("#dashboard-html").fill("<h1>Free for all</h1>")
+        page.locator("#dashboard-public").check()
+
+        # Sharing without explicit acknowledgement is rejected and stores nothing.
+        page.locator("#dashboard-submit").click()
+        error_toast = page.locator("#toast-region .toast.is-error").last
+        error_toast.wait_for(state="visible", timeout=10000)
+        assert "acknowledge" in error_toast.inner_text().lower()
+        assert page.locator("#dashboards-list .card", has_text="Free Board").count() == 0
+
+        page.locator("#dashboard-ack").check()
+        page.locator("#dashboard-submit").click()
+        page.locator("#dashboards-list .card", has_text="Free Board").wait_for(
+            timeout=15000
+        )
+
+        # Read back the persisted sharing mode through the REST API.
+        client = stack.admin_client()
+        try:
+            listing = client.get("/api/v1/dashboards")
+            assert listing.status_code == 200, listing.text
+            match = next(
+                item
+                for item in listing.json()["dashboards"]
+                if item["slug"] == "free-board"
+            )
+            assert match["is_public"] is True
+        finally:
+            client.close()
+        context.close()
+
+        # An authenticated user with no group and no device grants can view it;
+        # arbitrary free-for-all HTML is not permission-filtered.
+        viewer_context = browser.new_context()
+        viewer_page = viewer_context.new_page()
+        viewer_page.goto(stack.base_url + "/")
+        viewer_page.locator("#login-username").fill("freeviewer")
+        viewer_page.locator("#login-password").fill("free viewer password 42")
+        viewer_page.locator("#login-submit").click()
+        viewer_page.locator("#dashboards-list .card", has_text="Free Board").wait_for(
+            timeout=15000
+        )
+        frame = open_dashboard(viewer_page)
+        assert "Free for all" in frame.locator("h1").inner_text()
+        viewer_context.close()
+        browser.close()
 
 
 def test_adversarial_dashboard_cannot_navigate_or_receive_live_data_in_browser(stack: Stack):
