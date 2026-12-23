@@ -11,6 +11,7 @@ use crate::auth::{self, AdminUser, CurrentUser};
 use crate::connector;
 use crate::error::{is_unique_violation, AppError};
 use crate::models::{SiteView, SITE_COLUMNS};
+use crate::secrets;
 use crate::state::AppState;
 use crate::sync;
 use crate::visibility;
@@ -43,6 +44,39 @@ fn validate_url(raw: &str) -> Result<String, AppError> {
     connector::validate_base_url(raw).map_err(AppError::Unprocessable)
 }
 
+enum TokenInput {
+    /// Plaintext from the UI, to be sealed before storage.
+    Stored(String),
+    /// Legacy environment variable reference.
+    Env(String),
+}
+
+fn validate_token_input(
+    token: Option<&str>,
+    token_env: Option<&str>,
+    allowed_envs: &[String],
+) -> Result<TokenInput, AppError> {
+    let token = token.map(str::trim).filter(|t| !t.is_empty());
+    let token_env = token_env.map(str::trim).filter(|t| !t.is_empty());
+    match (token, token_env) {
+        (Some(_), Some(_)) => Err(AppError::Unprocessable(
+            "send either token or token_env, not both".to_string(),
+        )),
+        (Some(raw), None) => Ok(TokenInput::Stored(secrets::validate_ha_token(raw)?)),
+        (None, Some(raw)) => Ok(TokenInput::Env(validate_token_env(raw, allowed_envs)?)),
+        (None, None) => Err(AppError::Unprocessable(
+            "a Home Assistant token is required".to_string(),
+        )),
+    }
+}
+
+fn seal_token(state: &AppState, site_id: &str, token: &str) -> Result<String, AppError> {
+    secrets::encrypt_token(&state.config.token_key, site_id, token).map_err(|_| {
+        tracing::error!(site_id = %site_id, "could not encrypt Home Assistant token");
+        AppError::Internal("could not store the Home Assistant token".to_string())
+    })
+}
+
 pub async fn list_sites(
     State(state): State<AppState>,
     current: CurrentUser,
@@ -73,7 +107,13 @@ pub struct ListParams {
 pub struct CreateSiteRequest {
     pub name: String,
     pub url: String,
-    pub token_env: String,
+    /// Plaintext HA token entered in the UI; sealed before storage, never
+    /// echoed or logged. Exactly one of `token` / `token_env` is required.
+    #[serde(default)]
+    pub token: Option<String>,
+    /// Legacy: name of an allowlisted environment variable holding the token.
+    #[serde(default)]
+    pub token_env: Option<String>,
 }
 
 pub async fn create_site(
@@ -83,12 +123,23 @@ pub async fn create_site(
 ) -> Result<(StatusCode, Json<SiteView>), AppError> {
     let name = validate_site_name(&req.name)?;
     let url = validate_url(&req.url)?;
-    let token_env = validate_token_env(&req.token_env, &state.config.allowed_token_envs)?;
+    let token_input = validate_token_input(
+        req.token.as_deref(),
+        req.token_env.as_deref(),
+        &state.config.allowed_token_envs,
+    )?;
     // Reserve a sync slot before writing anything so a saturated sync queue
     // returns 429 without leaving a persisted site behind.
     let slot = state.try_sync_slot()?;
     let id = uuid::Uuid::new_v4().to_string();
     let now = auth::now_iso();
+    let (token_env, token_ciphertext) = match &token_input {
+        TokenInput::Stored(token) => (
+            secrets::STORED_TOKEN_ENV_SENTINEL.to_string(),
+            Some(seal_token(&state, &id, token)?),
+        ),
+        TokenInput::Env(env_name) => (env_name.clone(), None),
+    };
 
     // Site and its initial status row are created atomically, so a failure
     // cannot leave a site without status (the later sync then always has a
@@ -97,13 +148,15 @@ pub async fn create_site(
     let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
     auth::authorize_admin_in_tx(&mut tx, &admin.0).await?;
     let result = sqlx::query(
-        "INSERT INTO sites (id, name, url, token_env, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO sites (id, name, url, token_env, token_ciphertext, token_stored_at, \
+         created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&name)
     .bind(&url)
     .bind(&token_env)
+    .bind(&token_ciphertext)
+    .bind(token_ciphertext.as_ref().map(|_| now.as_str()))
     .bind(&now)
     .bind(&now)
     .execute(&mut *tx)
@@ -156,7 +209,13 @@ pub async fn get_site(
 pub struct UpdateSiteRequest {
     pub name: Option<String>,
     pub url: Option<String>,
+    /// Legacy: change the referenced allowlisted environment variable.
+    #[serde(default)]
     pub token_env: Option<String>,
+    /// Replace the stored token (sealed in the same transaction). Plaintext is
+    /// never returned; `token_stored` reports whether a token is present.
+    #[serde(default)]
+    pub token: Option<String>,
 }
 
 pub async fn update_site(
@@ -166,16 +225,28 @@ pub async fn update_site(
     Json(req): Json<UpdateSiteRequest>,
 ) -> Result<Json<SiteView>, AppError> {
     use sqlx::Row;
+    if req.token.is_some() && req.token_env.is_some() {
+        return Err(AppError::Unprocessable(
+            "send either token or token_env, not both".to_string(),
+        ));
+    }
+    let new_token = match req.token.as_deref() {
+        Some(raw) => Some(secrets::validate_ha_token(raw)?),
+        None => None,
+    };
     let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
     auth::authorize_admin_in_tx(&mut tx, &admin.0).await?;
-    let row = sqlx::query("SELECT name, url, token_env, revision FROM sites WHERE id = ?")
-        .bind(&id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| AppError::NotFound("site not found".to_string()))?;
+    let row = sqlx::query(
+        "SELECT name, url, token_env, token_ciphertext, revision FROM sites WHERE id = ?",
+    )
+    .bind(&id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::NotFound("site not found".to_string()))?;
     let old_name: String = row.try_get("name")?;
     let old_url: String = row.try_get("url")?;
     let old_token_env: String = row.try_get("token_env")?;
+    let old_token_ciphertext: Option<String> = row.try_get("token_ciphertext")?;
     let name = match &req.name {
         Some(raw) => validate_site_name(raw)?,
         None => old_name,
@@ -184,18 +255,36 @@ pub async fn update_site(
         Some(raw) => validate_url(raw)?,
         None => old_url.clone(),
     };
-    let token_env = match &req.token_env {
-        Some(raw) => validate_token_env(raw, &state.config.allowed_token_envs)?,
-        None => old_token_env.clone(),
+    let (token_env, token_ciphertext) = if let Some(token) = new_token {
+        (
+            secrets::STORED_TOKEN_ENV_SENTINEL.to_string(),
+            Some(seal_token(&state, &id, &token)?),
+        )
+    } else if let Some(raw) = &req.token_env {
+        (
+            validate_token_env(raw, &state.config.allowed_token_envs)?,
+            None,
+        )
+    } else {
+        (old_token_env.clone(), old_token_ciphertext.clone())
     };
-    let connection_changed = url != old_url || token_env != old_token_env;
+    let connection_changed =
+        url != old_url || token_env != old_token_env || token_ciphertext != old_token_ciphertext;
+    let stored_at = if token_ciphertext != old_token_ciphertext {
+        Some(auth::now_iso())
+    } else {
+        None
+    };
     let result = sqlx::query(
-        "UPDATE sites SET name = ?, url = ?, token_env = ?, updated_at = ?, \
+        "UPDATE sites SET name = ?, url = ?, token_env = ?, token_ciphertext = ?, \
+         token_stored_at = coalesce(?, token_stored_at), updated_at = ?, \
          revision = revision + 1 WHERE id = ?",
     )
     .bind(&name)
     .bind(&url)
     .bind(&token_env)
+    .bind(&token_ciphertext)
+    .bind(&stored_at)
     .bind(auth::now_iso())
     .bind(&id)
     .execute(&mut *tx)

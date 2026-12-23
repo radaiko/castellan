@@ -3,8 +3,9 @@
 //! Permission filtering happens in the server: only entities the current user
 //! can see are included in the live snapshot, and actions require direct
 //! interacter access to the entity's present device bucket (or an admin).
-//! Tokens are read from the environment variable named by `token_env` and
-//! never stored/logged/returned. Source-available, All Rights Reserved (see LICENSE).
+//! Tokens come from the encrypted site token store (or a legacy allowlisted
+//! environment variable) and are never logged or exposed. Source-available,
+//! All Rights Reserved (see LICENSE).
 
 use std::collections::HashSet;
 
@@ -218,7 +219,7 @@ async fn load_connection(
     state: &AppState,
     site_id: &str,
 ) -> Result<Option<(String, Zeroizing<String>)>, AppError> {
-    let row = sqlx::query("SELECT url, token_env FROM sites WHERE id = ?")
+    let row = sqlx::query("SELECT url, token_env, token_ciphertext FROM sites WHERE id = ?")
         .bind(site_id)
         .fetch_optional(&state.pool)
         .await?;
@@ -227,17 +228,15 @@ async fn load_connection(
     };
     let url: String = row.try_get("url")?;
     let token_env: String = row.try_get("token_env")?;
-    if !state
-        .config
-        .allowed_token_envs
-        .iter()
-        .any(|allowed| allowed == &token_env)
-    {
-        return Ok(None);
-    }
-    match std::env::var(&token_env) {
-        Ok(value) if !value.is_empty() => Ok(Some((url, Zeroizing::new(value)))),
-        _ => Ok(None),
+    let token_ciphertext: Option<String> = row.try_get("token_ciphertext")?;
+    match crate::secrets::resolve_site_token(
+        &state.config,
+        site_id,
+        Some(&token_env),
+        token_ciphertext.as_deref(),
+    ) {
+        Ok(token) => Ok(Some((url, token))),
+        Err(_) => Ok(None),
     }
 }
 

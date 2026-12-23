@@ -5,15 +5,15 @@
 # must preserve the client's original Host header; Castellan checks Host (not
 # X-Forwarded-Host) against CASTELLAN_ALLOWED_HOSTS.
 #
-# Runtime configuration, token allowlist and HA tokens are read from an
-# optional env file (never committed; chmod 600):
+# Runtime configuration is read from an optional env file (never committed;
+# chmod 600). Home Assistant tokens are entered in the web UI and stored
+# encrypted in /data; the key file /data/castellan.db.key (mode 0600) is
+# generated on first start and must be backed up with the database. Legacy
+# CASTELLAN_TOKEN_ENVS and allowlisted token variables may still go here:
 #
 #   mkdir -p -m 700 secrets
 #   cat > secrets/castellan.env <<'EOF'
 #   CASTELLAN_ALLOWED_HOSTS=castellan.example
-#   CASTELLAN_TOKEN_ENVS=HA_HOME_TOKEN,HA_HOUSE_TOKEN
-#   HA_HOME_TOKEN=...
-#   HA_HOUSE_TOKEN=...
 #   EOF
 #   chmod 600 secrets/castellan.env
 #   podman compose up -d --build     # or docker compose (Compose v2.24+ for optional env_file)
@@ -43,8 +43,8 @@ services:
       - "127.0.0.1:8080:8080"
     env_file:
       # Optional so the stack starts before secrets/castellan.env exists; the
-      # file carries CASTELLAN_ALLOWED_HOSTS, CASTELLAN_TOKEN_ENVS and the
-      # allowlisted HA token variables (names referenced by site token_env).
+      # file carries CASTELLAN_ALLOWED_HOSTS and optionally legacy token vars.
+      # UI-managed HA tokens are stored encrypted in /data (key: /data/*.key).
       - path: ./secrets/castellan.env
         required: false
     environment:

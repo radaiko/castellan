@@ -232,6 +232,7 @@ dependencies = [
  "libsqlite3-sys",
  "rand 0.8.8",
  "reqwest",
+ "ring",
  "rpassword",
  "serde",
  "serde_json",

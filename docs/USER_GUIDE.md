@@ -29,16 +29,13 @@ groups, live-bound dashboards, API tokens and the MCP endpoint.
 
 ## 1. Configure and start
 
-Create a git-ignored environment file for runtime settings and HA token
-**variables**. The file must be readable only by the service user:
+Create a git-ignored environment file for runtime settings. The file must be
+readable only by the service user:
 
 ```bash
 mkdir -p -m 700 secrets
 cat > secrets/castellan.env <<'EOF'
 CASTELLAN_ALLOWED_HOSTS=castellan.example
-CASTELLAN_TOKEN_ENVS=HA_HOME_TOKEN,HA_HOUSE_TOKEN
-HA_HOME_TOKEN=paste-home-assistant-token-here
-HA_HOUSE_TOKEN=paste-second-home-assistant-token-here
 EOF
 chmod 600 secrets/castellan.env
 ```
@@ -47,9 +44,14 @@ Notes:
 
 - `CASTELLAN_ALLOWED_HOSTS` must match the hostname users type in the browser.
   Your reverse proxy must preserve the original `Host` header.
-- `CASTELLAN_TOKEN_ENVS` is the allowlist of HA token environment-variable
-  names that may be referenced by sites. Castellan never stores or displays the
-  token value itself.
+- Home Assistant tokens are normally entered in the web UI and stored encrypted
+  in the database. Do not put HA tokens in the environment file unless you are
+  migrating from the legacy `token_env` mechanism (see section 3).
+- On first start Castellan generates an encryption key file next to the
+  database (`/data/castellan.db.key` in Compose, mode 0600). Back it up together
+  with the database; without it stored HA tokens cannot be decrypted and must be
+  entered again. You can supply the key instead with
+  `CASTELLAN_SECRET_KEY` (64 hex characters) or `CASTELLAN_SECRET_KEY_FILE`.
 - For plain-HTTP localhost testing only, add
   `CASTELLAN_COOKIE_SECURE=false` and allowlist `localhost,127.0.0.1`.
 
@@ -80,8 +82,6 @@ export CASTELLAN_DB="$PWD/castellan.db"
 export CASTELLAN_BIND=127.0.0.1:8080
 export CASTELLAN_ALLOWED_HOSTS=localhost,127.0.0.1
 export CASTELLAN_COOKIE_SECURE=false       # plain HTTP localhost only
-export CASTELLAN_TOKEN_ENVS=HA_HOME_TOKEN
-export HA_HOME_TOKEN=...                    # read from your environment
 ./target/release/castellan serve
 ```
 
@@ -110,22 +110,31 @@ system light/dark preference.
 1. Open **Settings → Sites & Devices**.
 2. Choose **Add site**.
 3. Enter a display name, the Home Assistant URL (for example
-   `http://10.0.0.11:8123`) and the **environment-variable name** from
-   `CASTELLAN_TOKEN_ENVS` — never paste the token into the form.
+   `http://10.0.0.11:8123`) and the **Home Assistant long-lived token**.
 4. Save. Castellan immediately starts a read-only sync and shows the HA
    version, entity/device/area/floor counts and available inspection data.
 
 ### Token handling
 
-The site form stores only the environment-variable name (`HA_HOME_TOKEN`) and
-reads its value from the process environment at sync time. Tokens are not
-stored in the database, logs, errors or browser responses.
+Tokens entered in the UI are encrypted with AES-256-GCM before being stored in
+the database and are bound to their site. The API never returns the token: the
+site list only reports `token_stored: true`, and the plaintext input is cleared
+after submit. Use **Replace token** on a site to rotate it; the old token is
+overwritten and cannot be read back.
+
+The master key lives outside the database in `<db>.key` (mode 0600) unless
+`CASTELLAN_SECRET_KEY` or `CASTELLAN_SECRET_KEY_FILE` is configured. Losing the
+key means stored tokens cannot be decrypted, so re-enter them in the UI.
+
+Legacy sites that reference an environment variable (`token_env`) still work:
+list the variable name in `CASTELLAN_TOKEN_ENVS` and provide the token value in
+the process environment. New sites created in the UI use encrypted storage.
 
 ![Settings page with the collapsed sidebar](screenshots/settings.png)
 
 If a site fails to sync, verify the HA URL is reachable from the Castellan
-host, the token is valid and the variable name is in `CASTELLAN_TOKEN_ENVS`.
-Existing inventory remains available if a later sync fails.
+host and the token is valid (use **Replace token** to rotate it). Existing
+inventory remains available if a later sync fails.
 
 ## 4. Users, groups and device visibility
 
@@ -245,8 +254,8 @@ under **Settings → API Tokens** (admin-only for creation and revocation).
    user's tokens.
 
 Use `curl` or the Web UI to verify access. Never commit tokens or place them in
-env files for Castellan; site HA tokens are referenced by allowlisted
-environment-variable names only.
+env files for Castellan; Home Assistant tokens are entered in the UI and stored
+encrypted (see section 3).
 
 ## 7. Account and security
 
@@ -271,7 +280,7 @@ environment-variable names only.
 | Symptom | Check |
 | --- | --- |
 | `403` or redirect to Host error | Reverse proxy `Host` header and `CASTELLAN_ALLOWED_HOSTS` |
-| Site sync fails | HA URL reachable, token valid, token env name allowlisted |
+| Site sync fails | HA URL reachable and token valid (rotate via Replace token) |
 | Admin controls disappear | Your account was demoted/deactivated; sign in again |
 | Dashboard update shows conflict | Reload latest, merge changes, save with the new revision |
 | User sees no devices | Assign the device to a bucket and give the user a direct `viewer`/`interacter` role on that bucket; roles do not inherit; check the device is present (not absent) |
