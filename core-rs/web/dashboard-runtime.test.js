@@ -53,7 +53,8 @@ function makePort(peer) {
   };
 }
 
-function createRuntime(entities) {
+function createRuntime(entities, extraNodes) {
+  const extra = extraNodes || [];
   const textNode = makeElement("span", {
     "data-castellan-entity": "sensor.temp",
     "data-castellan-field": "state"
@@ -94,7 +95,7 @@ function createRuntime(entities) {
       docListeners[type].push(fn);
     },
     querySelectorAll(selector) {
-      if (selector === "[data-castellan-entity]") return [textNode, buttonNode, siteButtonNode, viewerButton];
+      if (selector === "[data-castellan-entity]") return [textNode, buttonNode, siteButtonNode, viewerButton].concat(extra);
       if (selector === "[data-castellan-message-for]") return [messageNode];
       return [];
     }
@@ -149,6 +150,7 @@ function createRuntime(entities) {
     buttonNode,
     siteButtonNode,
     viewerButton,
+    extraNodes: extra,
     messageNode,
     sent,
     actions,
@@ -349,6 +351,61 @@ test("viewer controls are disabled and do not send network actions", () => {
   assert.equal(env.viewerButton.disabled, true);
   env.click(env.viewerButton);
   assert.equal(env.actions.length, 0);
+});
+
+test("data-castellan-decimals formats numeric values and leaves non-numeric text intact", () => {
+  const oneDecimal = makeElement("span", {
+    "data-castellan-entity": "sensor.temp",
+    "data-castellan-field": "state",
+    "data-castellan-decimals": "1"
+  }, "loading");
+  const twoDecimals = makeElement("span", {
+    "data-castellan-entity": "sensor.temp",
+    "data-castellan-field": "attributes.brightness",
+    "data-castellan-decimals": "2"
+  }, "loading");
+  const zeroDecimals = makeElement("span", {
+    "data-castellan-entity": "sensor.temp",
+    "data-castellan-field": "attributes.brightness",
+    "data-castellan-decimals": "0"
+  }, "loading");
+  const nonNumeric = makeElement("span", {
+    "data-castellan-entity": "light.hallway",
+    "data-castellan-field": "state",
+    "data-castellan-decimals": "1"
+  }, "loading");
+  const invalid = makeElement("span", {
+    "data-castellan-entity": "sensor.temp",
+    "data-castellan-field": "state",
+    "data-castellan-decimals": "1.5"
+  }, "loading");
+  const outOfRange = makeElement("span", {
+    "data-castellan-entity": "sensor.temp",
+    "data-castellan-field": "state",
+    "data-castellan-decimals": "99"
+  }, "loading");
+  const env = createRuntime({
+    "sensor.temp": { state: "21.56", can_control: false, attributes: { brightness: 180.126 } },
+    "light.hallway": { state: "on", can_control: true, attributes: {} }
+  }, [oneDecimal, twoDecimals, zeroDecimals, nonNumeric, invalid, outOfRange]);
+  assert.equal(oneDecimal.textContent, "21.6");
+  assert.equal(twoDecimals.textContent, "180.13");
+  assert.equal(zeroDecimals.textContent, "180");
+  assert.equal(nonNumeric.textContent, "on");
+  assert.equal(invalid.textContent, "21.56");
+  assert.equal(outOfRange.textContent, "21.56");
+
+  env.sendUpdate({
+    type: "castellan:update",
+    entities: {
+      "sensor.temp": { state: 7, can_control: false, attributes: { brightness: "12.345" } },
+      "light.hallway": { state: "off", can_control: true, attributes: {} }
+    }
+  });
+  assert.equal(oneDecimal.textContent, "7.0");
+  assert.equal(twoDecimals.textContent, "12.35");
+  assert.equal(zeroDecimals.textContent, "12");
+  assert.equal(nonNumeric.textContent, "off");
 });
 
 test("site-qualified bindings render, control and send the full binding key", () => {

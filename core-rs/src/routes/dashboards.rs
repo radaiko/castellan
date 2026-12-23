@@ -145,6 +145,7 @@ pub fn sanitize_dashboard_html(html: &str) -> String {
         "data-castellan-entity",
         "data-castellan-action",
         "data-castellan-field",
+        "data-castellan-decimals",
         "data-castellan-message-for",
     ]
     .into_iter()
@@ -537,7 +538,7 @@ mod tests {
             <embed src=\"https://evil.example\">\
             <base href=\"https://evil.example/\"><link rel=\"stylesheet\" href=\"https://evil.example/a.css\">\
             <script>alert('x')</script>\
-            <p data-castellan-entity=\"sensor.temp\" data-castellan-field=\"state\">21</p>";
+            <p data-castellan-entity=\"sensor.temp\" data-castellan-field=\"state\" data-castellan-decimals=\"1\">21</p>";
         let out = sanitize_dashboard_html(input);
         assert!(!out.to_ascii_lowercase().contains("evil.example"));
         assert!(!out.to_ascii_lowercase().contains("track.example"));
@@ -559,6 +560,7 @@ mod tests {
         assert!(out.contains("data-castellan-entity=\"switch.x\""));
         assert!(out.contains("data-castellan-entity=\"sensor.temp\""));
         assert!(out.contains("data-castellan-field=\"state\""));
+        assert!(out.contains("data-castellan-decimals=\"1\""));
     }
 
     #[test]

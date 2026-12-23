@@ -137,8 +137,9 @@
           <h1 id="dashboards-heading" class="page-heading">Dashboards</h1>
           <p class="muted">Dashboards are global across all sites and are admin-authored HTML documents. Share them with selected groups or, in free-for-all mode, all active signed-in users. Live bindings are permission-filtered per user, but literal HTML can contain copied privileged data; share only deliberately. No built-in AI model is included.</p>
 
-          <div id="dashboards-list" class="list-container"></div>
-          <div id="dashboards-pager" class="pager"></div>
+          <div id="dashboard-browser">
+            <div id="dashboard-tree" class="dashboard-tree list-container"></div>
+          </div>
 
           <div id="dashboard-viewer" class="viewer" hidden>
             <div class="viewer-head">
@@ -146,61 +147,10 @@
                 <h2 id="viewer-title">Dashboard</h2>
                 <p id="viewer-meta" class="meta"></p>
               </div>
-              <button id="close-viewer-btn" type="button" class="btn">Close</button>
+              <button id="close-viewer-btn" type="button" class="btn">Back to dashboards</button>
             </div>
             <p class="hint">Rendered in an opaque-origin sandboxed iframe. Custom scripts are blocked by CSP; links, meta refreshes, forms, frames, objects, external links and base tags are removed when served. Only the trusted Castellan runtime runs, and live values are filtered per user and update in place without reloading the iframe.</p>
             <iframe id="dashboard-frame" class="dashboard-frame" title="Sandboxed dashboard content" sandbox="allow-scripts" referrerpolicy="no-referrer"></iframe>
-          </div>
-
-          <div id="dashboard-admin" class="panel-block admin-only" hidden>
-            <div class="section-head">
-              <h2 id="dashboard-form-title">Create dashboard</h2>
-              <button id="dashboard-toggle" type="button" class="btn primary disclosure-toggle" aria-expanded="false" aria-controls="dashboard-form-body" data-closed-label="New dashboard" data-open-label="Close form">New dashboard</button>
-            </div>
-            <div id="dashboard-form-body" class="disclosure">
-              <div class="disclosure-inner">
-                <form id="dashboard-form">
-              <input type="hidden" id="dashboard-id" value="">
-              <div class="form-grid">
-                <div class="field">
-                  <label for="dashboard-name">Name</label>
-                  <input id="dashboard-name" type="text" maxlength="80" required>
-                </div>
-                <div class="field">
-                  <label for="dashboard-slug">Slug (optional)</label>
-                  <input id="dashboard-slug" type="text" maxlength="80" pattern="[a-z0-9-]+" aria-describedby="dashboard-slug-hint">
-                  <p id="dashboard-slug-hint" class="hint">Lowercase letters, digits and hyphens only; 1-80 characters. Generated automatically if left blank on create. An existing slug cannot be cleared; enter a new slug to change it.</p>
-                </div>
-              </div>
-              <div class="field">
-                <label for="dashboard-html">Dashboard HTML (live bindings supported; custom scripts are blocked)</label>
-                <textarea id="dashboard-html" rows="12" spellcheck="false" required></textarea>
-                <p class="hint">Bind live text with data-castellan-entity="sensor.example" or, to disambiguate the same entity id across sites, data-castellan-entity="site_id:sensor.example" (optional data-castellan-field="attributes.brightness" or "state"). Bind controls with data-castellan-entity="switch.example" data-castellan-action="toggle" (also turn_on / turn_off for switch, light, fan, input_boolean), optionally site-qualified as site_id:switch.example. Unqualified bindings resolve only when the entity id is unambiguous among the viewer's visible sites; qualified bindings always target the specified site. Readers see values; only role holders with interacter can control. Dashboard HTML is parsed and strictly allowlist-sanitized when served (scripts, event handlers, links with URLs, meta refreshes, frames, objects, forms and external resources are dropped); the editor keeps your original source. Live updates and actions use a dedicated channel-authenticated MessagePort, not opaque-origin window messages.</p>
-              </div>
-              <fieldset class="group-picker">
-                <legend>Sharing</legend>
-                <label class="checkbox-label" for="dashboard-public">
-                  <input id="dashboard-public" type="checkbox">
-                  Free-for-all: share with all active signed-in users
-                </label>
-                <p class="hint">Free-for-all access and selected-group sharing are mutually exclusive. Free-for-all dashboards are visible to every active authenticated account.</p>
-                <p class="hint">Or share with selected groups:</p>
-                <div id="dashboard-groups" class="checkbox-list"></div>
-                <p id="dashboard-disclosure" class="warning">Warning: dashboard HTML is admin-authored content and can embed literal copied privileged Home Assistant data. Live bindings are permission-filtered per user, but literal text in the HTML is shared with every member of the selected groups and, for free-for-all dashboards, every active signed-in user, independent of device permissions. Sharing must be deliberate and is never automatic.</p>
-                <label class="checkbox-label" for="dashboard-ack">
-                  <input id="dashboard-ack" type="checkbox">
-                  I acknowledge that sharing this dashboard HTML may disclose copied privileged data to the selected groups and/or all active signed-in users
-                </label>
-              </fieldset>
-              <p id="dashboard-error" class="form-error" role="alert" hidden></p>
-              <div class="actions">
-                <button id="dashboard-submit" type="submit" class="btn primary">Create dashboard</button>
-                <button id="dashboard-cancel" type="button" class="btn" hidden>Cancel edit</button>
-                <button id="dashboard-reload" type="button" class="btn" hidden>Reload latest</button>
-              </div>
-                </form>
-              </div>
-            </div>
           </div>
         </section>
 
@@ -212,6 +162,7 @@
             <div class="tabs settings-tabs" role="tablist" aria-label="Settings sections" aria-orientation="vertical">
               <span class="tab-pill" id="tab-pill" aria-hidden="true"></span>
               <button type="button" role="tab" id="tab-sites" class="nav-tab is-active" data-settings-tab="sites" aria-controls="section-sites" aria-selected="true" tabindex="0">Sites &amp; Devices</button>
+              <button type="button" role="tab" id="tab-dashboards" class="nav-tab admin-only" data-settings-tab="dashboards" aria-controls="section-dashboards" aria-selected="false" tabindex="-1" hidden>Dashboards</button>
               <button type="button" role="tab" id="tab-buckets" class="nav-tab admin-only" data-settings-tab="buckets" aria-controls="section-buckets" aria-selected="false" tabindex="-1" hidden>Buckets</button>
               <button type="button" role="tab" id="tab-users" class="nav-tab admin-only" data-settings-tab="users" aria-controls="section-users" aria-selected="false" tabindex="-1" hidden>Users &amp; Groups</button>
               <button type="button" role="tab" id="tab-tokens" class="nav-tab admin-only" data-settings-tab="tokens" aria-controls="section-tokens" aria-selected="false" tabindex="-1" hidden>API Tokens</button>
@@ -285,6 +236,65 @@
                 <p id="device-filter-summary" class="hint" aria-live="polite" hidden></p>
                 <div id="devices-list" class="list-container"></div>
                 <div id="devices-pager" class="pager"></div>
+              </section>
+
+              <section id="section-dashboards" class="panel settings-panel admin-only" role="tabpanel" aria-labelledby="dashboards-settings-heading" tabindex="0" hidden>
+                <h2 id="dashboards-settings-heading">Dashboards</h2>
+                <p class="muted">Create, edit and delete dashboards here. The Dashboards page only shows the dashboard tree and lets viewers open one dashboard in full view.</p>
+
+                <div id="dashboards-list" class="list-container"></div>
+                <div id="dashboards-pager" class="pager"></div>
+
+                <div id="dashboard-admin" class="panel-block admin-only" hidden>
+                  <div class="section-head">
+                    <h3 id="dashboard-form-title">Create dashboard</h3>
+                    <button id="dashboard-toggle" type="button" class="btn primary disclosure-toggle" aria-expanded="false" aria-controls="dashboard-form-body" data-closed-label="New dashboard" data-open-label="Close form">New dashboard</button>
+                  </div>
+                  <div id="dashboard-form-body" class="disclosure">
+                    <div class="disclosure-inner">
+                      <form id="dashboard-form">
+                    <input type="hidden" id="dashboard-id" value="">
+                    <div class="form-grid">
+                      <div class="field">
+                        <label for="dashboard-name">Name</label>
+                        <input id="dashboard-name" type="text" maxlength="80" required>
+                      </div>
+                      <div class="field">
+                        <label for="dashboard-slug">Slug (optional)</label>
+                        <input id="dashboard-slug" type="text" maxlength="80" pattern="[a-z0-9-]+" aria-describedby="dashboard-slug-hint">
+                        <p id="dashboard-slug-hint" class="hint">Lowercase letters, digits and hyphens only; 1-80 characters. Generated automatically if left blank on create. An existing slug cannot be cleared; enter a new slug to change it.</p>
+                      </div>
+                    </div>
+                    <div class="field">
+                      <label for="dashboard-html">Dashboard HTML (live bindings supported; custom scripts are blocked)</label>
+                      <textarea id="dashboard-html" rows="12" spellcheck="false" required></textarea>
+                      <p class="hint">Bind live text with data-castellan-entity="sensor.example" or, to disambiguate the same entity id across sites, data-castellan-entity="site_id:sensor.example" (optional data-castellan-field="attributes.brightness" or "state"). Add data-castellan-decimals="1" to a bound element to round numeric values to that many decimals while non-numeric text stays unchanged. Bind controls with data-castellan-entity="switch.example" data-castellan-action="toggle" (also turn_on / turn_off for switch, light, fan, input_boolean), optionally site-qualified as site_id:switch.example. Unqualified bindings resolve only when the entity id is unambiguous among the viewer's visible sites; qualified bindings always target the specified site. Readers see values; only role holders with interacter can control. Dashboard HTML is parsed and strictly allowlist-sanitized when served (scripts, event handlers, links with URLs, meta refreshes, frames, objects, forms and external resources are dropped); the editor keeps your original source. Live updates and actions use a dedicated channel-authenticated MessagePort, not opaque-origin window messages.</p>
+                    </div>
+                    <fieldset class="group-picker">
+                      <legend>Sharing</legend>
+                      <label class="checkbox-label" for="dashboard-public">
+                        <input id="dashboard-public" type="checkbox">
+                        Free-for-all: share with all active signed-in users
+                      </label>
+                      <p class="hint">Free-for-all access and selected-group sharing are mutually exclusive. Free-for-all dashboards are visible to every active authenticated account.</p>
+                      <p class="hint">Or share with selected groups:</p>
+                      <div id="dashboard-groups" class="checkbox-list"></div>
+                      <p id="dashboard-disclosure" class="warning">Warning: dashboard HTML is admin-authored content and can embed literal copied privileged Home Assistant data. Live bindings are permission-filtered per user, but literal text in the HTML is shared with every member of the selected groups and, for free-for-all dashboards, every active signed-in user, independent of device permissions. Sharing must be deliberate and is never automatic.</p>
+                      <label class="checkbox-label" for="dashboard-ack">
+                        <input id="dashboard-ack" type="checkbox">
+                        I acknowledge that sharing this dashboard HTML may disclose copied privileged data to the selected groups and/or all active signed-in users
+                      </label>
+                    </fieldset>
+                    <p id="dashboard-error" class="form-error" role="alert" hidden></p>
+                    <div class="actions">
+                      <button id="dashboard-submit" type="submit" class="btn primary">Create dashboard</button>
+                      <button id="dashboard-cancel" type="button" class="btn" hidden>Cancel edit</button>
+                      <button id="dashboard-reload" type="button" class="btn" hidden>Reload latest</button>
+                    </div>
+                      </form>
+                    </div>
+                  </div>
+                </div>
               </section>
 
               <section id="section-buckets" class="panel settings-panel admin-only" role="tabpanel" aria-labelledby="buckets-heading" tabindex="0" hidden>
