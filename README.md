@@ -509,8 +509,24 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
+Published container images are built and pushed to GitHub Container Registry by
+`.github/workflows/release.yml` when a semantic-version tag (`vX.Y.Z`) is pushed
+on `main`. Each release publishes `linux/amd64` and `linux/arm64` images plus
+provenance/SBOM attestations, with tags `vX.Y.Z`, `X.Y`, `X` and (for stable
+tags without `-`) `latest` under `ghcr.io/radaiko/castellan`. The release job
+validates the tag is semver on `main`, builds a native image, runs the hardened
+container smoke test, then publishes. Example:
+
+```bash
+git tag v0.0.1 && git push origin v0.0.1
+docker pull ghcr.io/radaiko/castellan:v0.0.1
+CASTELLAN_IMAGE=ghcr.io/radaiko/castellan:v0.0.1 docker compose up -d
+```
+
 Compose (Docker Compose v2.24+ or Podman Compose with the optional `env_file`
-form), no credentials in git:
+form), no credentials in git. The default `image` is the released GHCR tag; for
+a local source build override `CASTELLAN_IMAGE=castellan-core:dev` and pass
+`--build`:
 
 ```bash
 mkdir -p -m 700 secrets
@@ -521,7 +537,9 @@ HA_HOME_TOKEN=...
 HA_HOUSE_TOKEN=...
 EOF
 chmod 600 secrets/castellan.env
-docker compose up -d --build            # or podman compose up -d --build
+CASTELLAN_IMAGE=castellan-core:dev docker compose up -d --build  # local source build
+# or, using the published release image:
+docker compose up -d
 docker compose exec castellan /usr/local/bin/castellan create-admin --username owner
 # readback: health check passes, login works, no secret in logs
 docker compose ps
