@@ -24,6 +24,7 @@
     pattern: true,
     autocomplete: true,
     spellcheck: true,
+    required: true,
     tabindex: true,
     checked: true,
     disabled: true,
@@ -2324,7 +2325,9 @@
           if (site.url) {
             details.push("URL: " + site.url);
           }
-          if (site.token_env) {
+          if (site.token_stored) {
+            details.push("Token: stored encrypted");
+          } else if (site.token_env) {
             details.push("Token env: " + site.token_env);
           }
           if (site.ha_version) {
@@ -2365,14 +2368,79 @@
             }
           });
           actions.appendChild(syncButton);
+          const tokenPanel = make("div", { class: "bucket-edit-panel", hidden: true });
+          const tokenButton = makeButton("Replace token", "btn", function () {
+            if (tokenPanel.hidden) {
+              renderSiteTokenEditor(tokenPanel, site);
+              tokenPanel.hidden = false;
+            } else {
+              clearNode(tokenPanel);
+              tokenPanel.hidden = true;
+            }
+          });
+          actions.appendChild(tokenButton);
+          li.appendChild(actions);
+          li.appendChild(tokenPanel);
+        } else {
+          li.appendChild(actions);
         }
-        li.appendChild(actions);
         ul.appendChild(li);
       });
       list.appendChild(ul);
     }
     finishList("sites-list");
     renderPager("sites-pager", data, items.length, "sites", loadSites);
+  }
+
+  function renderSiteTokenEditor(panel, site) {
+    clearNode(panel);
+    panel.hidden = false;
+    const formId = "site-token-replace-" + String(site.id).replace(/[^a-zA-Z0-9_-]/g, "_");
+    const form = make("div", { class: "bucket-edit-form" });
+    const field = make("div", { class: "field" });
+    field.appendChild(make("label", { for: formId }, "New Home Assistant token for " + (site.name || "site")));
+    const input = make("input", {
+      id: formId,
+      type: "password",
+      autocomplete: "new-password",
+      required: true
+    });
+    field.appendChild(input);
+    field.appendChild(make("p", { class: "hint" }, "The old token is replaced and cannot be read back. The new token is encrypted before storage."));
+    form.appendChild(field);
+    panel.appendChild(form);
+    const actions = make("div", { class: "actions" });
+    const saveButton = makeButton("Save token", "btn primary", async function () {
+      if (!beginBusy(saveButton, "Saving")) {
+        return;
+      }
+      try {
+        const token = input.value.trim();
+        if (!token) {
+          throw new Error("Enter a Home Assistant token.");
+        }
+        await api("/api/v1/sites/" + encodeURIComponent(site.id), { method: "PATCH", body: { token: token } });
+        const readBack = await api("/api/v1/sites/" + encodeURIComponent(site.id));
+        if (!readBack || readBack.token_stored !== true) {
+          throw new Error("Saved token was not confirmed by server read-back.");
+        }
+        input.value = "";
+        clearNode(panel);
+        panel.hidden = true;
+        notify("Token saved and verified by read-back. Plaintext is never shown again.", "success");
+        await loadSites();
+      } catch (err) {
+        endBusy(saveButton);
+        handleActionError(err);
+      }
+    });
+    actions.appendChild(saveButton);
+    actions.appendChild(makeButton("Cancel", "btn", function () {
+      input.value = "";
+      clearNode(panel);
+      panel.hidden = true;
+    }));
+    panel.appendChild(actions);
   }
 
   async function loadSites() {
@@ -2619,9 +2687,10 @@
     }
     const name = byId("site-name").value.trim();
     const url = byId("site-url").value.trim();
-    const tokenEnv = byId("site-token-env").value.trim();
-    if (!name || !url || !tokenEnv) {
-      showFormError("site-error", "Enter site name, URL and token environment variable name.");
+    const tokenInput = byId("site-token");
+    const token = tokenInput.value.trim();
+    if (!name || !url || !token) {
+      showFormError("site-error", "Enter site name, URL and Home Assistant token.");
       return;
     }
     if (!beginBusy(button, "Adding site")) {
@@ -2630,14 +2699,16 @@
     try {
       await api("/api/v1/sites", {
         method: "POST",
-        body: { name: name, url: url, token_env: tokenEnv }
+        body: { name: name, url: url, token: token }
       });
+      tokenInput.value = "";
       notify("Site created. The sync status shown in the list is read back from the server.", "success");
       byId("site-form").reset();
       setDisclosure("site-toggle", "site-form-body", false, false);
       state.offsets.sites = 0;
       await loadSites();
     } catch (err) {
+      tokenInput.value = "";
       handleActionError(err);
     } finally {
       endBusy(button);

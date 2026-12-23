@@ -12,6 +12,7 @@ pub mod error;
 pub mod live;
 pub mod models;
 pub mod routes;
+pub mod secrets;
 pub mod state;
 pub mod sync;
 pub mod throttle;

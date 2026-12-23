@@ -1,15 +1,15 @@
-//! Site sync orchestration: the HA token is read from the environment variable
-//! named by `token_env` at sync time and zeroized afterwards. It is never
-//! stored in the database, logged, or returned by the API.
+//! Site sync orchestration. The HA token comes from the encrypted store (or,
+//! for legacy sites, the allowlisted environment variable named by `token_env`),
+//! is zeroized after use and is never stored in plaintext, logged or returned.
 //! Source-available, All Rights Reserved (see LICENSE).
 
 use sqlx::{QueryBuilder, Sqlite};
-use zeroize::Zeroizing;
 
 use crate::auth::{self, CurrentUser};
 use crate::connector;
 use crate::error::AppError;
 use crate::models::{SiteRecord, SiteView};
+use crate::secrets;
 use crate::state::AppState;
 
 /// Rows per multi-row INSERT in the inventory transaction.
@@ -83,6 +83,7 @@ fn load_sync_record(row: &sqlx::sqlite::SqliteRow) -> Result<SiteRecord, sqlx::E
         id: row.try_get("id")?,
         url: row.try_get("url")?,
         token_env: row.try_get("token_env")?,
+        token_ciphertext: row.try_get("token_ciphertext")?,
         revision: row.try_get("revision")?,
     })
 }
@@ -126,48 +127,28 @@ async fn sync_site_locked(
     _slot: tokio::sync::OwnedSemaphorePermit,
     auth: Option<&CurrentUser>,
 ) -> Result<SiteView, AppError> {
-    let site: Option<SiteRecord> =
-        sqlx::query("SELECT id, url, token_env, revision FROM sites WHERE id = ?")
-            .bind(site_id)
-            .fetch_optional(&state.pool)
-            .await?
-            .as_ref()
-            .map(load_sync_record)
-            .transpose()?;
+    let site: Option<SiteRecord> = sqlx::query(
+        "SELECT id, url, token_env, token_ciphertext, revision FROM sites WHERE id = ?",
+    )
+    .bind(site_id)
+    .fetch_optional(&state.pool)
+    .await?
+    .as_ref()
+    .map(load_sync_record)
+    .transpose()?;
     let Some(site) = site else {
         return Err(AppError::NotFound("site not found".to_string()));
     };
 
-    if !state
-        .config
-        .allowed_token_envs
-        .iter()
-        .any(|allowed| allowed == &site.token_env)
-    {
-        record_failure(
-            state,
-            site_id,
-            site.revision,
-            "token_env is not in the operator allowlist (CASTELLAN_TOKEN_ENVS)",
-            auth,
-        )
-        .await?;
-        return load_site(state, site_id)
-            .await?
-            .ok_or_else(|| AppError::NotFound("site not found".to_string()));
-    }
-
-    let token = match std::env::var(&site.token_env) {
-        Ok(value) if !value.is_empty() => Zeroizing::new(value),
-        _ => {
-            record_failure(
-                state,
-                site_id,
-                site.revision,
-                &format!("environment variable {} is not set", site.token_env),
-                auth,
-            )
-            .await?;
+    let token = match secrets::resolve_site_token(
+        &state.config,
+        site_id,
+        Some(&site.token_env),
+        site.token_ciphertext.as_deref(),
+    ) {
+        Ok(token) => token,
+        Err(message) => {
+            record_failure(state, site_id, site.revision, &message, auth).await?;
             return load_site(state, site_id)
                 .await?
                 .ok_or_else(|| AppError::NotFound("site not found".to_string()));

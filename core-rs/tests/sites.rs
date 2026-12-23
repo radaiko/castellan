@@ -1278,3 +1278,170 @@ async fn saturated_sync_returns_429() {
         assert_eq!(status, StatusCode::OK, "{body}");
     }
 }
+
+#[tokio::test]
+async fn ui_managed_token_is_encrypted_used_and_replaced() {
+    let mock = start_mock(None).await;
+    let h = harness().await;
+    let admin = bootstrap_admin(&h).await;
+    let first_token = "ui-token-first-3f9c1a2b";
+    let replaced_token = "ui-token-replaced-77d0e4c9";
+
+    // Create with a plaintext token from the UI: it must be sealed before
+    // storage, used for the immediate sync, and never returned by the API.
+    let (status, _, site) = call(
+        &h.app,
+        Method::POST,
+        "/api/v1/sites",
+        Some(&admin),
+        Some(json!({
+            "name": "UI Site",
+            "url": mock.base_url(),
+            "token": format!("  {first_token}  ")
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{site}");
+    // Mock HA expects HA_TOKEN, so a mismatched token still persists and sync
+    // reports a clean 401 without leaking the token.
+    assert_eq!(site["ok"], false, "{site}");
+    assert_eq!(site["token_stored"], true, "{site}");
+    assert!(site["token_env"].is_null(), "{site}");
+    assert!(!site.to_string().contains(first_token));
+    let id = site["id"].as_str().unwrap().to_string();
+
+    // Replace the stored token with the token the mock HA accepts.
+    mock.mock.lock().unwrap().token = replaced_token.to_string();
+    let (status, _, updated) = call(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/sites/{id}"),
+        Some(&admin),
+        Some(json!({ "token": replaced_token })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["token_stored"], true, "{updated}");
+    assert!(updated["token_env"].is_null(), "{updated}");
+    assert!(!updated.to_string().contains(replaced_token));
+    let (status, _, synced) = call(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/sites/{id}/sync"),
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{synced}");
+    assert_eq!(synced["ok"], true, "replaced token must sync: {synced}");
+    assert_eq!(synced["entity_count"], 3, "{synced}");
+    assert!(!synced.to_string().contains(replaced_token));
+
+    // Read-back verification: ciphertext is stored, plaintext is nowhere in
+    // the API response, the site row, or the database files.
+    let (ciphertext, stored_env, stored_at): (String, String, Option<String>) = {
+        use sqlx::Row;
+        let row = sqlx::query(
+            "SELECT token_ciphertext, token_env, token_stored_at FROM sites WHERE id = ?",
+        )
+        .bind(&id)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+        (
+            row.get("token_ciphertext"),
+            row.get("token_env"),
+            row.get("token_stored_at"),
+        )
+    };
+    assert!(ciphertext.starts_with("v1:"));
+    assert!(!ciphertext.contains(first_token));
+    assert!(!ciphertext.contains(replaced_token));
+    assert_ne!(stored_env, replaced_token);
+    assert!(stored_at.is_some());
+
+    let (_, _, got) = call(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{id}"),
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(got["token_stored"], true);
+    assert!(!got.to_string().contains(first_token));
+    assert!(!got.to_string().contains(replaced_token));
+    let (_, _, list) = call(&h.app, Method::GET, "/api/v1/sites", Some(&admin), None).await;
+    assert!(!list.to_string().contains(first_token));
+    assert!(!list.to_string().contains(replaced_token));
+    for entry in std::fs::read_dir(h._dir.path()).unwrap() {
+        let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+        for secret in [first_token, replaced_token] {
+            assert!(
+                !bytes.windows(secret.len()).any(|w| w == secret.as_bytes()),
+                "plaintext token must not appear in database files"
+            );
+        }
+    }
+
+    // Replacing again with a wrong token proves the stored ciphertext is what
+    // sync authenticates with: the old working token is gone.
+    let (status, _, wrong) = call(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/sites/{id}"),
+        Some(&admin),
+        Some(json!({ "token": "ui-token-wrong-0000" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{wrong}");
+    let (status, _, wrong_synced) = call(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/sites/{id}/sync"),
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{wrong_synced}");
+    assert_eq!(wrong_synced["ok"], false, "{wrong_synced}");
+    assert_eq!(
+        wrong_synced["error"],
+        "Home Assistant returned HTTP 401 for api/config"
+    );
+    assert!(!wrong_synced.to_string().contains("ui-token-wrong-0000"));
+
+    // Input validation: no token, both inputs, or malformed token.
+    let (status, _, body) = call(
+        &h.app,
+        Method::POST,
+        "/api/v1/sites",
+        Some(&admin),
+        Some(json!({ "name": "NoToken", "url": mock.base_url() })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (status, _, body) = call(
+        &h.app,
+        Method::POST,
+        "/api/v1/sites",
+        Some(&admin),
+        Some(json!({
+            "name": "Both",
+            "url": mock.base_url(),
+            "token": "abc.def",
+            "token_env": "TEST_HA_TOKEN_A"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (status, _, body) = call(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/sites/{id}"),
+        Some(&admin),
+        Some(json!({ "token": "has whitespace" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+}

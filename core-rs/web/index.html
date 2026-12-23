@@ -229,7 +229,7 @@
                     <h3>Add site</h3>
                     <button id="site-toggle" type="button" class="btn primary disclosure-toggle" aria-expanded="false" aria-controls="site-form-body" data-closed-label="Add site" data-open-label="Close form">Add site</button>
                   </div>
-                  <p class="hint">Creating a site immediately starts a read-only sync. Only the environment-variable name is stored; never enter the token itself here.</p>
+                  <p class="hint">Creating a site immediately starts a read-only sync. The Home Assistant long-lived token is encrypted in the database (AES-256-GCM) and never shown again.</p>
                   <div id="site-form-body" class="disclosure">
                     <div class="disclosure-inner">
                       <form id="site-form">
@@ -243,9 +243,9 @@
                         <input id="site-url" type="url" placeholder="URL of Home Assistant" required>
                       </div>
                       <div class="field">
-                        <label for="site-token-env">Token environment variable name</label>
-                        <input id="site-token-env" type="text" placeholder="HA_HOME_TOKEN" pattern="[A-Za-z_][A-Za-z0-9_]*" aria-describedby="site-token-env-hint" required>
-                        <p id="site-token-env-hint" class="hint">Name of an allowlisted environment variable (for example HA_HOME_TOKEN), never the token itself.</p>
+                        <label for="site-token">Home Assistant long-lived token</label>
+                        <input id="site-token" type="password" autocomplete="new-password" aria-describedby="site-token-hint" required>
+                        <p id="site-token-hint" class="hint">Paste the token from Home Assistant (profile, Security, Long-lived access tokens). It is encrypted before storage and never returned by the API.</p>
                       </div>
                     </div>
                     <p id="site-error" class="form-error" role="alert" hidden></p>

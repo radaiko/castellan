@@ -2,7 +2,116 @@
 //! Source-available, All Rights Reserved (see LICENSE).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use zeroize::Zeroizing;
+
+/// Default key file used for UI-managed HA token encryption: `<db_path>.key`.
+/// Generated with mode 0600 on first start when `CASTELLAN_SECRET_KEY` is unset.
+pub fn default_secret_key_path(db_path: &Path) -> PathBuf {
+    let mut name = db_path.as_os_str().to_os_string();
+    name.push(".key");
+    PathBuf::from(name)
+}
+
+fn read_or_create_secret_key_file(path: &Path) -> Result<Zeroizing<[u8; 32]>, String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            std::fs::create_dir_all(parent).map_err(|err| {
+                format!("cannot create key directory {}: {err}", parent.display())
+            })?;
+        }
+    }
+    // Write a fresh 0600 key to a private temp file first, then link it into
+    // place atomically: concurrent first starts either install one complete key
+    // or observe the winner's complete file, never a partially written one.
+    let mut temp_path = path.as_os_str().to_os_string();
+    temp_path.push(format!(
+        ".tmp.{}.{}",
+        std::process::id(),
+        crate::secrets::generate_master_key().as_ref()[0]
+    ));
+    let temp_path = PathBuf::from(temp_path);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temp_path).map_err(|err| {
+        format!(
+            "cannot create token key temp file {}: {err}",
+            temp_path.display()
+        )
+    })?;
+    let key = crate::secrets::generate_master_key();
+    let encoded = crate::secrets::master_key_hex(&key);
+    let write_result = {
+        use std::io::Write;
+        file.write_all(encoded.as_bytes())
+            .and_then(|_| file.write_all(b"\n"))
+            .and_then(|_| file.sync_all())
+    };
+    drop(file);
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(format!(
+            "cannot write token key temp file {}: {err}",
+            temp_path.display()
+        ));
+    }
+    match std::fs::hard_link(&temp_path, path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(format!(
+                "cannot install token key file {}: {err}",
+                path.display()
+            ));
+        }
+    }
+    let _ = std::fs::remove_file(&temp_path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)
+            .map_err(|err| format!("cannot read token key file {}: {err}", path.display()))?
+            .permissions()
+            .mode()
+            & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "token key file {} must not be readable by group/others (mode {:o}; expected 0600)",
+                path.display(),
+                mode
+            ));
+        }
+    }
+    let raw = std::fs::read_to_string(path)
+        .map_err(|err| format!("cannot read token key file {}: {err}", path.display()))?;
+    crate::secrets::parse_master_key_hex(&raw)
+        .map_err(|reason| format!("token key file {} is invalid: {reason}", path.display()))
+}
+
+/// Resolve the token encryption key from `CASTELLAN_SECRET_KEY` (64 hex chars)
+/// or a key file (`CASTELLAN_SECRET_KEY_FILE`, default `<db_path>.key`). When
+/// neither exists the key file is generated once with mode 0600.
+fn load_token_key(
+    db_path: &Path,
+    env_key: Option<String>,
+    env_file: Option<String>,
+) -> Result<Zeroizing<[u8; 32]>, String> {
+    if let Some(raw) = env_key.filter(|v| !v.trim().is_empty()) {
+        return crate::secrets::parse_master_key_hex(&raw);
+    }
+    let path = env_file
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| PathBuf::from(v.trim()))
+        .unwrap_or_else(|| default_secret_key_path(db_path));
+    read_or_create_secret_key_file(&path)
+}
 
 #[derive(Clone)]
 pub struct Config {
@@ -34,6 +143,10 @@ pub struct Config {
     /// API through an attacker-controlled hostname; deployments behind a
     /// proxy must list their public hostname explicitly.
     pub allowed_hosts: Vec<String>,
+    /// AES-256-GCM key sealing UI-managed Home Assistant tokens at rest.
+    /// Loaded from `CASTELLAN_SECRET_KEY`, `CASTELLAN_SECRET_KEY_FILE` or the
+    /// auto-generated `<db_path>.key` file; never logged or serialized.
+    pub(crate) token_key: Zeroizing<[u8; 32]>,
 }
 
 /// Custom `Debug` so a `{:?}` of the config can never print the bootstrap
@@ -53,6 +166,7 @@ impl std::fmt::Debug for Config {
                 &self.bootstrap_admin.as_ref().map(|(user, _)| user.as_str()),
             )
             .field("allowed_hosts", &self.allowed_hosts)
+            .field("token_key", &"[redacted]")
             .finish()
     }
 }
@@ -305,6 +419,11 @@ impl Config {
             Ok(_) | Err(_) => default_allowed_hosts(bind),
         };
 
+        let token_key = load_token_key(
+            &db_path,
+            std::env::var("CASTELLAN_SECRET_KEY").ok(),
+            std::env::var("CASTELLAN_SECRET_KEY_FILE").ok(),
+        )?;
         Ok(Self {
             bind,
             db_path,
@@ -315,14 +434,18 @@ impl Config {
             allowed_token_envs,
             bootstrap_admin,
             allowed_hosts,
+            token_key,
         })
     }
 
     pub fn for_tests(db_path: impl Into<PathBuf>) -> Self {
+        let db_path: PathBuf = db_path.into();
         let bind: SocketAddr = "127.0.0.1:0".parse().expect("valid literal address");
+        // Fixed in-memory test key: no key-file races or stray files beside test DBs.
+        let token_key = Zeroizing::new([0x5au8; 32]);
         Self {
             bind,
-            db_path: db_path.into(),
+            db_path,
             session_ttl_secs: 3600,
             cookie_secure: true,
             sync_seconds: 60,
@@ -330,6 +453,7 @@ impl Config {
             allowed_token_envs: Vec::new(),
             bootstrap_admin: None,
             allowed_hosts: default_allowed_hosts(bind),
+            token_key,
         }
     }
 }

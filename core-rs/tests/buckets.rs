@@ -248,8 +248,8 @@ async fn populated_pre_0006_upgrade_assigns_every_device_to_unassigned_and_drops
             .unwrap();
     assert_eq!(
         migration_versions,
-        vec![(1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (6, 1)],
-        "upgrade must preserve migration history and apply 0006 exactly once"
+        vec![(1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (6, 1), (7, 1)],
+        "upgrade must preserve migration history and apply remaining migrations exactly once"
     );
 
     // Exactly the system Unassigned bucket exists, and every device (present,

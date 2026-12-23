@@ -41,8 +41,6 @@ cd core-rs
 cargo build --release --locked
 CASTELLAN_ALLOWED_HOSTS=localhost,127.0.0.1 \
 CASTELLAN_COOKIE_SECURE=false \
-CASTELLAN_TOKEN_ENVS=HA_HOME_TOKEN,HA_HOUSE_TOKEN \
-HA_HOME_TOKEN=... HA_HOUSE_TOKEN=... \
 ./target/release/castellan serve
 ```
 
@@ -324,13 +322,17 @@ The core is a Rust service (axum + sqlx/SQLite).
   state-changing path in the connector module is the scoped dashboard action
   `call_service` (§ Dashboards), which is restricted to allowlisted
   toggle/turn_on/turn_off calls and followed by a state read-back.
-  - **Secrets rule**: the DB stores only `token_env` (an env-var *name*). The
-    token is read from the process environment at sync time, wrapped in a
-    zeroizing buffer and dropped after the sync; it is never stored, logged or
-    returned. `token_env` must also be named in the operator allowlist
-    `CASTELLAN_TOKEN_ENVS` (comma-separated, e.g. `HA_HOME_TOKEN,HA_HOUSE_TOKEN`);
-    without that allowlist no site token variable can be used, so a site can
-    never read unrelated process secrets. Reserved names are always refused:
+  - **Secrets rule**: HA tokens entered in the web UI are sealed with
+    AES-256-GCM under a master key kept outside the database (`CASTELLAN_SECRET_KEY`
+    64 hex chars, `CASTELLAN_SECRET_KEY_FILE`, or an auto-generated 0600
+    `<db>.key` file) and bound to the site id as associated data. The DB stores
+    only the ciphertext and a `token_stored` flag is reported; plaintext is
+    never logged or returned. Legacy sites may still reference an allowlisted
+    environment variable (`token_env`, read at sync time into a zeroizing buffer
+    and dropped after use). `token_env` must be named in `CASTELLAN_TOKEN_ENVS`
+    (comma-separated, e.g. `HA_HOME_TOKEN,HA_HOUSE_TOKEN`); without that
+    allowlist no site token variable can be used, so a site can never read
+    unrelated process secrets. Reserved names are always refused:
     `CASTELLAN_*`, `LD_*`, `DYLD_*`, `RUST*`, `CARGO*`, `AWS_*`, `GITHUB_*`,
     `PATH`, `HOME`, `USER`, etc.
   - **Outbound hardening**: redirects are disabled (the bearer token is never
@@ -347,16 +349,18 @@ The core is a Rust service (axum + sqlx/SQLite).
     replacement is a single `BEGIN IMMEDIATE` transaction with batched
     inserts; each site has a revision counter, so an in-flight sync for an old
     configuration is discarded rather than overwriting newer status or
-    inventory. Changing a site's URL or `token_env` clears inventory/bucket
-    assignments transactionally and marks status pending.
+    inventory. Changing a site's URL or token reference/sealed token clears
+    inventory/bucket assignments transactionally and marks status pending.
 - **Config env**: `CASTELLAN_BIND` (default `0.0.0.0:8080`), `CASTELLAN_DB`
   (default `castellan.db`), `CASTELLAN_SESSION_TTL_HOURS` (168, max 720),
   `CASTELLAN_COOKIE_SECURE` (true), `CASTELLAN_SYNC_SECONDS` (60),
-  `CASTELLAN_NO_LOOP`, `CASTELLAN_TOKEN_ENVS` (allowlist of site token
-  variable names), `CASTELLAN_ALLOWED_HOSTS` (comma-separated Host allowlist,
-  e.g. `castellan.example,localhost`; defaults to loopback names plus a
-  concrete bind IP; set your proxy hostname explicitly), `RUST_LOG`, plus the
-  allowlisted site token variables.
+  `CASTELLAN_NO_LOOP`, `CASTELLAN_SECRET_KEY` (64 hex chars for HA token
+  encryption; alternative to the 0600 `<db>.key` file),
+  `CASTELLAN_SECRET_KEY_FILE`, `CASTELLAN_TOKEN_ENVS` (legacy allowlist of
+  site token variable names), `CASTELLAN_ALLOWED_HOSTS` (comma-separated Host
+  allowlist, e.g. `castellan.example,localhost`; defaults to loopback names
+  plus a concrete bind IP; set your proxy hostname explicitly), `RUST_LOG`,
+  plus any legacy allowlisted site token variables.
 - **Database & migrations**: the core uses embedded `sqlx` migrations under
   `core-rs/migrations/`. Use a dedicated `CASTELLAN_DB` path per deployment;
   Castellan refuses to open a SQLite database it does not own (see preflight
@@ -469,13 +473,15 @@ in-process throttle is per-username and per-instance.
   `CASTELLAN_ADMIN_USERNAME` + `CASTELLAN_ADMIN_PASSWORD_FILE` bootstrap (the
   server scrubs the variables from its environment and zeroizes the password
   after first start; remove the secret file once the admin exists).
-- **Secrets in Compose**: `compose.yaml` loads runtime config and HA token
-  variables from an optional, git-ignored `secrets/castellan.env` (`chmod 600`;
-  requires Compose v2.24+ for the optional `env_file` form), passing
-  `CASTELLAN_ALLOWED_HOSTS`, `CASTELLAN_TOKEN_ENVS` and the allowlisted token
-  variables (names referenced by site `token_env`) into the container. Never
-  commit this file. For plain-HTTP localhost development only, set
-  `CASTELLAN_COOKIE_SECURE=false` and include localhost in the allowlist.
+- **Secrets in Compose**: `compose.yaml` loads optional runtime config from a
+  git-ignored `secrets/castellan.env` (`chmod 600`; requires Compose v2.24+ for
+  the optional `env_file` form). HA tokens are normally entered in the UI and
+  encrypted in the `/data` database; the key file lives beside it
+  (`/data/castellan.db.key`, mode 0600) and must be backed up with the database.
+  Legacy `CASTELLAN_TOKEN_ENVS` and allowlisted token variables may still be
+  supplied through that env file. Never commit this file. For plain-HTTP
+  localhost development only, set `CASTELLAN_COOKIE_SECURE=false` and include
+  localhost in the allowlist.
 - **Storage**: the `/data` volume holds password hashes, session hashes and
   (if used) cached inventory; keep it 0700 and include it in your backups
   accordingly. Use a dedicated `CASTELLAN_DB` path per deployment;
@@ -514,9 +520,6 @@ a local source build override `CASTELLAN_IMAGE=castellan-core:dev` and pass
 mkdir -p -m 700 secrets
 cat > secrets/castellan.env <<'EOF'
 CASTELLAN_ALLOWED_HOSTS=castellan.example
-CASTELLAN_TOKEN_ENVS=HA_HOME_TOKEN,HA_HOUSE_TOKEN
-HA_HOME_TOKEN=...
-HA_HOUSE_TOKEN=...
 EOF
 chmod 600 secrets/castellan.env
 CASTELLAN_IMAGE=castellan-core:dev docker compose up -d --build  # local source build

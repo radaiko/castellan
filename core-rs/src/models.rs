@@ -77,7 +77,8 @@ impl GroupView {
 
 /// Column list for sites joined with site_status (aliased `s` / `st`).
 pub const SITE_COLUMNS: &str = "s.id AS id, s.name AS name, s.url AS url, \
-    s.token_env AS token_env, s.created_at AS created_at, s.updated_at AS updated_at, \
+    s.token_env AS token_env, s.token_ciphertext IS NOT NULL AS token_stored, \
+    s.created_at AS created_at, s.updated_at AS updated_at, \
     coalesce(st.ok, 0) AS ok, st.ha_version AS ha_version, st.location_name AS location_name, \
     coalesce(st.entity_count, 0) AS entity_count, \
     coalesce(st.unavailable_count, 0) AS unavailable_count, \
@@ -89,8 +90,12 @@ pub struct SiteView {
     pub id: String,
     pub name: String,
     pub url: String,
-    /// Name of the environment variable holding the token (never the token).
-    pub token_env: String,
+    /// Legacy environment variable name (never the token). `None` when the
+    /// token is stored encrypted in the database instead.
+    pub token_env: Option<String>,
+    /// True when an encrypted Home Assistant token is stored for this site.
+    /// The token itself is never returned by the API.
+    pub token_stored: bool,
     pub created_at: String,
     pub updated_at: String,
     pub ok: bool,
@@ -106,11 +111,19 @@ pub struct SiteView {
 
 impl SiteView {
     pub fn from_row(row: &SqliteRow) -> Result<Self, sqlx::Error> {
+        let token_stored = row.try_get::<i64, _>("token_stored")? != 0;
+        let raw_token_env: String = row.try_get("token_env")?;
+        let token_env = if token_stored {
+            None
+        } else {
+            Some(raw_token_env)
+        };
         Ok(Self {
             id: row.try_get("id")?,
             name: row.try_get("name")?,
             url: row.try_get("url")?,
-            token_env: row.try_get("token_env")?,
+            token_env,
+            token_stored,
             created_at: row.try_get("created_at")?,
             updated_at: row.try_get("updated_at")?,
             ok: row.try_get::<i64, _>("ok")? != 0,
@@ -153,6 +166,8 @@ pub struct SiteRecord {
     pub id: String,
     pub url: String,
     pub token_env: String,
+    /// Sealed token (`v1:<nonce>:<ciphertext>`); never logged.
+    pub token_ciphertext: Option<String>,
     /// Bumped on every site PATCH; in-flight syncs for older revisions are
     /// discarded instead of overwriting newer state.
     pub revision: i64,
