@@ -60,15 +60,16 @@ docker compose up -d --build    # or: podman compose up -d --build
 docker compose ps
 ```
 
-Create the first administrator interactively (the password is read from the
-terminal, never from a command line or file):
+Open Castellan through your proxy (for example `https://castellan.example`).
+On a fresh database the UI shows the first-run setup form: create the first
+administrator there (username plus a 10-256 character password) and you are
+signed in. Setup closes permanently once that account exists. For headless
+environments the CLI equivalent reads the password from the terminal, never
+from a command line or file:
 
 ```bash
 docker compose exec castellan /usr/local/bin/castellan create-admin --username owner
 ```
-
-Passwords must be 10-256 characters. Open Castellan through your proxy (for
-example `https://castellan.example`) and sign in.
 
 ### Local Rust run (without Compose)
 
@@ -81,11 +82,12 @@ export CASTELLAN_ALLOWED_HOSTS=localhost,127.0.0.1
 export CASTELLAN_COOKIE_SECURE=false       # plain HTTP localhost only
 export CASTELLAN_TOKEN_ENVS=HA_HOME_TOKEN
 export HA_HOME_TOKEN=...                    # read from your environment
-./target/release/castellan create-admin --username owner
 ./target/release/castellan serve
 ```
 
-Open `http://localhost:8080/`. Do not point `CASTELLAN_DB` at a legacy Python
+Open `http://localhost:8080/` and create the first administrator in the setup
+form. `./target/release/castellan create-admin --username owner` remains
+available for headless setup. Do not point `CASTELLAN_DB` at a legacy Python
 database; Rust deployments need their own database path.
 
 ## 2. Navigate

@@ -6,6 +6,7 @@ pub mod buckets;
 pub mod dashboards;
 pub mod groups;
 pub mod mcp;
+pub mod setup;
 pub mod sites;
 pub mod users;
 pub mod web;
@@ -139,6 +140,8 @@ pub fn router(state: AppState) -> Router {
         .route("/app.css", get(web::app_css))
         .route("/app.js", get(web::app_js))
         .route("/healthz", get(healthz))
+        .route("/api/v1/setup/status", get(setup::setup_status))
+        .route("/api/v1/setup/admin", post(setup::setup_admin))
         .route("/api/v1/auth/login", post(auth::login))
         .route("/api/v1/auth/logout", post(auth::logout))
         .route("/api/v1/auth/me", get(auth::me))

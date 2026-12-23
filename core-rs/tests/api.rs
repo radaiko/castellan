@@ -203,6 +203,109 @@ async fn healthz_ok_without_version_disclosure() {
 }
 
 #[tokio::test]
+async fn first_run_onboarding_creates_only_one_admin_then_closes() {
+    let h = harness().await;
+
+    let (status, _, body) = call(&h.app, Method::GET, "/api/v1/setup/status", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["needs_setup"], json!(true));
+
+    // Existing login is still rejected before setup.
+    let (status, _, _) = call(
+        &h.app,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        Some(json!({ "username": ADMIN_USER, "password": ADMIN_PASSWORD })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Validation errors do not consume the one-time setup.
+    let (status, _, body) = call(
+        &h.app,
+        Method::POST,
+        "/api/v1/setup/admin",
+        None,
+        Some(json!({ "username": "x", "password": "short" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "body: {body}");
+
+    // Concurrent first-run requests cannot both create an administrator.
+    let req = |username: &str| json!({ "username": username, "password": ADMIN_PASSWORD });
+    let (a, b) = tokio::join!(
+        call(
+            &h.app,
+            Method::POST,
+            "/api/v1/setup/admin",
+            None,
+            Some(req(ADMIN_USER))
+        ),
+        call(
+            &h.app,
+            Method::POST,
+            "/api/v1/setup/admin",
+            None,
+            Some(req("intruder"))
+        ),
+    );
+    let statuses = [a.0, b.0];
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|s| **s == StatusCode::CREATED)
+            .count(),
+        1,
+        "exactly one concurrent setup may succeed: {statuses:?}"
+    );
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|s| **s == StatusCode::CONFLICT)
+            .count(),
+        1,
+        "the losing concurrent setup must conflict: {statuses:?}"
+    );
+    let winner = if a.0 == StatusCode::CREATED {
+        ADMIN_USER
+    } else {
+        "intruder"
+    };
+    assert_no_secrets(&a.2, ADMIN_PASSWORD);
+    assert_no_secrets(&b.2, ADMIN_PASSWORD);
+
+    let (status, _, body) = call(&h.app, Method::GET, "/api/v1/setup/status", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["needs_setup"], json!(false));
+
+    // Onboarding closes permanently, even for a different username.
+    let (status, _, body) = call(
+        &h.app,
+        Method::POST,
+        "/api/v1/setup/admin",
+        None,
+        Some(json!({ "username": "second", "password": USER_PASSWORD })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "body: {body}");
+
+    // The created account is an active administrator and can sign in.
+    let cookie = login(&h.app, winner, ADMIN_PASSWORD).await;
+    let (status, _, me) = call(&h.app, Method::GET, "/api/v1/auth/me", Some(&cookie), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(me["username"], json!(winner));
+    assert_eq!(me["is_admin"], json!(true));
+    assert_eq!(me["is_active"], json!(true));
+
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+        .fetch_one(&h.pool)
+        .await
+        .expect("user count");
+    assert_eq!(count, 1, "only the first administrator may exist");
+}
+
+#[tokio::test]
 async fn bootstrap_login_cookie_flags_and_me() {
     let h = harness().await;
 
