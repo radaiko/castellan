@@ -308,7 +308,9 @@ under **Settings → API Tokens** (admin-only for creation and revocation).
    `write:dashboards` and `write:buckets`) and scopes: `read:inventory` for
    reading site/device data (including MCP `list_buckets` for an admin owner),
    `write:dashboards` for dashboard write tools, and `write:buckets` for MCP
-   bucket tools (`create_bucket`, `update_bucket`, `set_device_bucket`).
+   bucket tools (`create_bucket`, `update_bucket`, `set_device_bucket`,
+   `set_bucket_user_role`, `remove_bucket_user_role`,
+   `set_bucket_group_role`, `remove_bucket_group_role`).
 3. Copy the plaintext token immediately. It is shown exactly once and is never
    stored in the browser or server in plaintext.
 4. Configure your MCP client with endpoint `POST /mcp`,

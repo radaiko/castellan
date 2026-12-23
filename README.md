@@ -367,6 +367,13 @@ The core is a Rust service (axum + sqlx/SQLite).
     share validation, live transactional token/owner/scope revalidation,
     stored-result read-back and REST response shapes. `set_device_bucket`
     returns the stored `bucket_id`/`bucket_name` read back from the database.
+    `set_bucket_user_role` (`bucket_id`, `user_id`, `role`) and
+    `remove_bucket_user_role` (`bucket_id`, `user_id`), plus
+    `set_bucket_group_role` (`bucket_id`, `group_id`, `role`) and
+    `remove_bucket_group_role` (`bucket_id`, `group_id`) — `write:buckets` +
+    admin token owner; validate `viewer`/`interacter`, revalidate live token
+    authorization in the write transaction, and verify the stored result or
+    removal by read-back.
     There is no `delete_bucket` MCP tool; bucket deletion stays REST-only.
 - **Connector** (agentless; sync is read-only): GET `/api/config` and
   `/api/states` over REST plus WebSocket registry reads (`config/entity_registry/list`,

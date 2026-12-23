@@ -321,6 +321,60 @@ fn tools_definition() -> Value {
             }
         },
         {
+            "name": "set_bucket_user_role",
+            "description": "Assign or change a user's direct role on a bucket: viewer or interacter (requires write:buckets and an admin token owner). Returns the stored role read back from the database. Effective access is the highest of the user's direct role and group roles.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "bucket_id": { "type": "string" },
+                    "user_id": { "type": "string" },
+                    "role": { "type": "string", "enum": ["viewer", "interacter"] }
+                },
+                "required": ["bucket_id", "user_id", "role"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "remove_bucket_user_role",
+            "description": "Remove a user's direct role from a bucket (requires write:buckets and an admin token owner). Returns confirmation after verifying the assignment is absent.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "bucket_id": { "type": "string" },
+                    "user_id": { "type": "string" }
+                },
+                "required": ["bucket_id", "user_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "set_bucket_group_role",
+            "description": "Assign or change a group's role on a bucket: viewer or interacter (requires write:buckets and an admin token owner). Returns the stored role read back from the database. Group roles apply immediately to all current members; they never inherit from parent buckets.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "bucket_id": { "type": "string" },
+                    "group_id": { "type": "string" },
+                    "role": { "type": "string", "enum": ["viewer", "interacter"] }
+                },
+                "required": ["bucket_id", "group_id", "role"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "remove_bucket_group_role",
+            "description": "Remove a group's role from a bucket (requires write:buckets and an admin token owner). Returns confirmation after verifying the assignment is absent; access changes immediately for its members.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "bucket_id": { "type": "string" },
+                    "group_id": { "type": "string" }
+                },
+                "required": ["bucket_id", "group_id"],
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "create_dashboard",
             "description": "Create a sandboxed HTML dashboard spanning all sites (requires write:dashboards and an admin token owner). Sharing with non-admin groups or all active users (is_public=true) requires acknowledge_data_disclosure=true from a trusted admin; dashboard HTML can contain copied privileged HA data and is NOT permission-filtered for viewers.",
             "inputSchema": {
@@ -636,6 +690,70 @@ async fn call_tool(
                 "bucket_name": stored.1,
             })))
         }
+        "set_bucket_user_role" => {
+            require_write_admin_scoped(auth, SCOPE_WRITE_BUCKETS)?;
+            let bucket_id = required_string(args, "bucket_id")?;
+            let user_id = required_string(args, "user_id")?;
+            let role = required_string(args, "role")?;
+            let write_auth = WriteAuth::token(&auth.token_hash, SCOPE_WRITE_BUCKETS, true);
+            let stored = crate::routes::buckets::put_bucket_role_authorized(
+                state,
+                &write_auth,
+                &bucket_id,
+                &user_id,
+                &role,
+            )
+            .await
+            .map_err(map_dashboard_write_error)?;
+            Ok(tool_success(stored))
+        }
+        "remove_bucket_user_role" => {
+            require_write_admin_scoped(auth, SCOPE_WRITE_BUCKETS)?;
+            let bucket_id = required_string(args, "bucket_id")?;
+            let user_id = required_string(args, "user_id")?;
+            let write_auth = WriteAuth::token(&auth.token_hash, SCOPE_WRITE_BUCKETS, true);
+            let removed = crate::routes::buckets::delete_bucket_role_authorized(
+                state,
+                &write_auth,
+                &bucket_id,
+                &user_id,
+            )
+            .await
+            .map_err(map_dashboard_write_error)?;
+            Ok(tool_success(removed))
+        }
+        "set_bucket_group_role" => {
+            require_write_admin_scoped(auth, SCOPE_WRITE_BUCKETS)?;
+            let bucket_id = required_string(args, "bucket_id")?;
+            let group_id = required_string(args, "group_id")?;
+            let role = required_string(args, "role")?;
+            let write_auth = WriteAuth::token(&auth.token_hash, SCOPE_WRITE_BUCKETS, true);
+            let stored = crate::routes::buckets::put_bucket_group_role_authorized(
+                state,
+                &write_auth,
+                &bucket_id,
+                &group_id,
+                &role,
+            )
+            .await
+            .map_err(map_dashboard_write_error)?;
+            Ok(tool_success(stored))
+        }
+        "remove_bucket_group_role" => {
+            require_write_admin_scoped(auth, SCOPE_WRITE_BUCKETS)?;
+            let bucket_id = required_string(args, "bucket_id")?;
+            let group_id = required_string(args, "group_id")?;
+            let write_auth = WriteAuth::token(&auth.token_hash, SCOPE_WRITE_BUCKETS, true);
+            let removed = crate::routes::buckets::delete_bucket_group_role_authorized(
+                state,
+                &write_auth,
+                &bucket_id,
+                &group_id,
+            )
+            .await
+            .map_err(map_dashboard_write_error)?;
+            Ok(tool_success(removed))
+        }
         "create_dashboard" => {
             require_write_admin(auth)?;
             if args.get("site_id").is_some() {
@@ -721,7 +839,7 @@ fn map_dashboard_write_error(err: AppError) -> CallFailure {
     }
 }
 
-const TOOL_NAMES: [&str; 12] = [
+const TOOL_NAMES: [&str; 16] = [
     "list_sites",
     "list_devices",
     "list_entities",
@@ -731,6 +849,10 @@ const TOOL_NAMES: [&str; 12] = [
     "create_bucket",
     "update_bucket",
     "set_device_bucket",
+    "set_bucket_user_role",
+    "remove_bucket_user_role",
+    "set_bucket_group_role",
+    "remove_bucket_group_role",
     "list_dashboards",
     "create_dashboard",
     "update_dashboard",
@@ -816,6 +938,10 @@ fn is_write_tool_call(request: &Value) -> bool {
                         | "create_bucket"
                         | "update_bucket"
                         | "set_device_bucket"
+                        | "set_bucket_user_role"
+                        | "remove_bucket_user_role"
+                        | "set_bucket_group_role"
+                        | "remove_bucket_group_role"
                 )
             })
 }

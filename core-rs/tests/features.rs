@@ -4217,7 +4217,7 @@ async fn mcp_initialize_lifecycle_and_jsonrpc_response_messages() {
     let (status, _, bytes) = call_bearer(&w.h.app, Some(&token), &tools_list.to_string()).await;
     assert_eq!(status, StatusCode::OK);
     let list: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 12);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 16);
 
     // Valid JSON-RPC response messages (replies to server requests) are
     // accepted with 202 and no body, alone or in a batch.
@@ -7023,6 +7023,193 @@ async fn mcp_bucket_tools_scope_admin_revocation_readback_and_rest_equivalence()
         .execute(&w.h.pool)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn mcp_bucket_role_tools_manage_direct_and_group_roles_with_readback() {
+    let _env = ENV_LOCK.lock().await;
+    std::env::set_var(ENV_NAME, HA_TOKEN);
+    let w = setup_world().await;
+
+    let (status, created) = create_token(
+        &w.h,
+        &w.admin_cookie,
+        &w.admin_id,
+        &["read:inventory", "write:buckets"],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let token = created["token"].as_str().unwrap().to_string();
+
+    // Assign and change a direct user bucket role through MCP, then read it
+    // back through both MCP and REST bucket listings.
+    let assigned = mcp_tool(
+        &w.h.app,
+        &token,
+        "set_bucket_user_role",
+        json!({
+            "bucket_id": w.bucket_b,
+            "user_id": w.alice_id,
+            "role": "viewer"
+        }),
+    )
+    .await;
+    let assigned = tool_text(&assigned);
+    assert_eq!(assigned["bucket_id"], w.bucket_b.as_str());
+    assert_eq!(assigned["user_id"], w.alice_id.as_str());
+    assert_eq!(assigned["role"], "viewer");
+
+    let changed = mcp_tool(
+        &w.h.app,
+        &token,
+        "set_bucket_user_role",
+        json!({
+            "bucket_id": w.bucket_b,
+            "user_id": w.alice_id,
+            "role": "interacter"
+        }),
+    )
+    .await;
+    assert_eq!(tool_text(&changed)["role"], "interacter");
+
+    let (status, _, rest) = call(
+        &w.h.app,
+        Method::GET,
+        "/api/v1/buckets",
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rest}");
+    let bucket_b = rest["buckets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["id"] == w.bucket_b.as_str())
+        .unwrap();
+    assert!(bucket_b["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["user_id"] == w.alice_id.as_str() && r["role"] == "interacter"));
+
+    // Invalid roles are rejected without changing the stored assignment.
+    let invalid = mcp_tool(
+        &w.h.app,
+        &token,
+        "set_bucket_user_role",
+        json!({
+            "bucket_id": w.bucket_b,
+            "user_id": w.alice_id,
+            "role": "admin"
+        }),
+    )
+    .await;
+    assert_eq!(invalid["isError"], true, "{invalid}");
+
+    // Remove the direct assignment via MCP and verify absence through list_buckets.
+    let removed = mcp_tool(
+        &w.h.app,
+        &token,
+        "remove_bucket_user_role",
+        json!({ "bucket_id": w.bucket_b, "user_id": w.alice_id }),
+    )
+    .await;
+    let removed = tool_text(&removed);
+    assert_eq!(removed["removed"], true);
+    let listed = tool_text(&mcp_tool(&w.h.app, &token, "list_buckets", json!({})).await);
+    let bucket_b = listed["buckets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["id"] == w.bucket_b.as_str())
+        .unwrap();
+    assert!(!bucket_b["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["user_id"] == w.alice_id.as_str()));
+
+    // Assign, change, and remove a group bucket role through MCP with readback.
+    let assigned = mcp_tool(
+        &w.h.app,
+        &token,
+        "set_bucket_group_role",
+        json!({
+            "bucket_id": w.bucket_b,
+            "group_id": w.group_a,
+            "role": "viewer"
+        }),
+    )
+    .await;
+    let assigned = tool_text(&assigned);
+    assert_eq!(assigned["bucket_id"], w.bucket_b.as_str());
+    assert_eq!(assigned["group_id"], w.group_a.as_str());
+    assert_eq!(assigned["role"], "viewer");
+
+    let changed = mcp_tool(
+        &w.h.app,
+        &token,
+        "set_bucket_group_role",
+        json!({
+            "bucket_id": w.bucket_b,
+            "group_id": w.group_a,
+            "role": "interacter"
+        }),
+    )
+    .await;
+    assert_eq!(tool_text(&changed)["role"], "interacter");
+    let listed = tool_text(&mcp_tool(&w.h.app, &token, "list_buckets", json!({})).await);
+    let bucket_b = listed["buckets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["id"] == w.bucket_b.as_str())
+        .unwrap();
+    assert!(bucket_b["group_roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["group_id"] == w.group_a.as_str() && r["role"] == "interacter"));
+
+    let removed = mcp_tool(
+        &w.h.app,
+        &token,
+        "remove_bucket_group_role",
+        json!({ "bucket_id": w.bucket_b, "group_id": w.group_a }),
+    )
+    .await;
+    assert_eq!(tool_text(&removed)["removed"], true);
+    let listed = tool_text(&mcp_tool(&w.h.app, &token, "list_buckets", json!({})).await);
+    let bucket_b = listed["buckets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["id"] == w.bucket_b.as_str())
+        .unwrap();
+    assert!(!bucket_b["group_roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["group_id"] == w.group_a.as_str()));
+
+    // A write:dashboards token cannot call bucket role tools.
+    let (status, dash_token) =
+        create_token(&w.h, &w.admin_cookie, &w.admin_id, &["write:dashboards"]).await;
+    assert_eq!(status, StatusCode::CREATED, "{dash_token}");
+    let dash_token = dash_token["token"].as_str().unwrap().to_string();
+    let denied = mcp_tool(
+        &w.h.app,
+        &dash_token,
+        "set_bucket_group_role",
+        json!({
+            "bucket_id": w.bucket_b,
+            "group_id": w.group_b,
+            "role": "viewer"
+        }),
+    )
+    .await;
+    assert_eq!(denied["isError"], true, "{denied}");
 }
 
 #[tokio::test]
