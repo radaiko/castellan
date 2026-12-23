@@ -102,6 +102,7 @@ pub async fn get_dashboard(
 
 #[derive(Deserialize)]
 pub struct UpdateDashboardRequest {
+    pub expected_revision: Option<i64>,
     pub name: Option<String>,
     pub slug: Option<String>,
     pub html: Option<String>,
@@ -116,11 +117,19 @@ pub async fn update_dashboard(
     Path(id): Path<String>,
     Json(req): Json<UpdateDashboardRequest>,
 ) -> Result<Json<DashboardView>, AppError> {
+    let expected_revision = req.expected_revision.ok_or_else(|| {
+        AppError::Unprocessable(
+            "expected_revision is required for dashboard updates; load the dashboard first \
+             and send its current revision"
+                .to_string(),
+        )
+    })?;
     let write_auth = dashboards::WriteAuth::session(&admin.0);
     let view = dashboards::update_dashboard(
         &state,
         &id,
         UpdateDashboardInput {
+            expected_revision,
             name: req.name,
             slug: req.slug,
             html: req.html,

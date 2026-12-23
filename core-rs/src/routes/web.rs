@@ -19,10 +19,11 @@ pub const APP_CSS: &str = include_str!("../../web/app.css");
 pub const APP_JS: &str = include_str!("../../web/app.js");
 
 /// Strict self-only policy for the Castellan app shell. No inline script or
-/// style is allowed; all resources come from the same origin. Same-origin
-/// framing is permitted so the shell can embed the sandboxed dashboard HTML;
-/// framing the app shell itself is stopped by `X-Frame-Options: DENY` below.
-pub const APP_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'";
+/// style is allowed; all resources come from the same origin. The shell may
+/// embed the sandboxed dashboard HTML (`frame-src 'self'`), but the shell
+/// itself must never be framed by any origin (`frame-ancestors 'none'` plus
+/// `X-Frame-Options: DENY`), so there is no clickjacking surface.
+pub const APP_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 fn static_asset(body: &'static str, content_type: &'static str) -> Response {
     let mut response = Response::new(Body::from(body));

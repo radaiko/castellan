@@ -10,7 +10,7 @@ use http_body_util::BodyExt;
 use serde_json::Value;
 use tower::ServiceExt;
 
-const EXPECTED_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'";
+const EXPECTED_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 struct Harness {
     app: Router,
@@ -214,6 +214,8 @@ fn embedded_ui_has_no_inline_script_or_unsafe_rendering() {
     assert!(html.contains("Dashboard HTML (static; scripts are disabled)"));
     assert!(html.contains("never automatic"));
     assert!(html.contains("shown only once"));
+    assert!(html.contains("Reload latest"));
+    assert!(html.contains("existing slug cannot be cleared"));
     assert!(!html.contains("<style"));
     assert!(!html.contains(" style="));
     assert!(!html.contains("javascript:"));
@@ -286,6 +288,47 @@ fn embedded_ui_has_no_inline_script_or_unsafe_rendering() {
     assert!(js.contains("errorValue.message"));
     assert!(js.contains("confirm("));
     assert!(js.contains("encodeURIComponent"));
+    // Dashboard optimistic concurrency / diff-patch / conflict recovery.
+    assert!(js.contains("expected_revision"));
+    assert!(js.contains("dashboardOriginal"));
+    assert!(js.contains("showDashboardConflict"));
+    assert!(js.contains("err.status === 409"));
+    assert!(js.contains("err.status === 403"));
+    assert!(js.contains("Reload latest"));
+    assert!(js.contains("sameStringSet"));
+    assert!(js.contains("/api/v1/auth/me"));
+    // Out-of-order response guards, pagination truncation/offset clamping and
+    // attribute allowlist validation.
+    assert!(js.contains("dashboardEditGeneration"));
+    assert!(js.contains("deviceListGeneration"));
+    assert!(js.contains("reloadIfOffsetClamped"));
+    assert!(js.contains("refusing to use an incomplete list"));
+    assert!(js.contains("assertSafeProperty"));
+    assert!(js.contains("SAFE_PROPERTIES"));
+    assert!(js.contains("permissions changed"));
+    assert!(js.contains("admin controls were hidden"));
+}
+
+#[test]
+fn app_shell_csp_denies_framing_while_dashboard_csp_allows_self() {
+    let shell = castellan_core::routes::web::APP_CSP;
+    assert!(
+        shell.contains("frame-ancestors 'none'"),
+        "app shell must not be frameable: {shell}"
+    );
+    assert!(
+        !shell.contains("frame-ancestors 'self'"),
+        "app shell must not allow same-origin framing: {shell}"
+    );
+    assert!(
+        shell.contains("frame-src 'self'"),
+        "shell embeds dashboard iframe"
+    );
+    let dashboard = castellan_core::routes::dashboards::DASHBOARD_CSP;
+    assert!(
+        dashboard.contains("frame-ancestors 'self'"),
+        "dashboard HTML must stay frameable by the same-origin shell: {dashboard}"
+    );
 }
 
 #[tokio::test]

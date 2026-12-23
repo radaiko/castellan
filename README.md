@@ -179,9 +179,15 @@ implementation; the Python M0 core above is legacy reference code.
     bytes. `GET /api/v1/dashboards` lists paginated metadata (never the HTML
     body) filtered by visibility; `GET /api/v1/dashboards/{id}` returns metadata
     (plus `group_ids` for admins); `PATCH` changes
-    `name/slug/html/group_ids` and bumps `revision`; `DELETE` removes it;
-    `PUT /api/v1/dashboards/{id}/groups` replaces grants with
-    `{"group_ids": [...], "acknowledge_data_disclosure"?: bool}`.
+    `name/slug/html/group_ids` and bumps `revision`. `PATCH` requires
+    `expected_revision` (the `revision` the editor loaded) and returns `409`
+    with a clear conflict message when the stored revision differs, so
+    concurrent edits cannot silently overwrite each other; a missing
+    `expected_revision` is rejected (422). `PUT /groups` also bumps `revision`
+    (the revision covers grants too). An existing slug cannot be cleared: an
+    empty `slug` is rejected (422), while omitting `slug` leaves it unchanged.
+    `DELETE` removes it; `PUT /api/v1/dashboards/{id}/groups` replaces grants
+    with `{"group_ids": [...], "acknowledge_data_disclosure"?: bool}`.
   - `GET /api/v1/dashboards/{id}/html` (auth, 404 if not visible) serves the raw
     stored HTML unmodified with `Content-Type: text/html; charset=utf-8`,
     `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`,
@@ -272,9 +278,10 @@ implementation; the Python M0 core above is legacy reference code.
   - `list_groups` — `write:dashboards` + admin token owner; paginated.
   - `create_dashboard` (`site_id,name,html`, optional
     `slug,group_ids,acknowledge_data_disclosure`) and `update_dashboard` (`id`,
-    optional `name,html,group_ids,acknowledge_data_disclosure`) —
-    `write:dashboards` + admin token owner; same validation and explicit
-    disclosure acknowledgement as REST.
+    required `expected_revision`, optional `name,slug,html,group_ids,acknowledge_data_disclosure`) —
+    `write:dashboards` + admin token owner; same validation, optimistic
+    concurrency (stale `expected_revision` returns an error instead of
+    overwriting) and explicit disclosure acknowledgement as REST.
 - **Connector** (agentless, read-only): GET `/api/config` and `/api/states`
   over REST plus WebSocket registry reads (`config/entity_registry/list`,
   `device_registry/list`, `area_registry/list`, `floor_registry/list`).
@@ -352,7 +359,7 @@ implementation; the Python M0 core above is legacy reference code.
     UI assets additionally send a strict self-only CSP (`default-src 'none';
     script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src
     'self'; frame-src 'self'; base-uri 'none'; form-action 'self';
-    frame-ancestors 'self'`) with `X-Frame-Options: DENY`, `nosniff`,
+    frame-ancestors 'none'`) with `X-Frame-Options: DENY`, `nosniff`,
     `Referrer-Policy: no-referrer` and `no-store`; `/healthz`
     reads real schema tables (`users`, `_sqlx_migrations`) from SQLite rather
     than `SELECT 1`, so a closed/detached/empty database fails readiness; it
@@ -493,15 +500,21 @@ package manager, CDN, external fonts, inline scripts or inline styles. Every
 static asset response carries `Cache-Control: no-store`,
 `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`,
 `X-Frame-Options: DENY` and the strict self-only CSP
-`default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'`.
+`default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`.
 The shell constructs DOM exclusively with `createElement`/`textContent`
-(never HTML string injection or `eval`), and safely renders API error
-envelopes. Unauthenticated visitors see only the login form
+(never HTML string injection or `eval`), validates attribute names against an
+allowlist, and safely renders API error envelopes. Unauthenticated visitors see
+only the login form
 (`POST /api/v1/auth/login`); the current user comes from `GET
 /api/v1/auth/me`; `POST /api/v1/auth/logout` signs out. A 401 from any
-authenticated request returns to the login view; 403/404 and validation errors
-are shown as text. Admin-only navigation is hidden from non-admin users while
-the server still enforces every authorization check.
+authenticated request returns to the login view; a 403 re-reads
+`/api/v1/auth/me` so demoted users immediately lose stale admin controls (and
+are moved off admin tabs), while 404 and validation errors are shown as text.
+Admin-only navigation is hidden from non-admin users while the server still
+enforces every authorization check. List loads use request-generation guards
+to ignore out-of-order responses; paginated option loads fail visibly instead
+of silently returning a truncated list; and list loaders clamp/reset an
+out-of-range offset after deletions.
 
 What the UI supports:
 
@@ -512,8 +525,13 @@ What the UI supports:
   sites and all groups. Setting/changing groups or HTML on a shared dashboard
   shows a clear warning that dashboard HTML can embed copied privileged data
   and requires an explicit acknowledgement checkbox
-  (`acknowledge_data_disclosure`); sharing is never automatic. Backend errors
-  are displayed.
+  (`acknowledge_data_disclosure`); sharing is never automatic. The edit form
+  sends only fields that actually changed (so a rename-only edit on a shared
+  dashboard does not trigger the HTML/group disclosure acknowledgement) and
+  sends the loaded `revision` as `expected_revision`; on a `409` conflict it
+  preserves the form and shows a **Reload latest** action to reload the current
+  version on request. The slug field notes that an existing slug cannot be
+  cleared. Backend errors are displayed.
 - **Sites & Devices** — list visible sites (reduced `{id,name,ok}` for
   non-admins), admin create-site form (name, URL, `token_env` name — never a
   token), admin sync button, and selecting a site lists its visible devices.
@@ -569,7 +587,7 @@ names).
 | GET | `/api/v1/sites/{id}/areas` | paginated visible areas + floors (independent `area_limit`/`area_offset`, `floor_limit`/`floor_offset`; legacy `limit`/`offset` still accepted) |
 | DELETE | `/api/v1/sites/{id}` | remove site and cache (admin; cascades devices/grants) |
 | GET/POST | `/api/v1/dashboards` | paginated visible metadata / create dashboard (admin; group sharing needs ack) |
-| GET/PATCH/DELETE | `/api/v1/dashboards/{id}` | metadata / update+bump revision (admin) / delete (admin) |
+| GET/PATCH/DELETE | `/api/v1/dashboards/{id}` | metadata / update+bump revision (admin; requires `expected_revision`, 409 on stale) / delete (admin) |
 | PUT | `/api/v1/dashboards/{id}/groups` | replace dashboard grants `{group_ids, acknowledge_data_disclosure?}` (admin) |
 | GET | `/api/v1/dashboards/{id}/html` | raw static HTML with sandboxing CSP (404 if not visible; SAMEORIGIN) |
 | GET/POST | `/api/v1/api-tokens` | paginated token metadata / create token (admin; plaintext once) |

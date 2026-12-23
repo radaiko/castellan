@@ -1212,6 +1212,7 @@ async fn dashboards_crud_visibility_and_csp() {
         &format!("/api/v1/dashboards/{dash_id}"),
         Some(&w.admin_cookie),
         Some(json!({
+            "expected_revision": 1,
             "name": "Home Board v2",
             "html": "<h1>Updated</h1><style>body{color:red}</style>",
             "acknowledge_data_disclosure": true
@@ -1238,7 +1239,7 @@ async fn dashboards_crud_visibility_and_csp() {
         Method::PATCH,
         &format!("/api/v1/dashboards/{dash_id}"),
         Some(&w.admin_cookie),
-        Some(json!({ "html": "<p>unacknowledged change</p>" })),
+        Some(json!({ "expected_revision": 2, "html": "<p>unacknowledged change</p>" })),
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
@@ -1386,8 +1387,264 @@ async fn dashboards_crud_visibility_and_csp() {
     assert_eq!(status, StatusCode::OK);
 }
 
-// --- API tokens + MCP ------------------------------------------------------
+// --- dashboard optimistic concurrency / diff updates -----------------------
 
+#[tokio::test]
+async fn dashboard_update_revision_conflict_and_field_diff() {
+    let _env = ENV_LOCK.lock().await;
+    std::env::set_var(ENV_NAME, HA_TOKEN);
+    let w = setup_world().await;
+
+    let html = "<h1>shared</h1>";
+    let (status, _, dash) = call(
+        &w.h.app,
+        Method::POST,
+        "/api/v1/dashboards",
+        Some(&w.admin_cookie),
+        Some(json!({
+            "site_id": w.site1,
+            "name": "Shared Board",
+            "html": html,
+            "slug": "shared-board",
+            "group_ids": [w.group_a.clone()],
+            "acknowledge_data_disclosure": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{dash}");
+    let dash_id = dash["id"].as_str().unwrap().to_string();
+    assert_eq!(dash["revision"], 1);
+
+    // Rename-only update on a shared dashboard sends no html/group_ids, so it
+    // does not require a disclosure acknowledgement.
+    let (status, _, renamed) = call(
+        &w.h.app,
+        Method::PATCH,
+        &format!("/api/v1/dashboards/{dash_id}"),
+        Some(&w.admin_cookie),
+        Some(json!({ "expected_revision": 1, "name": "Shared Renamed" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{renamed}");
+    assert_eq!(renamed["revision"], 2);
+    assert_eq!(renamed["name"], "Shared Renamed");
+    assert_eq!(renamed["group_ids"], json!([w.group_a.clone()]));
+    let (_, _, raw_html) = call_raw_cookie(
+        &w.h.app,
+        &format!("/api/v1/dashboards/{dash_id}/html"),
+        &w.admin_cookie,
+    )
+    .await;
+    assert_eq!(String::from_utf8(raw_html).unwrap(), html);
+
+    // Missing expected_revision is rejected without mutating.
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::PATCH,
+        &format!("/api/v1/dashboards/{dash_id}"),
+        Some(&w.admin_cookie),
+        Some(json!({ "name": "No Revision" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "validation_error");
+    assert!(body["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("expected_revision"));
+
+    // Stale expected_revision returns 409 and leaves stored data unchanged.
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::PATCH,
+        &format!("/api/v1/dashboards/{dash_id}"),
+        Some(&w.admin_cookie),
+        Some(json!({ "expected_revision": 1, "name": "Stale Overwrite" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "conflict");
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(message.contains("revision conflict"), "{message}");
+    assert!(message.contains("expected revision 1"), "{message}");
+    let (_, _, unchanged) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/dashboards/{dash_id}"),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(unchanged["name"], "Shared Renamed");
+    assert_eq!(unchanged["revision"], 2);
+
+    // Empty slug is rejected; an existing slug cannot be cleared.
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::PATCH,
+        &format!("/api/v1/dashboards/{dash_id}"),
+        Some(&w.admin_cookie),
+        Some(json!({ "expected_revision": 2, "slug": "" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body["error"]["message"].as_str().unwrap().contains("slug"));
+    let (_, _, unchanged) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/dashboards/{dash_id}"),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(unchanged["slug"], "shared-board");
+    assert_eq!(unchanged["revision"], 2);
+
+    // Slug update with the current revision succeeds and bumps revision.
+    let (status, _, slugged) = call(
+        &w.h.app,
+        Method::PATCH,
+        &format!("/api/v1/dashboards/{dash_id}"),
+        Some(&w.admin_cookie),
+        Some(json!({ "expected_revision": 2, "slug": "shared-renamed" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{slugged}");
+    assert_eq!(slugged["slug"], "shared-renamed");
+    assert_eq!(slugged["revision"], 3);
+
+    // Grant changes also bump revision, so a stale metadata edit cannot
+    // overwrite state loaded before the grant change.
+    let (status, _, grouped) = call(
+        &w.h.app,
+        Method::PUT,
+        &format!("/api/v1/dashboards/{dash_id}/groups"),
+        Some(&w.admin_cookie),
+        Some(json!({
+            "group_ids": [w.group_b.clone()],
+            "acknowledge_data_disclosure": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{grouped}");
+    assert_eq!(grouped["revision"], 4);
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::PATCH,
+        &format!("/api/v1/dashboards/{dash_id}"),
+        Some(&w.admin_cookie),
+        Some(json!({ "expected_revision": 3, "name": "After Grant Change" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    // Two concurrent edits loaded at revision 4: exactly one succeeds and the
+    // other gets 409; the stored name is the winner's, with no silent loss.
+    let path = format!("/api/v1/dashboards/{dash_id}");
+    let mut handles = Vec::new();
+    for name in ["Concurrent A", "Concurrent B"] {
+        let app = w.h.app.clone();
+        let cookie = w.admin_cookie.clone();
+        let path = path.clone();
+        handles.push(tokio::spawn(async move {
+            call(
+                &app,
+                Method::PATCH,
+                &path,
+                Some(&cookie),
+                Some(json!({ "expected_revision": 4, "name": name })),
+            )
+            .await
+        }));
+    }
+    let first = handles.remove(0).await.unwrap();
+    let second = handles.remove(0).await.unwrap();
+    let mut statuses = [first.0, second.0];
+    statuses.sort_by_key(|s| s.as_u16());
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+    let winner = if first.0 == StatusCode::OK {
+        first.2
+    } else {
+        second.2
+    };
+    assert_eq!(winner["revision"], 5);
+    let (_, _, final_detail) =
+        call(&w.h.app, Method::GET, &path, Some(&w.admin_cookie), None).await;
+    assert_eq!(final_detail["revision"], 5);
+    assert_eq!(final_detail["name"], winner["name"]);
+    assert_eq!(final_detail["slug"], "shared-renamed");
+    let (_, _, final_html) = call_raw_cookie(
+        &w.h.app,
+        &format!("/api/v1/dashboards/{dash_id}/html"),
+        &w.admin_cookie,
+    )
+    .await;
+    assert_eq!(String::from_utf8(final_html).unwrap(), html);
+
+    // MCP updates enforce the same required revision and stale conflict.
+    let (status, created) =
+        create_token(&w.h, &w.admin_cookie, &w.admin_id, &["write:dashboards"]).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let token = created["token"].as_str().unwrap().to_string();
+
+    let missing = mcp_tool(
+        &w.h.app,
+        &token,
+        "update_dashboard",
+        json!({ "id": dash_id, "name": "MCP No Revision" }),
+    )
+    .await;
+    assert_eq!(missing["isError"], true);
+    assert!(missing["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("expected_revision"));
+
+    let stale = mcp_tool(
+        &w.h.app,
+        &token,
+        "update_dashboard",
+        json!({ "id": dash_id, "expected_revision": 1, "name": "MCP Stale" }),
+    )
+    .await;
+    assert_eq!(stale["isError"], true);
+    assert!(stale["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("revision conflict"));
+
+    let mcp_ok = tool_text(
+        &mcp_tool(
+            &w.h.app,
+            &token,
+            "update_dashboard",
+            json!({
+                "id": dash_id,
+                "expected_revision": 5,
+                "name": "MCP Fresh",
+                "slug": "mcp-fresh"
+            }),
+        )
+        .await,
+    );
+    assert_eq!(mcp_ok["revision"], 6);
+    assert_eq!(mcp_ok["name"], "MCP Fresh");
+    assert_eq!(mcp_ok["slug"], "mcp-fresh");
+    let (_, _, readback) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/dashboards/{dash_id}"),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(readback["revision"], 6);
+    assert_eq!(readback["name"], "MCP Fresh");
+    assert_eq!(readback["slug"], "mcp-fresh");
+    assert_eq!(readback["group_ids"], json!([w.group_b.clone()]));
+}
+
+// --- API tokens + MCP ------------------------------------------------------
 async fn create_token(
     h: &Harness,
     admin: &str,
@@ -1901,7 +2158,7 @@ async fn api_tokens_and_mcp_enforcement() {
         &w.h.app,
         &admin_write_token,
         "update_dashboard",
-        json!({ "id": mcp_dash_id, "html": "<h1>unacked</h1>" }),
+        json!({ "id": mcp_dash_id, "expected_revision": 1, "html": "<h1>unacked</h1>" }),
     )
     .await;
     assert_eq!(unacked["isError"], true);
@@ -1915,6 +2172,7 @@ async fn api_tokens_and_mcp_enforcement() {
             "update_dashboard",
             json!({
                 "id": mcp_dash_id,
+                "expected_revision": 1,
                 "name": "MCP Board v2",
                 "html": "<h1>AI v2</h1>",
                 "group_ids": [w.group_b.clone()],

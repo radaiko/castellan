@@ -86,7 +86,7 @@
             <div class="field">
               <label for="dashboard-slug">Slug (optional)</label>
               <input id="dashboard-slug" type="text" maxlength="80" pattern="[a-z0-9-]+" aria-describedby="dashboard-slug-hint">
-              <p id="dashboard-slug-hint" class="hint">Lowercase letters, digits and hyphens only; 1-80 characters. Generated automatically if left blank on create.</p>
+              <p id="dashboard-slug-hint" class="hint">Lowercase letters, digits and hyphens only; 1-80 characters. Generated automatically if left blank on create. An existing slug cannot be cleared; enter a new slug to change it.</p>
             </div>
           </div>
           <div class="field">
@@ -105,6 +105,7 @@
           <div class="actions">
             <button id="dashboard-submit" type="submit" class="btn primary">Create dashboard</button>
             <button id="dashboard-cancel" type="button" class="btn" hidden>Cancel edit</button>
+            <button id="dashboard-reload" type="button" class="btn" hidden>Reload latest</button>
           </div>
         </form>
       </div>

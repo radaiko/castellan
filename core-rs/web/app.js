@@ -4,7 +4,31 @@
 
   const PAGE_SIZE = 100;
   const OPTION_PAGE_SIZE = 500;
+  const MAX_OPTION_PAGES = 50;
   const TABS = ["dashboards", "sites", "users", "tokens", "account"];
+  const SAFE_PROPERTIES = {
+    class: true,
+    id: true,
+    type: true,
+    value: true,
+    placeholder: true,
+    title: true,
+    role: true,
+    name: true,
+    for: true,
+    maxlength: true,
+    minlength: true,
+    pattern: true,
+    autocomplete: true,
+    spellcheck: true,
+    tabindex: true,
+    checked: true,
+    disabled: true,
+    hidden: true,
+    selected: true,
+    readOnly: true
+  };
+  const SAFE_ATTRIBUTE_PREFIXES = ["aria-", "data-"];
 
   const state = {
     user: null,
@@ -14,6 +38,9 @@
     selectedSiteName: "",
     selectedGroupId: null,
     selectedGroupName: "",
+    dashboardOriginal: null,
+    dashboardEditGeneration: 0,
+    deviceListGeneration: 0,
     offsets: {
       dashboards: 0,
       sites: 0,
@@ -39,6 +66,25 @@
     }
   }
 
+  function assertSafeProperty(key) {
+    if (typeof key !== "string" || !key) {
+      throw new Error("Unsafe attribute is not allowed");
+    }
+    const lower = key.toLowerCase();
+    if (lower.indexOf("on") === 0 || lower === "style") {
+      throw new Error("Unsafe attribute is not allowed");
+    }
+    if (SAFE_PROPERTIES[key] || SAFE_PROPERTIES[lower]) {
+      return;
+    }
+    for (let i = 0; i < SAFE_ATTRIBUTE_PREFIXES.length; i += 1) {
+      if (lower.indexOf(SAFE_ATTRIBUTE_PREFIXES[i]) === 0) {
+        return;
+      }
+    }
+    throw new Error("Unsafe attribute is not allowed");
+  }
+
   function make(tag, props) {
     const node = document.createElement(tag);
     if (props) {
@@ -47,8 +93,8 @@
         if (value === null || value === undefined || value === false) {
           return;
         }
-        if (key === "on" || key.indexOf("on") === 0 || key === "style") {
-          throw new Error("Unsafe attribute is not allowed");
+        if (key !== "text") {
+          assertSafeProperty(key);
         }
         if (key === "text") {
           node.textContent = String(value);
@@ -207,29 +253,96 @@
   async function fetchAll(path, key) {
     const all = [];
     let offset = 0;
-    let total = Infinity;
-    for (let pageIndex = 0; pageIndex < 50 && offset < total; pageIndex += 1) {
+    let total = null;
+    for (let pageIndex = 0; pageIndex < MAX_OPTION_PAGES; pageIndex += 1) {
+      if (total !== null && offset >= total) {
+        break;
+      }
       const separator = path.indexOf("?") === -1 ? "?" : "&";
       const page = await api(path + separator + "limit=" + OPTION_PAGE_SIZE + "&offset=" + offset);
       const items = page && Array.isArray(page[key]) ? page[key] : null;
       if (!items) {
-        break;
+        throw new Error("Unexpected response from server while loading a complete list.");
       }
       items.forEach(function (item) {
         all.push(item);
       });
       total = typeof page.total === "number" ? page.total : all.length;
       offset += items.length;
-      if (items.length === 0 || items.length < OPTION_PAGE_SIZE) {
+      if (items.length === 0 || items.length < OPTION_PAGE_SIZE || offset >= total) {
         break;
       }
+    }
+    if (total === null) {
+      total = all.length;
+    }
+    if (offset < total || all.length < total) {
+      throw new Error(
+        "List is too large or changed while loading; refusing to use an incomplete list (" +
+        all.length + " of " + total + " loaded). Narrow the result or retry."
+      );
     }
     return all;
   }
 
-  function handleActionError(err) {
+  async function reloadIfOffsetClamped(offsetKey, data, items, reload) {
+    if (!items || items.length !== 0) {
+      return false;
+    }
+    const total = data && typeof data.total === "number" ? data.total : 0;
+    const limit = data && typeof data.limit === "number" && data.limit > 0 ? data.limit : PAGE_SIZE;
+    const current = state.offsets[offsetKey] || 0;
+    if (current <= 0) {
+      state.offsets[offsetKey] = 0;
+      return false;
+    }
+    const lastOffset = total > 0 ? Math.floor((total - 1) / limit) * limit : 0;
+    const target = lastOffset < current ? lastOffset : 0;
+    state.offsets[offsetKey] = target;
+    await reload();
+    return true;
+  }
+
+  function applySessionUser(user) {
+    const wasAdmin = isAdmin();
+    state.user = user;
+    renderUserIdentity();
+    applyAdminVisibility();
+    const nowAdmin = isAdmin();
+    if (wasAdmin && !nowAdmin) {
+      resetDashboardForm();
+      const target = (state.activeTab === "users" || state.activeTab === "tokens") ? "dashboards" : state.activeTab;
+      switchTab(target);
+    }
+    return { wasAdmin: wasAdmin, changed: wasAdmin !== nowAdmin };
+  }
+
+  async function handleActionError(err) {
     if (err && err.status === 401) {
       enterLoginView("Your session has expired. Please sign in again.", "error");
+      return;
+    }
+    if (err && err.status === 403) {
+      const original = err.message || "Request forbidden.";
+      let user;
+      try {
+        user = await api("/api/v1/auth/me");
+      } catch (refreshErr) {
+        if (refreshErr && refreshErr.status === 401) {
+          enterLoginView("Your session has expired. Please sign in again.", "error");
+        } else {
+          enterLoginView("Your permissions could not be verified. Please sign in again.", "error");
+        }
+        return;
+      }
+      const result = applySessionUser(user);
+      let suffix = "";
+      if (!isAdmin()) {
+        suffix = result.wasAdmin
+          ? " Your permissions changed; admin controls were hidden."
+          : " Your session does not have permission for that action.";
+      }
+      notify(original + suffix, "error");
       return;
     }
     notify(err && err.message ? err.message : "Request failed.", "error");
@@ -244,7 +357,7 @@
         enterLoginView("Your session has expired. Please sign in again.", "error");
         return undefined;
       }
-      handleActionError(err);
+      await handleActionError(err);
       return undefined;
     }
   }
@@ -291,6 +404,9 @@
   }
 
   function clearAppContent() {
+    state.dashboardEditGeneration += 1;
+    state.deviceListGeneration += 1;
+    state.dashboardOriginal = null;
     ["dashboards-list", "dashboards-pager", "sites-list", "sites-pager",
       "devices-list", "devices-pager", "users-list", "users-pager",
       "groups-list", "groups-pager", "group-members-list", "tokens-list",
@@ -331,6 +447,10 @@
     if (dashboardCancel) {
       dashboardCancel.hidden = true;
     }
+    const dashboardReload = byId("dashboard-reload");
+    if (dashboardReload) {
+      dashboardReload.hidden = true;
+    }
     const dashboardSite = byId("dashboard-site");
     if (dashboardSite) {
       dashboardSite.disabled = false;
@@ -345,6 +465,8 @@
   }
 
   function resetDashboardForm() {
+    state.dashboardEditGeneration += 1;
+    state.dashboardOriginal = null;
     const form = byId("dashboard-form");
     if (form) {
       form.reset();
@@ -364,6 +486,10 @@
     const cancel = byId("dashboard-cancel");
     if (cancel) {
       cancel.hidden = true;
+    }
+    const reload = byId("dashboard-reload");
+    if (reload) {
+      reload.hidden = true;
     }
     const site = byId("dashboard-site");
     if (site) {
@@ -640,6 +766,9 @@
       if (!data || !Array.isArray(data.dashboards)) {
         throw new Error("Unexpected response from server.");
       }
+      if (await reloadIfOffsetClamped("dashboards", data, data.dashboards, loadDashboards)) {
+        return;
+      }
       renderDashboards(data);
     });
   }
@@ -672,11 +801,40 @@
     }
   }
 
+  function sameStringSet(left, right) {
+    const a = left.slice().map(String).sort();
+    const b = right.slice().map(String).sort();
+    if (a.length !== b.length) {
+      return false;
+    }
+    for (let i = 0; i < a.length; i += 1) {
+      if (a[i] !== b[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   async function openDashboardEdit(id) {
-    const detail = await api("/api/v1/dashboards/" + encodeURIComponent(id));
-    const html = await api("/api/v1/dashboards/" + encodeURIComponent(id) + "/html", { expectText: true });
-    const sites = await fetchAll("/api/v1/sites", "sites");
-    const groups = await fetchAll("/api/v1/groups", "groups");
+    const generation = state.dashboardEditGeneration + 1;
+    state.dashboardEditGeneration = generation;
+    const results = await Promise.all([
+      api("/api/v1/dashboards/" + encodeURIComponent(id)),
+      api("/api/v1/dashboards/" + encodeURIComponent(id) + "/html", { expectText: true }),
+      fetchAll("/api/v1/sites", "sites"),
+      fetchAll("/api/v1/groups", "groups")
+    ]);
+    if (generation !== state.dashboardEditGeneration || !isAdmin()) {
+      return;
+    }
+    const detail = results[0];
+    const html = results[1];
+    const sites = results[2];
+    const groups = results[3];
+    if (!detail || detail.id !== id || typeof detail.revision !== "number") {
+      throw new Error("Dashboard changed while loading; reload and try again.");
+    }
+    const groupIds = Array.isArray(detail.group_ids) ? detail.group_ids.map(String) : [];
     const siteSelect = byId("dashboard-site");
     populateSiteSelect(siteSelect, sites, detail.site_id, true);
     if (siteSelect) {
@@ -687,10 +845,22 @@
     byId("dashboard-name").value = detail.name || "";
     byId("dashboard-slug").value = detail.slug || "";
     byId("dashboard-html").value = html || "";
-    populateGroupCheckboxes(byId("dashboard-groups"), groups, Array.isArray(detail.group_ids) ? detail.group_ids : []);
+    populateGroupCheckboxes(byId("dashboard-groups"), groups, groupIds);
     byId("dashboard-ack").checked = false;
     byId("dashboard-submit").textContent = "Save dashboard";
     byId("dashboard-cancel").hidden = false;
+    const reloadButton = byId("dashboard-reload");
+    if (reloadButton) {
+      reloadButton.hidden = true;
+    }
+    state.dashboardOriginal = {
+      id: detail.id,
+      name: detail.name || "",
+      slug: detail.slug || "",
+      html: html || "",
+      groupIds: groupIds,
+      revision: detail.revision
+    };
     const adminBlock = byId("dashboard-admin");
     if (adminBlock) {
       adminBlock.scrollIntoView({ block: "start" });
@@ -719,6 +889,15 @@
     }
   }
 
+  function showDashboardConflict(err) {
+    const reloadButton = byId("dashboard-reload");
+    if (reloadButton) {
+      reloadButton.hidden = false;
+    }
+    const message = err && err.message ? err.message : "Dashboard was changed by another request.";
+    notify(message + " Your edits are preserved. Use Reload latest to discard them and edit the current version.", "error");
+  }
+
   async function onDashboardSubmit(event) {
     event.preventDefault();
     clearNotification();
@@ -728,10 +907,6 @@
     const slug = byId("dashboard-slug").value.trim();
     const html = byId("dashboard-html").value;
     const acknowledge = byId("dashboard-ack").checked;
-    if (!id && !siteId) {
-      notify("Select a site for the dashboard.", "error");
-      return;
-    }
     if (!name) {
       notify("Enter a dashboard name.", "error");
       return;
@@ -740,33 +915,99 @@
       notify("Enter dashboard HTML.", "error");
       return;
     }
-    const body = {
-      name: name,
-      html: html,
-      group_ids: selectedDashboardGroupIds(),
-      acknowledge_data_disclosure: acknowledge
-    };
-    if (slug) {
-      body.slug = slug;
-    }
     const button = byId("dashboard-submit");
+    if (!id) {
+      if (!siteId) {
+        notify("Select a site for the dashboard.", "error");
+        return;
+      }
+      const createBody = {
+        name: name,
+        html: html,
+        group_ids: selectedDashboardGroupIds(),
+        acknowledge_data_disclosure: acknowledge,
+        site_id: siteId
+      };
+      if (slug) {
+        createBody.slug = slug;
+      }
+      button.disabled = true;
+      try {
+        await api("/api/v1/dashboards", { method: "POST", body: createBody });
+        notify("Dashboard created.", "info");
+        closeDashboardViewer();
+        resetDashboardForm();
+        state.offsets.dashboards = 0;
+        await loadDashboardOptions();
+        await loadDashboards();
+      } catch (err) {
+        handleActionError(err);
+      } finally {
+        button.disabled = false;
+      }
+      return;
+    }
+
+    const original = state.dashboardOriginal;
+    if (!original || original.id !== id || typeof original.revision !== "number") {
+      notify("Reload this dashboard before saving so the current revision is known.", "error");
+      return;
+    }
+    if (slug !== original.slug && !slug) {
+      notify("A dashboard slug cannot be cleared once set. Enter a new 1-80 character [a-z0-9-] slug or restore the existing one.", "error");
+      return;
+    }
+    const currentGroups = selectedDashboardGroupIds();
+    const body = { expected_revision: original.revision };
+    let changed = false;
+    if (name !== original.name) {
+      body.name = name;
+      changed = true;
+    }
+    if (slug !== original.slug) {
+      body.slug = slug;
+      changed = true;
+    }
+    if (html !== original.html) {
+      body.html = html;
+      changed = true;
+    }
+    if (!sameStringSet(currentGroups, original.groupIds)) {
+      body.group_ids = currentGroups;
+      changed = true;
+    }
+    if (!changed) {
+      notify("No dashboard changes to save.", "info");
+      return;
+    }
+    body.acknowledge_data_disclosure = acknowledge;
     button.disabled = true;
     try {
-      if (id) {
-        await api("/api/v1/dashboards/" + encodeURIComponent(id), { method: "PATCH", body: body });
-        notify("Dashboard updated.", "info");
-      } else {
-        body.site_id = siteId;
-        await api("/api/v1/dashboards", { method: "POST", body: body });
-        notify("Dashboard created.", "info");
+      const updated = await api("/api/v1/dashboards/" + encodeURIComponent(id), { method: "PATCH", body: body });
+      let latest = updated;
+      try {
+        latest = await api("/api/v1/dashboards/" + encodeURIComponent(id));
+      } catch (readErr) {
+        if (readErr && readErr.status === 401) {
+          await handleActionError(readErr);
+          return;
+        }
       }
+      const revision = latest && typeof latest.revision === "number"
+        ? latest.revision
+        : (updated && typeof updated.revision === "number" ? updated.revision : "unknown");
+      notify("Dashboard updated. Revision " + revision + " read back from server.", "info");
       closeDashboardViewer();
       resetDashboardForm();
       state.offsets.dashboards = 0;
       await loadDashboardOptions();
       await loadDashboards();
     } catch (err) {
-      handleActionError(err);
+      if (err && err.status === 409) {
+        showDashboardConflict(err);
+      } else {
+        await handleActionError(err);
+      }
     } finally {
       button.disabled = false;
     }
@@ -838,6 +1079,9 @@
       const data = await api("/api/v1/sites?limit=" + PAGE_SIZE + "&offset=" + offset);
       if (!data || !Array.isArray(data.sites)) {
         throw new Error("Unexpected response from server.");
+      }
+      if (await reloadIfOffsetClamped("sites", data, data.sites, loadSites)) {
+        return;
       }
       renderSites(data);
     });
@@ -922,6 +1166,8 @@
   }
 
   async function loadDevices(siteId) {
+    const generation = state.deviceListGeneration + 1;
+    state.deviceListGeneration = generation;
     const title = byId("devices-title");
     if (title) {
       title.textContent = state.selectedSiteName ? "Devices in " + state.selectedSiteName : "Devices";
@@ -931,8 +1177,19 @@
     await runAction(async function () {
       const offset = state.offsets.devices;
       const data = await api("/api/v1/sites/" + encodeURIComponent(siteId) + "/devices?limit=" + PAGE_SIZE + "&offset=" + offset);
+      if (generation !== state.deviceListGeneration || state.selectedSiteId !== siteId) {
+        return;
+      }
       if (!data || !Array.isArray(data.devices)) {
         throw new Error("Unexpected response from server.");
+      }
+      if (await reloadIfOffsetClamped("devices", data, data.devices, function () {
+        return loadDevices(siteId);
+      })) {
+        return;
+      }
+      if (generation !== state.deviceListGeneration || state.selectedSiteId !== siteId) {
+        return;
       }
       renderDevices(siteId, data);
     });
@@ -1102,6 +1359,9 @@
       if (!data || !Array.isArray(data.users)) {
         throw new Error("Unexpected response from server.");
       }
+      if (await reloadIfOffsetClamped("users", data, data.users, loadUsers)) {
+        return;
+      }
       renderUsers(data);
     });
   }
@@ -1109,22 +1369,32 @@
   async function updateUser(user, patch, successMessage) {
     try {
       const updated = await api("/api/v1/users/" + encodeURIComponent(user.id), { method: "PATCH", body: patch });
-      notify(successMessage, "info");
+      let roleChanged = false;
       if (state.user && updated && updated.id === state.user.id) {
-        state.user = updated;
-        renderUserIdentity();
-        applyAdminVisibility();
-        if (!state.user.is_admin && (state.activeTab === "users" || state.activeTab === "tokens")) {
-          switchTab("dashboards");
+        let current = updated;
+        try {
+          current = await api("/api/v1/auth/me");
+        } catch (refreshErr) {
+          if (refreshErr && refreshErr.status === 401) {
+            enterLoginView("Your session has expired. Please sign in again.", "error");
+            return;
+          }
+          await handleActionError(refreshErr);
           return;
         }
+        const result = applySessionUser(current);
+        roleChanged = result.changed && !isAdmin();
+      }
+      notify(roleChanged ? successMessage + " Admin controls were hidden." : successMessage, "info");
+      if (roleChanged) {
+        return;
       }
       await loadUsers();
       if (state.selectedGroupId) {
         loadGroupMembers(state.selectedGroupId);
       }
     } catch (err) {
-      handleActionError(err);
+      await handleActionError(err);
     }
   }
 
@@ -1218,6 +1488,9 @@
       const data = await api("/api/v1/groups?limit=" + PAGE_SIZE + "&offset=" + offset);
       if (!data || !Array.isArray(data.groups)) {
         throw new Error("Unexpected response from server.");
+      }
+      if (await reloadIfOffsetClamped("groups", data, data.groups, loadGroups)) {
+        return;
       }
       renderGroups(data);
     });
@@ -1511,6 +1784,9 @@
       if (!data || !Array.isArray(data.tokens)) {
         throw new Error("Unexpected response from server.");
       }
+      if (await reloadIfOffsetClamped("tokens", data, data.tokens, loadTokens)) {
+        return;
+      }
       state.tokenUsers = users;
       const select = byId("token-user");
       const previous = select ? select.value : "";
@@ -1752,6 +2028,15 @@
       resetDashboardForm();
       loadDashboardOptions();
       clearNotification();
+    });
+    byId("dashboard-reload").addEventListener("click", function () {
+      const id = byId("dashboard-id").value;
+      if (!id) {
+        return;
+      }
+      runAction(function () {
+        return openDashboardEdit(id);
+      });
     });
     byId("site-form").addEventListener("submit", onSiteSubmit);
     byId("user-form").addEventListener("submit", onUserSubmit);

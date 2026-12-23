@@ -482,7 +482,7 @@ async fn privileged_mutations_reject_admin_demoted_while_paused_after_extractor(
         (
             Method::PATCH,
             format!("/api/v1/dashboards/{dashboard_id}"),
-            Some(json!({ "name": "stale-renamed-dashboard" })),
+            Some(json!({ "expected_revision": 1, "name": "stale-renamed-dashboard" })),
         ),
         (
             Method::DELETE,
