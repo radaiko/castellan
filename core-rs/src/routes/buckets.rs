@@ -465,24 +465,25 @@ pub async fn delete_bucket(
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub async fn put_bucket_role(
-    State(state): State<AppState>,
-    admin: AdminUser,
-    Path((bucket_id, user_id)): Path<(String, String)>,
-    Json(req): Json<RoleRequest>,
-) -> Result<Json<serde_json::Value>, AppError> {
-    let role = validate_role(&req.role)?;
+pub async fn put_bucket_role_authorized(
+    state: &AppState,
+    write_auth: &WriteAuth<'_>,
+    bucket_id: &str,
+    user_id: &str,
+    raw_role: &str,
+) -> Result<serde_json::Value, AppError> {
+    let role = validate_role(raw_role)?;
     let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
-    if let Err(err) = auth::authorize_admin_in_tx(&mut tx, &admin.0).await {
+    if let Err(err) = crate::dashboards::authorize_write_in_tx(&mut tx, Some(write_auth)).await {
         tx.rollback().await?;
         return Err(err);
     }
-    if bucket_brief(&mut tx, &bucket_id).await?.is_none() {
+    if bucket_brief(&mut tx, bucket_id).await?.is_none() {
         tx.rollback().await?;
         return Err(AppError::NotFound("bucket not found".to_string()));
     }
     let user_exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM users WHERE id = ?")
-        .bind(&user_id)
+        .bind(user_id)
         .fetch_optional(&mut *tx)
         .await?;
     if user_exists.is_none() {
@@ -493,24 +494,86 @@ pub async fn put_bucket_role(
         "INSERT INTO bucket_user_roles (bucket_id, user_id, role) VALUES (?, ?, ?) \
          ON CONFLICT(bucket_id, user_id) DO UPDATE SET role = excluded.role",
     )
-    .bind(&bucket_id)
-    .bind(&user_id)
+    .bind(bucket_id)
+    .bind(user_id)
     .bind(role)
     .execute(&mut *tx)
     .await?;
     let stored: String = sqlx::query_scalar(
         "SELECT role FROM bucket_user_roles WHERE bucket_id = ? AND user_id = ?",
     )
-    .bind(&bucket_id)
-    .bind(&user_id)
+    .bind(bucket_id)
+    .bind(user_id)
     .fetch_one(&mut *tx)
     .await?;
+    if stored != role {
+        tx.rollback().await?;
+        return Err(AppError::Internal(
+            "stored bucket role did not match the requested role".to_string(),
+        ));
+    }
     tx.commit().await?;
-    Ok(Json(serde_json::json!({
+    Ok(serde_json::json!({
         "bucket_id": bucket_id,
         "user_id": user_id,
         "role": stored,
-    })))
+    }))
+}
+
+pub async fn delete_bucket_role_authorized(
+    state: &AppState,
+    write_auth: &WriteAuth<'_>,
+    bucket_id: &str,
+    user_id: &str,
+) -> Result<serde_json::Value, AppError> {
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    if let Err(err) = crate::dashboards::authorize_write_in_tx(&mut tx, Some(write_auth)).await {
+        tx.rollback().await?;
+        return Err(err);
+    }
+    if bucket_brief(&mut tx, bucket_id).await?.is_none() {
+        tx.rollback().await?;
+        return Err(AppError::NotFound("bucket not found".to_string()));
+    }
+    let removed = sqlx::query("DELETE FROM bucket_user_roles WHERE bucket_id = ? AND user_id = ?")
+        .bind(bucket_id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    if removed.rows_affected() == 0 {
+        tx.rollback().await?;
+        return Err(AppError::NotFound("role assignment not found".to_string()));
+    }
+    let still_present: Option<i64> =
+        sqlx::query_scalar("SELECT 1 FROM bucket_user_roles WHERE bucket_id = ? AND user_id = ?")
+            .bind(bucket_id)
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if still_present.is_some() {
+        tx.rollback().await?;
+        return Err(AppError::Internal(
+            "bucket role assignment remained after delete".to_string(),
+        ));
+    }
+    tx.commit().await?;
+    Ok(serde_json::json!({
+        "bucket_id": bucket_id,
+        "user_id": user_id,
+        "removed": true,
+    }))
+}
+
+pub async fn put_bucket_role(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    Path((bucket_id, user_id)): Path<(String, String)>,
+    Json(req): Json<RoleRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let write_auth = WriteAuth::session(&admin.0);
+    let stored =
+        put_bucket_role_authorized(&state, &write_auth, &bucket_id, &user_id, &req.role).await?;
+    Ok(Json(stored))
 }
 
 pub async fn delete_bucket_role(
@@ -518,25 +581,8 @@ pub async fn delete_bucket_role(
     admin: AdminUser,
     Path((bucket_id, user_id)): Path<(String, String)>,
 ) -> Result<StatusCode, AppError> {
-    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
-    if let Err(err) = auth::authorize_admin_in_tx(&mut tx, &admin.0).await {
-        tx.rollback().await?;
-        return Err(err);
-    }
-    if bucket_brief(&mut tx, &bucket_id).await?.is_none() {
-        tx.rollback().await?;
-        return Err(AppError::NotFound("bucket not found".to_string()));
-    }
-    let removed = sqlx::query("DELETE FROM bucket_user_roles WHERE bucket_id = ? AND user_id = ?")
-        .bind(&bucket_id)
-        .bind(&user_id)
-        .execute(&mut *tx)
-        .await?;
-    if removed.rows_affected() == 0 {
-        tx.rollback().await?;
-        return Err(AppError::NotFound("role assignment not found".to_string()));
-    }
-    tx.commit().await?;
+    let write_auth = WriteAuth::session(&admin.0);
+    delete_bucket_role_authorized(&state, &write_auth, &bucket_id, &user_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -578,24 +624,25 @@ pub async fn put_device_bucket(
 
 /// Assign/update a group's role on a bucket (admin-only, live admin check
 /// inside the write transaction).
-pub async fn put_bucket_group_role(
-    State(state): State<AppState>,
-    admin: AdminUser,
-    Path((bucket_id, group_id)): Path<(String, String)>,
-    Json(req): Json<RoleRequest>,
-) -> Result<Json<serde_json::Value>, AppError> {
-    let role = validate_role(&req.role)?;
+pub async fn put_bucket_group_role_authorized(
+    state: &AppState,
+    write_auth: &WriteAuth<'_>,
+    bucket_id: &str,
+    group_id: &str,
+    raw_role: &str,
+) -> Result<serde_json::Value, AppError> {
+    let role = validate_role(raw_role)?;
     let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
-    if let Err(err) = auth::authorize_admin_in_tx(&mut tx, &admin.0).await {
+    if let Err(err) = crate::dashboards::authorize_write_in_tx(&mut tx, Some(write_auth)).await {
         tx.rollback().await?;
         return Err(err);
     }
-    if bucket_brief(&mut tx, &bucket_id).await?.is_none() {
+    if bucket_brief(&mut tx, bucket_id).await?.is_none() {
         tx.rollback().await?;
         return Err(AppError::NotFound("bucket not found".to_string()));
     }
     let group_exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM groups WHERE id = ?")
-        .bind(&group_id)
+        .bind(group_id)
         .fetch_optional(&mut *tx)
         .await?;
     if group_exists.is_none() {
@@ -606,16 +653,16 @@ pub async fn put_bucket_group_role(
         "INSERT INTO bucket_group_roles (bucket_id, group_id, role) VALUES (?, ?, ?) \
          ON CONFLICT(bucket_id, group_id) DO UPDATE SET role = excluded.role",
     )
-    .bind(&bucket_id)
-    .bind(&group_id)
+    .bind(bucket_id)
+    .bind(group_id)
     .bind(role)
     .execute(&mut *tx)
     .await?;
     let stored: String = sqlx::query_scalar(
         "SELECT role FROM bucket_group_roles WHERE bucket_id = ? AND group_id = ?",
     )
-    .bind(&bucket_id)
-    .bind(&group_id)
+    .bind(bucket_id)
+    .bind(group_id)
     .fetch_one(&mut *tx)
     .await?;
     if stored != role {
@@ -625,29 +672,30 @@ pub async fn put_bucket_group_role(
         ));
     }
     tx.commit().await?;
-    Ok(Json(serde_json::json!({
+    Ok(serde_json::json!({
         "bucket_id": bucket_id,
         "group_id": group_id,
         "role": stored,
-    })))
+    }))
 }
 
-pub async fn delete_bucket_group_role(
-    State(state): State<AppState>,
-    admin: AdminUser,
-    Path((bucket_id, group_id)): Path<(String, String)>,
-) -> Result<StatusCode, AppError> {
+pub async fn delete_bucket_group_role_authorized(
+    state: &AppState,
+    write_auth: &WriteAuth<'_>,
+    bucket_id: &str,
+    group_id: &str,
+) -> Result<serde_json::Value, AppError> {
     let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
-    if let Err(err) = auth::authorize_admin_in_tx(&mut tx, &admin.0).await {
+    if let Err(err) = crate::dashboards::authorize_write_in_tx(&mut tx, Some(write_auth)).await {
         tx.rollback().await?;
         return Err(err);
     }
-    if bucket_brief(&mut tx, &bucket_id).await?.is_none() {
+    if bucket_brief(&mut tx, bucket_id).await?.is_none() {
         tx.rollback().await?;
         return Err(AppError::NotFound("bucket not found".to_string()));
     }
     let group_exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM groups WHERE id = ?")
-        .bind(&group_id)
+        .bind(group_id)
         .fetch_optional(&mut *tx)
         .await?;
     if group_exists.is_none() {
@@ -656,8 +704,8 @@ pub async fn delete_bucket_group_role(
     }
     let removed =
         sqlx::query("DELETE FROM bucket_group_roles WHERE bucket_id = ? AND group_id = ?")
-            .bind(&bucket_id)
-            .bind(&group_id)
+            .bind(bucket_id)
+            .bind(group_id)
             .execute(&mut *tx)
             .await?;
     if removed.rows_affected() == 0 {
@@ -666,7 +714,46 @@ pub async fn delete_bucket_group_role(
             "group role assignment not found".to_string(),
         ));
     }
+    let still_present: Option<i64> =
+        sqlx::query_scalar("SELECT 1 FROM bucket_group_roles WHERE bucket_id = ? AND group_id = ?")
+            .bind(bucket_id)
+            .bind(group_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if still_present.is_some() {
+        tx.rollback().await?;
+        return Err(AppError::Internal(
+            "bucket group role assignment remained after delete".to_string(),
+        ));
+    }
     tx.commit().await?;
+    Ok(serde_json::json!({
+        "bucket_id": bucket_id,
+        "group_id": group_id,
+        "removed": true,
+    }))
+}
+
+pub async fn put_bucket_group_role(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    Path((bucket_id, group_id)): Path<(String, String)>,
+    Json(req): Json<RoleRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let write_auth = WriteAuth::session(&admin.0);
+    let stored =
+        put_bucket_group_role_authorized(&state, &write_auth, &bucket_id, &group_id, &req.role)
+            .await?;
+    Ok(Json(stored))
+}
+
+pub async fn delete_bucket_group_role(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    Path((bucket_id, group_id)): Path<(String, String)>,
+) -> Result<StatusCode, AppError> {
+    let write_auth = WriteAuth::session(&admin.0);
+    delete_bucket_group_role_authorized(&state, &write_auth, &bucket_id, &group_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
