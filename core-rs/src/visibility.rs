@@ -1,11 +1,13 @@
 //! Visibility rules and shared read helpers for site inventory.
 //!
 //! Fail closed: admins see everything. A non-admin user sees a device only
-//! when they hold a direct viewer/interacter role on that device's bucket and
-//! the device is currently present (not marked absent). Bucket roles never
-//! inherit from ancestor buckets. Entities without a device_id are admin-only.
-//! Sites are visible only when they contain at least one visible present device.
-//! Source-available, All Rights Reserved (see LICENSE).
+//! when they hold an effective viewer/interacter role on that device's bucket
+//! (the highest of any direct bucket_user_roles row and any bucket_group_roles
+//! row for a group they belong to) and the device is currently present (not
+//! marked absent). Bucket roles never inherit from ancestor buckets. Entities
+//! without a device_id are admin-only. Sites are visible only when they contain
+//! at least one visible present device. Source-available, All Rights Reserved
+//! (see LICENSE).
 
 use std::collections::HashSet;
 
@@ -27,9 +29,11 @@ pub enum AccessLevel {
     Control,
 }
 
-/// Effective direct access to one present device. `None` means the device does
-/// not exist (or is absent); `Some(Hidden)` means it exists but this user has
-/// no role on its bucket. Admins control everything.
+/// Effective access to one present device: the highest of the user's direct
+/// bucket role and roles granted by any group the user belongs to
+/// (`interacter` > `viewer` > none). `None` means the device does not exist
+/// (or is absent); `Some(Hidden)` means it exists but this user has no role on
+/// its bucket. Admins control everything.
 pub async fn device_access(
     conn: &mut SqliteConnection,
     user: &UserView,
@@ -37,11 +41,25 @@ pub async fn device_access(
     device_id: &str,
 ) -> Result<Option<AccessLevel>, AppError> {
     let row = sqlx::query(
-        "SELECT d.absent AS absent, bur.role AS role \
-         FROM devices d LEFT JOIN bucket_user_roles bur \
-           ON bur.bucket_id = d.bucket_id AND bur.user_id = ? \
-         WHERE d.site_id = ? AND d.device_id = ?",
+        "SELECT d.absent AS absent, CASE \
+           WHEN EXISTS (SELECT 1 FROM bucket_user_roles bur \
+                        WHERE bur.bucket_id = d.bucket_id AND bur.user_id = ? AND bur.role = 'interacter') \
+             OR EXISTS (SELECT 1 FROM bucket_group_roles bgr \
+                        JOIN group_members gm ON gm.group_id = bgr.group_id \
+                        WHERE bgr.bucket_id = d.bucket_id AND gm.user_id = ? AND bgr.role = 'interacter') \
+           THEN 'interacter' \
+           WHEN EXISTS (SELECT 1 FROM bucket_user_roles bur \
+                        WHERE bur.bucket_id = d.bucket_id AND bur.user_id = ?) \
+             OR EXISTS (SELECT 1 FROM bucket_group_roles bgr \
+                        JOIN group_members gm ON gm.group_id = bgr.group_id \
+                        WHERE bgr.bucket_id = d.bucket_id AND gm.user_id = ?) \
+           THEN 'viewer' \
+           ELSE NULL END AS role \
+         FROM devices d WHERE d.site_id = ? AND d.device_id = ?",
     )
+    .bind(&user.id)
+    .bind(&user.id)
+    .bind(&user.id)
     .bind(&user.id)
     .bind(site_id)
     .bind(device_id)
@@ -276,10 +294,16 @@ async fn site_visible_in(
     }
     let granted: Option<i64> = sqlx::query_scalar(
         "SELECT 1 FROM devices d \
-         JOIN bucket_user_roles bur ON bur.bucket_id = d.bucket_id \
-         WHERE d.site_id = ? AND d.absent = 0 AND bur.user_id = ? LIMIT 1",
+         WHERE d.site_id = ? AND d.absent = 0 AND ( \
+           EXISTS (SELECT 1 FROM bucket_user_roles bur \
+                   WHERE bur.bucket_id = d.bucket_id AND bur.user_id = ?) \
+           OR EXISTS (SELECT 1 FROM bucket_group_roles bgr \
+                      JOIN group_members gm ON gm.group_id = bgr.group_id \
+                      WHERE bgr.bucket_id = d.bucket_id AND gm.user_id = ?)) \
+         LIMIT 1",
     )
     .bind(site_id)
+    .bind(&user.id)
     .bind(&user.id)
     .fetch_optional(&mut *conn)
     .await?;
@@ -307,13 +331,18 @@ pub async fn list_visible_sites_page(
     let admin = user.is_admin as i64;
     let visible = "? = 1 OR EXISTS ( \
         SELECT 1 FROM devices d \
-        JOIN bucket_user_roles bur ON bur.bucket_id = d.bucket_id \
-        WHERE d.site_id = s.id AND d.absent = 0 AND bur.user_id = ?)";
+        WHERE d.site_id = s.id AND d.absent = 0 AND ( \
+          EXISTS (SELECT 1 FROM bucket_user_roles bur \
+                  WHERE bur.bucket_id = d.bucket_id AND bur.user_id = ?) \
+          OR EXISTS (SELECT 1 FROM bucket_group_roles bgr \
+                     JOIN group_members gm ON gm.group_id = bgr.group_id \
+                     WHERE bgr.bucket_id = d.bucket_id AND gm.user_id = ?)))";
     let mut tx = state.pool.begin().await?;
     let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT COUNT(*) FROM sites s WHERE {visible}"
     )))
     .bind(admin)
+    .bind(&user.id)
     .bind(&user.id)
     .fetch_one(&mut *tx)
     .await?;
@@ -322,6 +351,7 @@ pub async fn list_visible_sites_page(
          WHERE {visible} ORDER BY s.created_at, s.name LIMIT ? OFFSET ?"
     )))
     .bind(admin)
+    .bind(&user.id)
     .bind(&user.id)
     .bind(limit)
     .bind(offset)
@@ -347,11 +377,16 @@ pub async fn get_visible_site(
         "SELECT {SITE_COLUMNS} FROM sites s LEFT JOIN site_status st ON st.site_id = s.id \
          WHERE s.id = ? AND (? = 1 OR EXISTS ( \
            SELECT 1 FROM devices d \
-           JOIN bucket_user_roles bur ON bur.bucket_id = d.bucket_id \
-           WHERE d.site_id = s.id AND d.absent = 0 AND bur.user_id = ?))"
+           WHERE d.site_id = s.id AND d.absent = 0 AND ( \
+             EXISTS (SELECT 1 FROM bucket_user_roles bur \
+                     WHERE bur.bucket_id = d.bucket_id AND bur.user_id = ?) \
+             OR EXISTS (SELECT 1 FROM bucket_group_roles bgr \
+                        JOIN group_members gm ON gm.group_id = bgr.group_id \
+                        WHERE bgr.bucket_id = d.bucket_id AND gm.user_id = ?))))"
     )))
     .bind(site_id)
     .bind(admin)
+    .bind(&user.id)
     .bind(&user.id)
     .fetch_optional(&state.pool)
     .await?;
@@ -371,6 +406,8 @@ fn push_device_scope(
     qb.push(" AND d.absent = 0 AND (")
         .push_bind(user.is_admin as i64)
         .push(" = 1 OR EXISTS (SELECT 1 FROM bucket_user_roles bur WHERE bur.bucket_id = d.bucket_id AND bur.user_id = ")
+        .push_bind(user.id.as_str())
+        .push(") OR EXISTS (SELECT 1 FROM bucket_group_roles bgr JOIN group_members gm ON gm.group_id = bgr.group_id WHERE bgr.bucket_id = d.bucket_id AND gm.user_id = ")
         .push_bind(user.id.as_str())
         .push("))");
     if let Some(q) = filters.q.as_deref() {
@@ -480,9 +517,13 @@ pub async fn list_visible_entities(
     let admin = user.is_admin as i64;
     let visible_clause = "? = 1 OR (entities.device_id IS NOT NULL AND EXISTS ( \
         SELECT 1 FROM devices d \
-        JOIN bucket_user_roles bur ON bur.bucket_id = d.bucket_id \
         WHERE d.site_id = entities.site_id AND d.device_id = entities.device_id \
-          AND d.absent = 0 AND bur.user_id = ?))";
+          AND d.absent = 0 AND ( \
+            EXISTS (SELECT 1 FROM bucket_user_roles bur \
+                    WHERE bur.bucket_id = d.bucket_id AND bur.user_id = ?) \
+            OR EXISTS (SELECT 1 FROM bucket_group_roles bgr \
+                       JOIN group_members gm ON gm.group_id = bgr.group_id \
+                       WHERE bgr.bucket_id = d.bucket_id AND gm.user_id = ?))))";
     let filter_clause = "AND (? IS NULL OR domain = ?) \
         AND (? IS NULL OR area_id = ?) \
         AND (? IS NULL OR instr(lower(entity_id), ?) > 0 \
@@ -497,6 +538,7 @@ pub async fn list_visible_entities(
     let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(count_sql))
         .bind(site_id)
         .bind(admin)
+        .bind(&user.id)
         .bind(&user.id)
         .bind(filters.domain.as_deref())
         .bind(filters.domain.as_deref())
@@ -517,6 +559,7 @@ pub async fn list_visible_entities(
     let rows = sqlx::query(sqlx::AssertSqlSafe(rows_sql))
         .bind(site_id)
         .bind(admin)
+        .bind(&user.id)
         .bind(&user.id)
         .bind(filters.domain.as_deref())
         .bind(filters.domain.as_deref())
@@ -576,14 +619,19 @@ pub async fn list_visible_areas_page(
     let admin = user.is_admin as i64;
     let area_visible = "? = 1 OR EXISTS ( \
         SELECT 1 FROM devices d \
-        JOIN bucket_user_roles bur ON bur.bucket_id = d.bucket_id \
         WHERE d.site_id = a.site_id AND d.area_id = a.area_id \
-          AND d.area_id IS NOT NULL AND d.absent = 0 AND bur.user_id = ?)";
+          AND d.area_id IS NOT NULL AND d.absent = 0 AND ( \
+            EXISTS (SELECT 1 FROM bucket_user_roles bur \
+                    WHERE bur.bucket_id = d.bucket_id AND bur.user_id = ?) \
+            OR EXISTS (SELECT 1 FROM bucket_group_roles bgr \
+                       JOIN group_members gm ON gm.group_id = bgr.group_id \
+                       WHERE bgr.bucket_id = d.bucket_id AND gm.user_id = ?)))";
     let total_areas: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT COUNT(*) FROM areas a WHERE a.site_id = ? AND ({area_visible})"
     )))
     .bind(site_id)
     .bind(admin)
+    .bind(&user.id)
     .bind(&user.id)
     .fetch_one(&mut *tx)
     .await?;
@@ -594,6 +642,7 @@ pub async fn list_visible_areas_page(
     )))
     .bind(site_id)
     .bind(admin)
+    .bind(&user.id)
     .bind(&user.id)
     .bind(area_limit)
     .bind(area_offset)
@@ -614,14 +663,19 @@ pub async fn list_visible_areas_page(
     let floor_visible = "? = 1 OR EXISTS ( \
         SELECT 1 FROM areas a \
         JOIN devices d ON d.site_id = a.site_id AND d.area_id = a.area_id \
-        JOIN bucket_user_roles bur ON bur.bucket_id = d.bucket_id \
         WHERE a.site_id = f.site_id AND a.floor_id = f.floor_id \
-          AND d.absent = 0 AND bur.user_id = ?)";
+          AND d.absent = 0 AND ( \
+            EXISTS (SELECT 1 FROM bucket_user_roles bur \
+                    WHERE bur.bucket_id = d.bucket_id AND bur.user_id = ?) \
+            OR EXISTS (SELECT 1 FROM bucket_group_roles bgr \
+                       JOIN group_members gm ON gm.group_id = bgr.group_id \
+                       WHERE bgr.bucket_id = d.bucket_id AND gm.user_id = ?)))";
     let total_floors: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT COUNT(*) FROM floors f WHERE f.site_id = ? AND ({floor_visible})"
     )))
     .bind(site_id)
     .bind(admin)
+    .bind(&user.id)
     .bind(&user.id)
     .fetch_one(&mut *tx)
     .await?;
@@ -631,6 +685,7 @@ pub async fn list_visible_areas_page(
     )))
     .bind(site_id)
     .bind(admin)
+    .bind(&user.id)
     .bind(&user.id)
     .bind(floor_limit)
     .bind(floor_offset)

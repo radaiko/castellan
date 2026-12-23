@@ -15,7 +15,12 @@ use crate::models::{UserView, USER_COLUMNS_ALIASED};
 
 pub const SCOPE_READ_INVENTORY: &str = "read:inventory";
 pub const SCOPE_WRITE_DASHBOARDS: &str = "write:dashboards";
-pub const ALLOWED_SCOPES: [&str; 2] = [SCOPE_READ_INVENTORY, SCOPE_WRITE_DASHBOARDS];
+pub const SCOPE_WRITE_BUCKETS: &str = "write:buckets";
+pub const ALLOWED_SCOPES: [&str; 3] = [
+    SCOPE_READ_INVENTORY,
+    SCOPE_WRITE_DASHBOARDS,
+    SCOPE_WRITE_BUCKETS,
+];
 
 pub fn generate_api_token() -> String {
     format!("cst_{}", auth::generate_session_token())

@@ -256,9 +256,21 @@ async fn populated_pre_0006_upgrade_assigns_every_device_to_unassigned_and_drops
             (5, 1),
             (6, 1),
             (7, 1),
-            (8, 1)
+            (8, 1),
+            (9, 1)
         ],
         "upgrade must preserve migration history and apply remaining migrations exactly once"
+    );
+    let bucket_group_roles_table: Option<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'bucket_group_roles'",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        bucket_group_roles_table.as_deref(),
+        Some("bucket_group_roles"),
+        "migration 0009 must create bucket_group_roles on upgrade"
     );
 
     // Exactly the system Unassigned bucket exists, and every device (present,
@@ -692,4 +704,313 @@ async fn effective_access_helper_is_hidden_view_control_without_inheritance() {
             .unwrap(),
         None
     );
+}
+
+#[tokio::test]
+async fn bucket_group_roles_upgrade_from_0008_preserves_direct_roles_and_dashboards() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("upgrade-0009.db");
+    let now = PRE_UPGRADE_TIMESTAMP;
+    {
+        let pool = db::connect(&path).await.unwrap();
+        // Rewind the database to the pre-0009 shape while keeping earlier data.
+        sqlx::query("DROP TABLE bucket_group_roles")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 9")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, is_admin, created_at, updated_at) \
+             VALUES ('u-alice', 'alice', 'not-a-hash', 0, ?, ?)",
+        )
+        .bind(now)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO buckets (id, name, parent_id, is_system, created_at, updated_at) \
+             VALUES ('b-child', 'Child', NULL, 0, ?, ?)",
+        )
+        .bind(now)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO bucket_user_roles (bucket_id, user_id, role) \
+             VALUES ('b-child', 'u-alice', 'interacter')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO groups (id, name, description, created_at, updated_at) \
+             VALUES ('g-one', 'One', 'first', ?, ?)",
+        )
+        .bind(now)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO dashboards (id, name, slug, html, created_by_user_id, created_at, \
+             updated_at, revision, is_public, legacy_site_id, legacy_scoped) \
+             VALUES ('d1', 'Shared', 'shared', '<h1>Shared</h1>', 'u-alice', ?, ?, 1, 0, NULL, 0)",
+        )
+        .bind(now)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO dashboard_group_access (dashboard_id, group_id) VALUES ('d1', 'g-one')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let pool = db::connect(&path).await.unwrap();
+    let migrated: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 9 AND success = 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(migrated, 1);
+    let role: String = sqlx::query_scalar(
+        "SELECT role FROM bucket_user_roles WHERE bucket_id = 'b-child' AND user_id = 'u-alice'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(role, "interacter");
+    let dashboard: (String, String, i64, i64) = sqlx::query_as(
+        "SELECT name, html, is_public, legacy_scoped FROM dashboards WHERE id = 'd1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        dashboard,
+        ("Shared".to_string(), "<h1>Shared</h1>".to_string(), 0, 0)
+    );
+    let dashboard_grant: String =
+        sqlx::query_scalar("SELECT group_id FROM dashboard_group_access WHERE dashboard_id = 'd1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(dashboard_grant, "g-one");
+    let group_roles: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM bucket_group_roles")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(group_roles, 0, "upgrade must not invent group grants");
+}
+
+#[tokio::test]
+async fn bucket_group_roles_migration_preserves_direct_roles_and_cascades() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = db::connect(&dir.path().join("group-roles.db"))
+        .await
+        .unwrap();
+    let now = PRE_UPGRADE_TIMESTAMP;
+    sqlx::query(
+        "INSERT INTO users (id, username, password_hash, is_admin, created_at, updated_at) \
+         VALUES ('u-alice', 'alice', 'not-a-hash', 0, ?, ?)",
+    )
+    .bind(now)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO sites (id, name, url, token_env, created_at, updated_at) \
+         VALUES ('s1', 'Home', 'http://127.0.0.1:1', 'TOKEN_ENV', ?, ?)",
+    )
+    .bind(now)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO buckets (id, name, parent_id, is_system, created_at, updated_at) \
+         VALUES ('b-child', 'Child', NULL, 0, ?, ?), ('b-empty', 'Empty', NULL, 0, ?, ?)",
+    )
+    .bind(now)
+    .bind(now)
+    .bind(now)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO devices (site_id, device_id, name, bucket_id) \
+         VALUES ('s1', 'dev1', 'Camera', 'b-child')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO groups (id, name, description, created_at, updated_at) \
+         VALUES ('g-one', 'One', 'first', ?, ?), ('g-two', 'Two', 'second', ?, ?)",
+    )
+    .bind(now)
+    .bind(now)
+    .bind(now)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Migration 0009 table exists with cascading foreign keys to buckets/groups.
+    let mut conn = pool.acquire().await.unwrap();
+    let fks = sqlx::query("PRAGMA foreign_key_list(bucket_group_roles)")
+        .fetch_all(&mut *conn)
+        .await
+        .unwrap();
+    let mut cascades = Vec::new();
+    for row in fks {
+        use sqlx::Row;
+        cascades.push((
+            row.try_get::<String, _>("table").unwrap(),
+            row.try_get::<String, _>("from").unwrap(),
+            row.try_get::<String, _>("on_delete").unwrap(),
+        ));
+    }
+    cascades.sort();
+    assert_eq!(
+        cascades,
+        vec![
+            (
+                "buckets".to_string(),
+                "bucket_id".to_string(),
+                "CASCADE".to_string()
+            ),
+            (
+                "groups".to_string(),
+                "group_id".to_string(),
+                "CASCADE".to_string()
+            ),
+        ]
+    );
+
+    let alice = user("u-alice", false);
+    // No membership -> group role does not apply.
+    sqlx::query(
+        "INSERT INTO bucket_group_roles (bucket_id, group_id, role) \
+         VALUES ('b-child', 'g-one', 'interacter')",
+    )
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        device_access(&mut conn, &alice, "s1", "dev1")
+            .await
+            .unwrap(),
+        Some(AccessLevel::Hidden)
+    );
+    // Membership grants the group role immediately.
+    sqlx::query(
+        "INSERT INTO group_members (group_id, user_id, added_at) VALUES ('g-one', 'u-alice', ?)",
+    )
+    .bind(now)
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        device_access(&mut conn, &alice, "s1", "dev1")
+            .await
+            .unwrap(),
+        Some(AccessLevel::Control)
+    );
+    // Direct viewer + group interacter -> Control (max wins).
+    sqlx::query("INSERT INTO bucket_user_roles (bucket_id, user_id, role) VALUES ('b-child', 'u-alice', 'viewer')")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    assert_eq!(
+        device_access(&mut conn, &alice, "s1", "dev1")
+            .await
+            .unwrap(),
+        Some(AccessLevel::Control)
+    );
+    // Direct interacter + group viewer -> Control.
+    sqlx::query("UPDATE bucket_user_roles SET role = 'interacter' WHERE bucket_id = 'b-child' AND user_id = 'u-alice'")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE bucket_group_roles SET role = 'viewer' WHERE bucket_id = 'b-child' AND group_id = 'g-one'")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    assert_eq!(
+        device_access(&mut conn, &alice, "s1", "dev1")
+            .await
+            .unwrap(),
+        Some(AccessLevel::Control)
+    );
+    // Direct viewer + group viewer -> View; membership removal -> View then Hidden.
+    sqlx::query("UPDATE bucket_user_roles SET role = 'viewer' WHERE bucket_id = 'b-child' AND user_id = 'u-alice'")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM group_members WHERE group_id = 'g-one' AND user_id = 'u-alice'")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    assert_eq!(
+        device_access(&mut conn, &alice, "s1", "dev1")
+            .await
+            .unwrap(),
+        Some(AccessLevel::View)
+    );
+    sqlx::query(
+        "DELETE FROM bucket_user_roles WHERE bucket_id = 'b-child' AND user_id = 'u-alice'",
+    )
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        device_access(&mut conn, &alice, "s1", "dev1")
+            .await
+            .unwrap(),
+        Some(AccessLevel::Hidden)
+    );
+
+    // Group deletion cascades its bucket role rows.
+    sqlx::query("INSERT INTO bucket_group_roles (bucket_id, group_id, role) VALUES ('b-child', 'g-two', 'viewer')")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM groups WHERE id = 'g-two'")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM bucket_group_roles WHERE bucket_id = 'b-child'")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+    assert_eq!(remaining, 1, "only the surviving group role remains");
+
+    // Bucket deletion cascades its group role rows.
+    sqlx::query("INSERT INTO bucket_group_roles (bucket_id, group_id, role) VALUES ('b-empty', 'g-one', 'viewer')")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM buckets WHERE id = 'b-empty'")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM bucket_group_roles WHERE bucket_id = 'b-empty'")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+    assert_eq!(remaining, 0);
 }

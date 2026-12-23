@@ -153,6 +153,69 @@ def test_bucket_creation_and_ui_managed_token(tmp_path: pathlib.Path):
             assert "Kitchen & Pantry" in headings
             assert "Kitchen" not in headings, headings
 
+            # --- bucket group roles through the UI with read-back ---
+            group = page.evaluate(
+                """async () => {
+                    const response = await fetch('/api/v1/groups', {
+                        method: 'POST',
+                        headers: {'content-type': 'application/json'},
+                        body: JSON.stringify({name: 'Family Group', description: 'family group'})
+                    });
+                    if (!response.ok) throw new Error('group create failed ' + response.status);
+                    return response.json();
+                }"""
+            )
+            page.reload()
+            page.wait_for_selector("#app-shell:not([hidden])", timeout=5000)
+            page.click('.side-nav-item[data-page="settings"]')
+            page.click("#tab-buckets")
+            card = page.locator("#buckets-list li", has_text="Kitchen & Pantry")
+            card.wait_for(timeout=5000)
+            group_select = card.locator('select[id^="bucket-group-role-group-"]')
+            group_select.wait_for(timeout=5000)
+            group_select.select_option(label="Family Group")
+            card.locator('select[id^="bucket-group-role-role-"]').select_option("interacter")
+            card.locator("button", has_text="Save group role").click()
+            page.locator(".toast", has_text="Group role saved and verified by read-back").wait_for(timeout=5000)
+            card = page.locator("#buckets-list li", has_text="Kitchen & Pantry")
+            card.wait_for(timeout=5000)
+            assert "Family Group (interacter)" in card.inner_text(), card.inner_text()
+            saved_buckets = page.evaluate(
+                """async () => (await fetch('/api/v1/buckets')).json()"""
+            )
+            kitchen_saved = next(b for b in saved_buckets["buckets"] if b["name"] == "Kitchen & Pantry")
+            assert any(
+                r["group_id"] == group["id"] and r["role"] == "interacter" and r["name"] == "Family Group"
+                for r in kitchen_saved["group_roles"]
+            ), kitchen_saved
+            card.locator('button[aria-label^="Remove group role"]').click()
+            page.locator(".toast", has_text="Group role removed and verified by read-back").wait_for(timeout=5000)
+            card = page.locator("#buckets-list li", has_text="Kitchen & Pantry")
+            assert "Family Group (interacter)" not in card.inner_text(), card.inner_text()
+            removed_buckets = page.evaluate(
+                """async () => (await fetch('/api/v1/buckets')).json()"""
+            )
+            kitchen_removed = next(b for b in removed_buckets["buckets"] if b["name"] == "Kitchen & Pantry")
+            assert kitchen_removed["group_roles"] == [], kitchen_removed
+            assert not page_errors, f"unexpected page errors: {page_errors}"
+
+            # --- API token scope UI including write:buckets ---
+            page.click("#tab-tokens")
+            page.wait_for_selector("#section-tokens:not([hidden])", timeout=5000)
+            page.click("#token-toggle")
+            page.wait_for_selector("#token-form-body:not([hidden])", timeout=5000)
+            owner_option = page.locator("#token-user option", has_text=ADMIN_USER)
+            owner_option.first.wait_for(state="attached", timeout=5000)
+            page.select_option("#token-user", value=owner_option.first.get_attribute("value"))
+            page.fill("#token-name", "browser mcp buckets")
+            page.check("#scope-read")
+            page.check("#scope-write-buckets")
+            page.click("#token-submit")
+            page.wait_for_selector("#token-reveal:not([hidden])", timeout=5000)
+            assert page.locator("#new-token-field").input_value().startswith("cst_")
+            page.locator("#tokens-list", has_text="write:buckets").wait_for(timeout=5000)
+            assert not page_errors, f"unexpected page errors: {page_errors}"
+
             # --- site creation with a UI-managed HA token ---
             page.click("#tab-sites")
             page.wait_for_selector("#section-sites:not([hidden])", timeout=5000)
@@ -212,6 +275,14 @@ def test_bucket_creation_and_ui_managed_token(tmp_path: pathlib.Path):
             assert site_rows[0]["token_env"] is None
             for secret in (token, replaced_token):
                 assert secret not in sites.text
+            groups = client.get("/api/v1/groups")
+            assert groups.status_code == 200, groups.text
+            assert any(g["name"] == "Family Group" for g in groups.json()["groups"]), groups.json()
+            tokens = client.get("/api/v1/api-tokens")
+            assert tokens.status_code == 200, tokens.text
+            created_tokens = [t for t in tokens.json()["tokens"] if t["name"] == "browser mcp buckets"]
+            assert len(created_tokens) == 1, tokens.json()
+            assert set(created_tokens[0]["scopes"]) == {"read:inventory", "write:buckets"}
         log_text = log_path.read_text(errors="replace")
         for secret in (token, replaced_token):
             assert secret not in log_text, "HA token must never be logged"

@@ -147,10 +147,12 @@ inventory remains available if a later sync fails.
 
 ## 4. Users, groups and device visibility
 
-Device visibility is **bucket-based**. Groups are used for dashboard sharing;
-they do not grant device access. Admin users manage everything and can see and
-control all present devices; regular users see only present devices in buckets
-where they have a direct role.
+Device visibility is **bucket-based**. Groups can be used for dashboard sharing
+and also for bucket permissions: admins can grant a whole group a bucket role,
+and every member receives that role. Admin users manage everything and can see
+and control all present devices; regular users see only present devices in
+buckets where they have an effective role (direct user role or a role granted
+to a group they belong to).
 
 1. **Settings → Users & Groups** (admin-only): create a user, set a password
    (10-256 characters), and optionally mark the user as an administrator.
@@ -161,15 +163,21 @@ where they have a direct role.
 2. **Settings → Buckets** (admin-only): create buckets and optionally nest them
    under a parent (up to 8 levels). The built-in system **Unassigned** bucket
    always exists and cannot be renamed, reparented or deleted.
-3. Give each user an explicit role on the relevant bucket:
+3. Give users and/or groups an explicit role on the relevant bucket (the
+   **Buckets** tab has separate controls for user roles and group roles):
    - **viewer** — can see bucket devices and read live dashboard values;
    - **interacter** — can also control them through allowlisted dashboard
      actions.
-   Roles never inherit from parent buckets: a role on a parent bucket does not
-   grant access to devices in child buckets. A user with no role on a device's
-   bucket cannot see it. A role on **Unassigned** exposes every present device
-   currently in that bucket, potentially across all sites — assign it
-   deliberately.
+   A non-admin user's effective role is the highest of their direct user role
+   and any group role for groups they belong to: `interacter` > `viewer` >
+   none. There is no deny role, and multiple groups combine by taking the
+   highest role. Roles never inherit from parent buckets: a role on a parent
+   bucket does not grant access to devices in child buckets. A user with no
+   effective role on a device's bucket cannot see it. A role on **Unassigned**
+   exposes every present device currently in that bucket, potentially across
+   all sites — assign it deliberately. Adding/removing a group member, adding,
+   downgrading or removing a group role, or deleting a group takes effect
+   immediately on the next request and dashboard action; no re-login is needed.
 4. In **Sites & Devices**, select a site, choose **View devices**, then use
    **Change bucket** to move a device to the appropriate bucket. New devices
    start in **Unassigned**; each device belongs to exactly one bucket. Absent
@@ -185,10 +193,10 @@ where they have a direct role.
    requires a dashboard-disclosure acknowledgement because dashboard HTML can
    contain copied data.
 
-Regular users see only devices with a direct bucket role and their related
-site/area metadata; bucket roles and role removal take effect immediately, and
-admin endpoints remain hidden and server-enforced. Entities without a device
-are admin-only.
+Regular users see only devices for which they hold an effective direct-or-group
+bucket role and their related site/area metadata; bucket roles, group roles and
+membership changes take effect immediately, and admin endpoints remain hidden
+and server-enforced. Entities without a device are admin-only.
 
 ### Upgrading an existing database to buckets
 
@@ -205,6 +213,16 @@ Back up the Castellan database (and any `-wal`/`-shm` sidecars while stopped)
 before upgrading; the migration is one-way unless you restore that backup. After
 starting the upgraded service, create buckets, assign devices from
 **Unassigned**, grant `viewer`/`interacter` roles, and verify each user's view.
+
+Migration 0009 adds optional group bucket roles. It creates
+`bucket_group_roles` and preserves existing databases, sessions, dashboards,
+direct bucket roles and device assignments unchanged. No group bucket grants are
+created automatically, so existing visibility is unchanged until an admin
+assigns a group role in **Settings → Buckets** (or via the group-role API).
+Group deletion and bucket deletion cascade their group-role rows; removing a
+user from a group immediately removes that group's bucket grants for them.
+Back up the Castellan database (and any `-wal`/`-shm` sidecars while stopped)
+before applying this migration; it is one-way unless you restore that backup.
 
 Migration 0008 also makes dashboards global across sites. Existing dashboards
 keep their HTML, slug, revision and group grants; they are **not** made
@@ -251,7 +269,8 @@ but **static HTML in the dashboard is not filtered by device permissions**.
   see through a present-device bucket role (admins can see all bound entities;
   entities without a device stay read-only even for admins). Hidden or absent
   entities are omitted, and action controls are enabled only for admins or users
-  with a direct `interacter` role on that entity's bucket.
+  with an effective direct-or-group `interacter` role on that entity's bucket
+  (group roles apply to every member and changes take effect immediately).
 - An allowed action is re-checked by the server, sent to Home Assistant on the
   resolved site, and its state is read back and shown. The dashboard frame
   updates live values in place about every 10 seconds while open. These actions
@@ -286,8 +305,10 @@ under **Settings → API Tokens** (admin-only for creation and revocation).
 
 1. Choose **New token**.
 2. Pick the owning user (an admin owner is required for
-   `write:dashboards`) and scopes: `read:inventory` for reading site/device
-   data, and `write:dashboards` for dashboard write tools.
+   `write:dashboards` and `write:buckets`) and scopes: `read:inventory` for
+   reading site/device data (including MCP `list_buckets` for an admin owner),
+   `write:dashboards` for dashboard write tools, and `write:buckets` for MCP
+   bucket tools (`create_bucket`, `update_bucket`, `set_device_bucket`).
 3. Copy the plaintext token immediately. It is shown exactly once and is never
    stored in the browser or server in plaintext.
 4. Configure your MCP client with endpoint `POST /mcp`,
@@ -328,12 +349,12 @@ encrypted (see section 3).
 | Site sync fails | HA URL reachable and token valid (rotate via Replace token) |
 | Admin controls disappear | Your account was demoted/deactivated; sign in again |
 | Dashboard update shows conflict | Reload latest, merge changes, save with the new revision |
-| User sees no devices | Assign the device to a bucket and give the user a direct `viewer`/`interacter` role on that bucket; roles do not inherit; check the device is present (not absent) |
+| User sees no devices | Assign the device to a bucket and give the user (or a group they belong to) an effective `viewer`/`interacter` role on that bucket; roles do not inherit; check membership and that the device is present (not absent) |
 | User lost devices after upgrade | Migration 0006 moved all devices to Unassigned and deleted old group grants; reassign buckets and roles |
 | User cannot see a dashboard | Grant the dashboard to a group the user belongs to, or use free-for-all sharing for all active signed-in users |
 | Dashboard free-for-all and groups cannot be combined | Switch to selected groups (clear free-for-all) before adding groups; set `is_public=false` and `group_ids` together |
 | Live value missing on global dashboard | The unqualified entity id exists on multiple visible sites or the viewer lacks that site's bucket role; use `site_id:entity_id` and check bucket roles |
-| User can see a dashboard but cannot control | Give the user an `interacter` role on the entity's present-device bucket (viewer is read-only); for a site-qualified binding, verify the role on that exact site's device bucket |
-| User sees unexpected live values/controls | Check bucket roles and roles on Unassigned; a role there exposes every present device in Unassigned |
+| User can see a dashboard but cannot control | Give the user (or a group they belong to) an `interacter` role on the entity's present-device bucket (viewer is read-only); for a site-qualified binding, verify the role (direct or via group) on that exact site's device bucket |
+| User sees unexpected live values/controls | Check direct and group bucket roles and roles on Unassigned; a role there exposes every present device in Unassigned |
 | Login locked after failures | Wait for the throttle window; the in-process throttle is per username/instance |
 | `/healthz` fails | Check `docker compose ps` / SQLite volume and container logs |

@@ -105,7 +105,7 @@ impl<'a> WriteAuth<'a> {
     }
 }
 
-async fn authorize_write_in_tx(
+pub async fn authorize_write_in_tx(
     tx: &mut Transaction<'_, Sqlite>,
     write_auth: Option<&WriteAuth<'_>>,
 ) -> Result<(), AppError> {
@@ -124,9 +124,9 @@ async fn authorize_write_in_tx(
         } => {
             let live = crate::api_tokens::verify_token_in_tx(&mut *tx, token_hash).await?;
             if *require_admin && !live.user.is_admin {
-                return Err(AppError::Forbidden(
-                    "admin token owner required for write:dashboards".to_string(),
-                ));
+                return Err(AppError::Forbidden(format!(
+                    "admin token owner required for {scope}"
+                )));
             }
             if !live.has_scope(scope) {
                 return Err(AppError::Forbidden(format!(

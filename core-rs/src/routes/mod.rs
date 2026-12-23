@@ -207,6 +207,10 @@ pub fn router(state: AppState) -> Router {
             put(buckets::put_bucket_role).delete(buckets::delete_bucket_role),
         )
         .route(
+            "/api/v1/buckets/{id}/groups/{group_id}",
+            put(buckets::put_bucket_group_role).delete(buckets::delete_bucket_group_role),
+        )
+        .route(
             "/api/v1/dashboards",
             get(dashboards::list_dashboards).post(dashboards::create_dashboard),
         )

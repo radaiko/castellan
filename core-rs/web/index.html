@@ -221,7 +221,7 @@
             <div class="settings-panels">
               <section id="section-sites" class="panel settings-panel" role="tabpanel" aria-labelledby="sites-heading" tabindex="0">
                 <h2 id="sites-heading">Sites &amp; Devices</h2>
-                <p class="muted">Visible sites and the devices you are allowed to see. Non-admin users see only devices whose bucket has a direct viewer or interacter role for them; bucket roles never inherit.</p>
+                <p class="muted">Visible sites and the devices you are allowed to see. Non-admin users see only devices whose bucket grants them an effective viewer or interacter role (direct user role or via a group role); bucket roles never inherit.</p>
 
                 <div id="sites-list" class="list-container"></div>
                 <div id="sites-pager" class="pager"></div>
@@ -289,7 +289,7 @@
 
               <section id="section-buckets" class="panel settings-panel admin-only" role="tabpanel" aria-labelledby="buckets-heading" tabindex="0" hidden>
                 <h2 id="buckets-heading">Buckets</h2>
-                <p class="muted">Every device belongs to exactly one bucket. Assign viewer or interacter roles directly on each bucket; roles never inherit from parent buckets and users with no role cannot see that bucket's devices. Administrators see all present devices and entities; control still requires a present device (entity links without a device are read-only).</p>
+                <p class="muted">Every device belongs to exactly one bucket. Assign viewer or interacter roles to users or groups directly on each bucket; effective access is the highest of direct and group roles (interacter beats viewer). Roles never inherit from parent buckets and users with no effective role cannot see that bucket's devices. Administrators see all present devices and entities; control still requires a present device (entity links without a device are read-only).</p>
 
                 <div class="panel-block">
                   <div class="section-head">
@@ -407,10 +407,10 @@
                       <label for="add-member-user">Add user to group</label>
                       <select id="add-member-user" required></select>
                     </div>
-                    <p class="warning">Warning: adding a member to a group that has shared dashboards exposes the entire dashboard HTML (which may contain copied privileged data) to that member, independent of device permissions. Adding members is deliberate and is never automatic.</p>
+                    <p class="warning">Warning: adding a member grants that user every bucket role assigned to the group (device visibility, and control where the group has an interacter role), as well as device access from any direct role they already hold. Adding a member to a group that has shared dashboards also exposes the entire dashboard HTML (which may contain copied privileged data) to that member, independent of device permissions. Adding members is deliberate and is never automatic.</p>
                     <label class="checkbox-label" for="add-member-ack">
                       <input id="add-member-ack" type="checkbox">
-                      I acknowledge that adding this member may disclose shared dashboard HTML content
+                      I acknowledge that adding this member grants the group's bucket roles and may disclose shared dashboard HTML content
                     </label>
                     <p id="add-member-error" class="form-error" role="alert" hidden></p>
                     <div class="actions">
@@ -464,6 +464,10 @@
                       <label class="checkbox-label" for="scope-write">
                         <input id="scope-write" type="checkbox" value="write:dashboards">
                         write:dashboards (create/update dashboards via MCP; requires an admin owner)
+                      </label>
+                      <label class="checkbox-label" for="scope-write-buckets">
+                        <input id="scope-write-buckets" type="checkbox" value="write:buckets">
+                        write:buckets (create/update buckets and assign devices via MCP; requires an admin owner)
                       </label>
                     </fieldset>
                     <p id="token-error" class="form-error" role="alert" hidden></p>

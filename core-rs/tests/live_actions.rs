@@ -370,6 +370,98 @@ async fn action_read_back_reports_observed_state_without_claiming_verified_trans
 }
 
 #[tokio::test]
+async fn group_interacter_allows_action_and_revocation_blocks_before_ha_call() {
+    let (f, stored) = fixture().await;
+    // Replace the direct interacter role with a direct viewer role plus a
+    // group interacter role: effective access is the maximum (interacter).
+    sqlx::query("UPDATE bucket_user_roles SET role = 'viewer' WHERE bucket_id = ? AND user_id = ?")
+        .bind(BUCKET_ID)
+        .bind(USER_ID)
+        .execute(&f.state.pool)
+        .await
+        .unwrap();
+    let now = auth::now_iso();
+    sqlx::query(
+        "INSERT INTO groups (id, name, description, created_at, updated_at) \
+         VALUES ('g-live', 'Live group', 'group role test', ?, ?)",
+    )
+    .bind(&now)
+    .bind(&now)
+    .execute(&f.state.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO group_members (group_id, user_id, added_at) VALUES ('g-live', ?, ?)")
+        .bind(USER_ID)
+        .bind(&now)
+        .execute(&f.state.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO bucket_group_roles (bucket_id, group_id, role) VALUES (?, 'g-live', 'interacter')",
+    )
+    .bind(BUCKET_ID)
+    .execute(&f.state.pool)
+    .await
+    .unwrap();
+
+    let result = perform_action(&f.state, SITE_ID, &stored.current, ENTITY_ID, "toggle")
+        .await
+        .expect("group interacter must allow the action");
+    assert_eq!(f.mock.mock.calls(), 1);
+    assert_eq!(result["read_back"], true);
+
+    // Downgrading the group role to viewer revokes control immediately and
+    // makes no further HA call (direct viewer is not enough).
+    sqlx::query(
+        "UPDATE bucket_group_roles SET role = 'viewer' WHERE bucket_id = ? AND group_id = 'g-live'",
+    )
+    .bind(BUCKET_ID)
+    .execute(&f.state.pool)
+    .await
+    .unwrap();
+    let err = perform_action(&f.state, SITE_ID, &stored.current, ENTITY_ID, "toggle")
+        .await
+        .expect_err("group downgrade must be rejected");
+    assert!(matches!(err, AppError::Forbidden(_)), "{err:?}");
+    assert_eq!(f.mock.mock.calls(), 1, "rejected action must not call HA");
+
+    // Restore interacter, then remove group membership: control is revoked.
+    sqlx::query("UPDATE bucket_group_roles SET role = 'interacter' WHERE bucket_id = ? AND group_id = 'g-live'")
+        .bind(BUCKET_ID)
+        .execute(&f.state.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM group_members WHERE group_id = 'g-live' AND user_id = ?")
+        .bind(USER_ID)
+        .execute(&f.state.pool)
+        .await
+        .unwrap();
+    let err = perform_action(&f.state, SITE_ID, &stored.current, ENTITY_ID, "toggle")
+        .await
+        .expect_err("membership removal must revoke control");
+    assert!(matches!(err, AppError::Forbidden(_)), "{err:?}");
+    assert_eq!(f.mock.mock.calls(), 1);
+
+    // Re-add membership, then delete the group: the cascading role removal
+    // revokes control immediately.
+    sqlx::query("INSERT INTO group_members (group_id, user_id, added_at) VALUES ('g-live', ?, ?)")
+        .bind(USER_ID)
+        .bind(&now)
+        .execute(&f.state.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM groups WHERE id = 'g-live'")
+        .execute(&f.state.pool)
+        .await
+        .unwrap();
+    let err = perform_action(&f.state, SITE_ID, &stored.current, ENTITY_ID, "toggle")
+        .await
+        .expect_err("group deletion must revoke control");
+    assert!(matches!(err, AppError::Forbidden(_)), "{err:?}");
+    assert_eq!(f.mock.mock.calls(), 1);
+}
+
+#[tokio::test]
 async fn read_back_failure_is_reported_as_error_not_verified_success() {
     let (f, stored) = fixture().await;
     f.mock.mock.set_fail_readback(true);
