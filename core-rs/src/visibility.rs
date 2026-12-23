@@ -10,7 +10,7 @@
 use std::collections::HashSet;
 
 use serde::Serialize;
-use sqlx::{Row, SqliteConnection};
+use sqlx::{QueryBuilder, Row, Sqlite, SqliteConnection};
 
 use crate::error::AppError;
 use crate::models::{SiteSummary, SiteView, UserView, SITE_COLUMNS};
@@ -143,6 +143,53 @@ pub fn validate_area_page_params(
         Some(floor_offset.unwrap_or(legacy_offset)),
     )?;
     Ok((area_limit, area_offset, floor_limit, floor_offset))
+}
+
+#[derive(Debug, Clone)]
+pub struct DeviceFilters {
+    pub q: Option<String>,
+    pub area_id: Option<String>,
+    pub floor_id: Option<String>,
+    pub bucket_id: Option<String>,
+    pub limit: i64,
+    pub offset: i64,
+}
+
+/// Validate device list filters identically for REST and MCP.
+pub fn validate_device_filters(
+    q: Option<&str>,
+    area_id: Option<&str>,
+    floor_id: Option<&str>,
+    bucket_id: Option<&str>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+) -> Result<DeviceFilters, AppError> {
+    let (limit, offset) = validate_page(limit, offset)?;
+    let q = q.map(|q| q.trim().to_lowercase()).filter(|q| !q.is_empty());
+    if q.as_deref().is_some_and(|q| q.chars().count() > 128) {
+        return Err(AppError::Unprocessable(
+            "q must be at most 128 characters".to_string(),
+        ));
+    }
+    fn clean_id(value: Option<&str>, field: &str) -> Result<Option<String>, AppError> {
+        let cleaned = value
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        if cleaned.as_deref().is_some_and(|v| v.len() > 128) {
+            return Err(AppError::Unprocessable(format!(
+                "{field} must be at most 128 characters"
+            )));
+        }
+        Ok(cleaned)
+    }
+    Ok(DeviceFilters {
+        q,
+        area_id: clean_id(area_id, "area_id")?,
+        floor_id: clean_id(floor_id, "floor_id")?,
+        bucket_id: clean_id(bucket_id, "bucket_id")?,
+        limit,
+        offset,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -314,49 +361,82 @@ pub async fn get_visible_site(
         .map_err(Into::into)
 }
 
+fn push_device_scope(
+    qb: &mut QueryBuilder<Sqlite>,
+    site_id: &str,
+    user: &UserView,
+    filters: &DeviceFilters,
+) {
+    qb.push(" WHERE d.site_id = ").push_bind(site_id);
+    qb.push(" AND d.absent = 0 AND (")
+        .push_bind(user.is_admin as i64)
+        .push(" = 1 OR EXISTS (SELECT 1 FROM bucket_user_roles bur WHERE bur.bucket_id = d.bucket_id AND bur.user_id = ")
+        .push_bind(user.id.as_str())
+        .push("))");
+    if let Some(q) = filters.q.as_deref() {
+        qb.push(" AND (instr(lower(coalesce(d.name, '')), ")
+            .push_bind(q);
+        qb.push(") > 0 OR instr(lower(d.device_id), ").push_bind(q);
+        qb.push(") > 0 OR instr(lower(coalesce(d.manufacturer, '')), ")
+            .push_bind(q);
+        qb.push(") > 0 OR instr(lower(coalesce(d.model, '')), ")
+            .push_bind(q);
+        qb.push(") > 0 OR instr(lower(coalesce(a.name, '')), ")
+            .push_bind(q);
+        qb.push(") > 0 OR instr(lower(coalesce(a.floor_name, '')), ")
+            .push_bind(q);
+        qb.push(") > 0 OR EXISTS (SELECT 1 FROM entities e WHERE e.site_id = d.site_id AND e.device_id = d.device_id AND (instr(lower(e.entity_id), ")
+            .push_bind(q);
+        qb.push(") > 0 OR instr(lower(coalesce(e.friendly_name, '')), ")
+            .push_bind(q);
+        qb.push(") > 0)))");
+    }
+    if let Some(area_id) = filters.area_id.as_deref() {
+        qb.push(" AND d.area_id = ").push_bind(area_id);
+    }
+    if let Some(floor_id) = filters.floor_id.as_deref() {
+        qb.push(" AND a.floor_id = ").push_bind(floor_id);
+    }
+    if let Some(bucket_id) = filters.bucket_id.as_deref() {
+        qb.push(" AND d.bucket_id = ").push_bind(bucket_id);
+    }
+}
+
 /// Devices visible to the user for a site, or `None` when the site does not
 /// exist or is not visible (both map to 404 on REST). Absent devices are
-/// retained in storage but filtered out of inventory.
+/// retained in storage but filtered out of inventory. Filters run inside the
+/// same visible-device scope so they never reveal hidden devices.
 pub async fn list_visible_devices_page(
     state: &AppState,
     site_id: &str,
     user: &UserView,
-    limit: i64,
-    offset: i64,
+    filters: &DeviceFilters,
 ) -> Result<Option<(i64, Vec<DeviceView>)>, AppError> {
     let mut tx = state.pool.begin().await?;
     if !site_visible_in(&mut tx, site_id, user).await? {
         tx.rollback().await?;
         return Ok(None);
     }
-    let admin = user.is_admin as i64;
-    let visible = "d.absent = 0 AND (? = 1 OR EXISTS ( \
-        SELECT 1 FROM bucket_user_roles bur \
-        WHERE bur.bucket_id = d.bucket_id AND bur.user_id = ?))";
-    let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT COUNT(*) FROM devices d WHERE d.site_id = ? AND {visible}"
-    )))
-    .bind(site_id)
-    .bind(admin)
-    .bind(&user.id)
-    .fetch_one(&mut *tx)
-    .await?;
-    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+    let from_clause = " FROM devices d \
+         LEFT JOIN areas a ON a.site_id = d.site_id AND a.area_id = d.area_id \
+         JOIN buckets b ON b.id = d.bucket_id";
+    let mut count_query = QueryBuilder::<Sqlite>::new("SELECT COUNT(*)");
+    count_query.push(from_clause);
+    push_device_scope(&mut count_query, site_id, user, filters);
+    let total: i64 = count_query.build_query_scalar().fetch_one(&mut *tx).await?;
+    let mut rows_query = QueryBuilder::<Sqlite>::new(
         "SELECT d.device_id AS device_id, d.name AS name, d.manufacturer AS manufacturer, \
          d.model AS model, d.area_id AS area_id, a.name AS area_name, a.floor_id AS floor_id, \
-         a.floor_name AS floor_name, d.bucket_id AS bucket_id, b.name AS bucket_name \
-         FROM devices d \
-         LEFT JOIN areas a ON a.site_id = d.site_id AND a.area_id = d.area_id \
-         JOIN buckets b ON b.id = d.bucket_id \
-         WHERE d.site_id = ? AND {visible} ORDER BY d.device_id LIMIT ? OFFSET ?"
-    )))
-    .bind(site_id)
-    .bind(admin)
-    .bind(&user.id)
-    .bind(limit)
-    .bind(offset)
-    .fetch_all(&mut *tx)
-    .await?;
+         a.floor_name AS floor_name, d.bucket_id AS bucket_id, b.name AS bucket_name",
+    );
+    rows_query.push(from_clause);
+    push_device_scope(&mut rows_query, site_id, user, filters);
+    rows_query
+        .push(" ORDER BY d.device_id LIMIT ")
+        .push_bind(filters.limit)
+        .push(" OFFSET ")
+        .push_bind(filters.offset);
+    let rows = rows_query.build().fetch_all(&mut *tx).await?;
     tx.commit().await?;
     let devices = rows
         .iter()

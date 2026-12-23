@@ -258,7 +258,29 @@
                 </div>
 
                 <h3 id="devices-title">Devices</h3>
-                <p class="hint">Select a site above to list its visible devices. Administrators can move a device to a bucket and read the assignment back.</p>
+                <p class="hint">Select a site above to list its visible devices. Search by name, device ID, manufacturer, model, area, floor or entity name, then narrow with the filters. Administrators can move a device to a bucket and read the assignment back.</p>
+                <div id="device-filter-bar" class="filter-bar" hidden>
+                  <div class="field filter-search">
+                    <label for="device-search">Search devices</label>
+                    <input id="device-search" type="search" maxlength="128" placeholder="Name, ID, maker, model, area, entity" autocomplete="off">
+                  </div>
+                  <div class="field">
+                    <label for="device-area-filter">Area</label>
+                    <select id="device-area-filter"><option value="">All areas</option></select>
+                  </div>
+                  <div class="field">
+                    <label for="device-floor-filter">Floor</label>
+                    <select id="device-floor-filter"><option value="">All floors</option></select>
+                  </div>
+                  <div class="field admin-only" id="device-bucket-field" hidden>
+                    <label for="device-bucket-filter">Bucket</label>
+                    <select id="device-bucket-filter"><option value="">All buckets</option></select>
+                  </div>
+                  <div class="filter-actions">
+                    <button id="device-clear-filters" type="button" class="btn" hidden>Clear filters</button>
+                  </div>
+                </div>
+                <p id="device-filter-summary" class="hint" aria-live="polite" hidden></p>
                 <div id="devices-list" class="list-container"></div>
                 <div id="devices-pager" class="pager"></div>
               </section>

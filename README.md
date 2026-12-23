@@ -298,7 +298,8 @@ The core is a Rust service (axum + sqlx/SQLite).
   item (so committed writes are not hidden behind a bare 401), and no remaining
   batch items run. Tools reuse the same
   visibility/redaction/validation helpers as REST:
-  - `list_sites`, `list_devices` (`site_id`), `list_entities` (`site_id`,
+  - `list_sites`, `list_devices` (`site_id`, optional
+    `q/area_id/floor_id/bucket_id`), `list_entities` (`site_id`,
     `domain/area_id/q`), `list_areas` (`site_id`, with `area_limit`/
     `area_offset`/`floor_limit`/`floor_offset` independent pagination plus
     legacy `limit`/`offset`) — require `read:inventory`; all accept
@@ -748,7 +749,7 @@ names).
 | POST | `/api/v1/sites` | add site `{name,url,token_env}` and sync it (admin) |
 | GET | `/api/v1/sites/{id}` | site + status (404 if not visible; admin sees all; non-admins reduced) |
 | POST | `/api/v1/sites/{id}/sync` | re-sync one site (admin) |
-| GET | `/api/v1/sites/{id}/devices` | paginated visible present devices with area/floor names (admins see bucket_id/bucket_name) |
+| GET | `/api/v1/sites/{id}/devices` | paginated visible present devices with area/floor names (admins see bucket_id/bucket_name); optional `q`, `area_id`, `floor_id`, `bucket_id` filters |
 | GET | `/api/v1/sites/{id}/devices/{device_id}/bucket` | current device bucket (admin) |
 | PUT | `/api/v1/sites/{id}/devices/{device_id}/bucket` | assign device bucket `{bucket_id}` (admin; absent device rejected 422) |
 | GET/POST | `/api/v1/buckets` | list buckets with roles/device counts / create bucket (admin) |

@@ -527,6 +527,38 @@ button:disabled {
   gap: 0.75rem 1rem;
 }
 
+.filter-bar {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 0.75rem 1rem;
+  align-items: end;
+  margin: 0.75rem 0 0.5rem;
+  padding: 0.85rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-alt);
+}
+
+.filter-bar .field {
+  margin-bottom: 0;
+}
+
+.filter-search {
+  grid-column: span 2;
+}
+
+.filter-actions {
+  display: flex;
+  align-items: center;
+  min-height: 2.6rem;
+}
+
+@media (max-width: 640px) {
+  .filter-search {
+    grid-column: span 1;
+  }
+}
+
 .actions {
   display: flex;
   flex-wrap: wrap;

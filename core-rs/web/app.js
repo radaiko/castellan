@@ -76,6 +76,14 @@
       groups: 0,
       tokens: 0
     },
+    deviceFilters: {
+      q: "",
+      area_id: "",
+      floor_id: "",
+      bucket_id: ""
+    },
+    deviceFilterDebounce: null,
+    deviceFilterOptionsSiteId: null,
     tokenUsers: []
   };
 
@@ -1507,6 +1515,21 @@
     state.selectedSiteName = "";
     state.selectedGroupId = null;
     state.selectedGroupName = "";
+    resetDeviceFilters();
+    clearDeviceFilterOptions();
+  }
+
+  function clearDeviceFilterOptions() {
+    [["device-area-filter", "All areas"], ["device-floor-filter", "All floors"], ["device-bucket-filter", "All buckets"]].forEach(function (pair) {
+      const select = byId(pair[0]);
+      if (!select) {
+        return;
+      }
+      clearNode(select);
+      select.appendChild(make("option", { value: "" }, pair[1]));
+      select.value = "";
+    });
+    state.deviceFilterOptionsSiteId = null;
   }
 
   function resetDashboardForm() {
@@ -2451,6 +2474,10 @@
         notify("Connection updated and verified by read-back.", "success");
         await loadSites();
         if (state.selectedSiteId === site.id) {
+          if (url !== (site.url || "")) {
+            resetDeviceFilters();
+            loadDeviceFilterOptions(site.id);
+          }
           await loadDevices(site.id);
         }
       } catch (err) {
@@ -2489,6 +2516,7 @@
       if (state.selectedSiteId === site.id) {
         state.selectedSiteId = null;
         state.selectedSiteName = "";
+        resetDeviceFilters();
         showListMessage("devices-list", "Select a site to view its devices.");
         clearNode(byId("devices-pager"));
       }
@@ -2580,6 +2608,8 @@
     state.selectedSiteId = site.id;
     state.selectedSiteName = site.name || "site";
     state.offsets.devices = 0;
+    resetDeviceFilters();
+    loadDeviceFilterOptions(site.id);
     loadDevices(site.id);
   }
 
@@ -2593,6 +2623,7 @@
       }
       await loadSites();
       if (state.selectedSiteId === site.id) {
+        loadDeviceFilterOptions(site.id);
         await loadDevices(site.id);
       }
     } catch (err) {
@@ -2600,12 +2631,154 @@
     }
   }
 
+  function hasActiveDeviceFilters() {
+    const filters = state.deviceFilters;
+    return !!(filters.q.trim() || filters.area_id || filters.floor_id || filters.bucket_id);
+  }
+
+  function updateDeviceFilterVisibility() {
+    const bar = byId("device-filter-bar");
+    if (bar) {
+      bar.hidden = !state.selectedSiteId;
+    }
+    const bucketField = byId("device-bucket-field");
+    if (bucketField) {
+      bucketField.hidden = !isAdmin();
+    }
+    const clearButton = byId("device-clear-filters");
+    if (clearButton) {
+      clearButton.hidden = !hasActiveDeviceFilters();
+    }
+    const summary = byId("device-filter-summary");
+    if (summary && !state.selectedSiteId) {
+      summary.hidden = true;
+    }
+  }
+
+  function clearDeviceFilterDebounce() {
+    if (state.deviceFilterDebounce) {
+      clearTimeout(state.deviceFilterDebounce);
+      state.deviceFilterDebounce = null;
+    }
+  }
+
+  function resetDeviceFilters() {
+    clearDeviceFilterDebounce();
+    state.deviceFilters = { q: "", area_id: "", floor_id: "", bucket_id: "" };
+    const ids = ["device-search", "device-area-filter", "device-floor-filter", "device-bucket-filter"];
+    ids.forEach(function (id) {
+      const control = byId(id);
+      if (control) {
+        control.value = "";
+      }
+    });
+    updateDeviceFilterVisibility();
+  }
+
+  function replaceFilterOptions(selectId, firstLabel, items, valueOf, labelOf) {
+    const select = byId(selectId);
+    if (!select) {
+      return "";
+    }
+    const previous = select.value;
+    clearNode(select);
+    select.appendChild(make("option", { value: "" }, firstLabel));
+    items.forEach(function (item) {
+      const value = String(valueOf(item));
+      if (!value) {
+        return;
+      }
+      select.appendChild(make("option", { value: value, selected: value === previous }, labelOf(item)));
+    });
+    select.value = previous;
+    return select.value;
+  }
+
+  async function loadDeviceFilterOptions(siteId) {
+    try {
+      const results = await Promise.all([
+        api("/api/v1/sites/" + encodeURIComponent(siteId) + "/areas?area_limit=" + OPTION_PAGE_SIZE + "&floor_limit=" + OPTION_PAGE_SIZE),
+        isAdmin() ? api("/api/v1/buckets") : Promise.resolve(null)
+      ]);
+      if (state.selectedSiteId !== siteId) {
+        return;
+      }
+      const areasData = results[0];
+      const bucketsData = results[1];
+      if (areasData && Array.isArray(areasData.areas)) {
+        const areas = areasData.areas.slice().sort(function (a, b) {
+          return String(a.name || a.area_id || "").localeCompare(String(b.name || b.area_id || ""));
+        });
+        state.deviceFilters.area_id = replaceFilterOptions("device-area-filter", "All areas", areas, function (area) {
+          return area.area_id || "";
+        }, function (area) {
+          return area.name || area.area_id || "Unnamed area";
+        });
+      }
+      if (areasData && Array.isArray(areasData.floors)) {
+        const floors = areasData.floors.slice().sort(function (a, b) {
+          return String(a.name || a.floor_id || "").localeCompare(String(b.name || b.floor_id || ""));
+        });
+        state.deviceFilters.floor_id = replaceFilterOptions("device-floor-filter", "All floors", floors, function (floor) {
+          return floor.floor_id || "";
+        }, function (floor) {
+          return floor.name || floor.floor_id || "Unnamed floor";
+        });
+      }
+      if (isAdmin() && bucketsData && Array.isArray(bucketsData.buckets)) {
+        state.buckets = bucketsData.buckets;
+        state.deviceFilters.bucket_id = replaceFilterOptions("device-bucket-filter", "All buckets", bucketsData.buckets, function (bucket) {
+          return bucket.id || "";
+        }, function (bucket) {
+          return bucketOptionLabel(bucketsData.buckets, bucket);
+        });
+      }
+      state.deviceFilterOptionsSiteId = siteId;
+      updateDeviceFilterVisibility();
+    } catch (err) {
+      if (err && err.status === 401) {
+        await handleActionError(err);
+      }
+    }
+  }
+
+  function deviceFilterQueryString(siteId) {
+    const params = new URLSearchParams();
+    params.set("limit", String(PAGE_SIZE));
+    params.set("offset", String(state.offsets.devices));
+    const filters = state.deviceFilters;
+    if (filters.q.trim()) {
+      params.set("q", filters.q.trim());
+    }
+    if (filters.area_id) {
+      params.set("area_id", filters.area_id);
+    }
+    if (filters.floor_id) {
+      params.set("floor_id", filters.floor_id);
+    }
+    if (filters.bucket_id && isAdmin()) {
+      params.set("bucket_id", filters.bucket_id);
+    }
+    return params.toString();
+  }
+
+  function reloadDevicesWithFilters() {
+    state.offsets.devices = 0;
+    updateDeviceFilterVisibility();
+    if (state.selectedSiteId) {
+      loadDevices(state.selectedSiteId);
+    }
+  }
+
   function renderDevices(siteId, data) {
     const items = data && Array.isArray(data.devices) ? data.devices : [];
     const list = byId("devices-list");
+    const activeFilters = hasActiveDeviceFilters();
     clearNode(list);
     if (!items.length) {
-      list.appendChild(make("p", { class: "status" }, "No devices are visible at this site."));
+      list.appendChild(make("p", { class: "status" }, activeFilters
+        ? "No devices match these filters. Adjust them or use Clear filters."
+        : "No devices are visible at this site."));
     } else {
       const ul = make("ul", { class: "card-list" });
       items.forEach(function (device) {
@@ -2659,6 +2832,22 @@
       list.appendChild(ul);
     }
     finishList("devices-list");
+    const summary = byId("device-filter-summary");
+    if (summary) {
+      const total = data && typeof data.total === "number" ? data.total : items.length;
+      const offset = data && typeof data.offset === "number" ? data.offset : 0;
+      if (total > 0) {
+        const start = offset + 1;
+        const end = offset + items.length;
+        summary.textContent = "Showing " + start + "\u2013" + end + " of " + total +
+          (activeFilters ? " matching devices." : " devices.");
+      } else {
+        summary.textContent = activeFilters
+          ? "No devices match the current filters."
+          : "No devices are visible at this site.";
+      }
+      summary.hidden = false;
+    }
     renderPager("devices-pager", data, items.length, "devices", function () {
       if (state.selectedSiteId) {
         loadDevices(state.selectedSiteId);
@@ -2671,9 +2860,9 @@
     if (title) {
       title.textContent = state.selectedSiteName ? "Devices in " + state.selectedSiteName : "Devices";
     }
+    updateDeviceFilterVisibility();
     await runListLoad("devices", "devices-list", 3, "devices-pager", async function (isCurrent) {
-      const offset = state.offsets.devices;
-      const data = await api("/api/v1/sites/" + encodeURIComponent(siteId) + "/devices?limit=" + PAGE_SIZE + "&offset=" + offset);
+      const data = await api("/api/v1/sites/" + encodeURIComponent(siteId) + "/devices?" + deviceFilterQueryString(siteId));
       if (!isCurrent() || state.selectedSiteId !== siteId) {
         return true;
       }
@@ -4470,6 +4659,41 @@
       }
     });
     byId("site-form").addEventListener("submit", onSiteSubmit);
+    const deviceSearch = byId("device-search");
+    if (deviceSearch) {
+      deviceSearch.addEventListener("input", function () {
+        state.deviceFilters.q = deviceSearch.value;
+        updateDeviceFilterVisibility();
+        clearDeviceFilterDebounce();
+        state.deviceFilterDebounce = setTimeout(function () {
+          state.deviceFilterDebounce = null;
+          reloadDevicesWithFilters();
+        }, 250);
+      });
+    }
+    ["device-area-filter", "device-floor-filter", "device-bucket-filter"].forEach(function (id) {
+      const control = byId(id);
+      if (!control) {
+        return;
+      }
+      control.addEventListener("change", function () {
+        const areaSelect = byId("device-area-filter");
+        const floorSelect = byId("device-floor-filter");
+        const bucketSelect = byId("device-bucket-filter");
+        state.deviceFilters.area_id = areaSelect ? areaSelect.value : "";
+        state.deviceFilters.floor_id = floorSelect ? floorSelect.value : "";
+        state.deviceFilters.bucket_id = isAdmin() && bucketSelect ? bucketSelect.value : "";
+        clearDeviceFilterDebounce();
+        reloadDevicesWithFilters();
+      });
+    });
+    const clearDeviceFilters = byId("device-clear-filters");
+    if (clearDeviceFilters) {
+      clearDeviceFilters.addEventListener("click", function () {
+        resetDeviceFilters();
+        reloadDevicesWithFilters();
+      });
+    }
     byId("bucket-form").addEventListener("submit", onBucketSubmit);
     byId("user-form").addEventListener("submit", onUserSubmit);
     byId("group-form").addEventListener("submit", onGroupSubmit);

@@ -679,6 +679,76 @@ async fn device_sync_and_visibility_matrix() {
     assert!(dev3["area_id"].is_null());
     assert!(dev3["area_name"].is_null());
 
+    // Device search and filters work for admins, including entity names.
+    let (status, _, filtered) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/devices?q=hallway", w.site1),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{filtered}");
+    assert_eq!(filtered["total"], 1, "{filtered}");
+    assert_eq!(filtered["devices"][0]["device_id"], "dev1", "{filtered}");
+    let (_, _, by_floor) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/devices?floor_id=ground", w.site1),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(by_floor["total"], 2, "{by_floor}");
+    let (_, _, by_area) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/devices?area_id=kitchen", w.site1),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(by_area["total"], 1, "{by_area}");
+    assert_eq!(by_area["devices"][0]["device_id"], "dev2", "{by_area}");
+    let (_, _, by_bucket) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/devices?bucket_id={}", w.site1, w.bucket_a),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(by_bucket["total"], 1, "{by_bucket}");
+    assert_eq!(by_bucket["devices"][0]["device_id"], "dev1", "{by_bucket}");
+    let (_, _, combined) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/devices?q=acme&area_id=hall", w.site1),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(combined["total"], 1, "{combined}");
+    let (_, _, no_match) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/devices?q=garage&area_id=hall", w.site1),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(no_match["total"], 0, "{no_match}");
+    let long_q = "x".repeat(129);
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/devices?q={long_q}", w.site1),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
     // Admin sees all entities including the one with NULL device_id.
     let (_, _, entities) = call(
         &w.h.app,
@@ -769,6 +839,37 @@ async fn device_sync_and_visibility_matrix() {
     let alice_devices = alice_devices["devices"].as_array().unwrap();
     assert_eq!(alice_devices.len(), 1);
     assert_eq!(alice_devices[0]["device_id"], "dev1");
+    // Filters stay inside the caller's visible scope and never surface hidden
+    // devices, even when the search text or bucket matches one.
+    for query in [
+        "q=beta".to_string(),
+        format!("bucket_id={}", w.bucket_b),
+        "area_id=kitchen".to_string(),
+    ] {
+        let (status, _, hidden) = call(
+            &w.h.app,
+            Method::GET,
+            &format!("/api/v1/sites/{}/devices?{query}", w.site1),
+            Some(&w.alice_cookie),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{hidden}");
+        assert_eq!(hidden["total"], 0, "{query}: {hidden}");
+    }
+    let (_, _, alice_filtered) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/devices?q=hallway", w.site1),
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(alice_filtered["total"], 1, "{alice_filtered}");
+    assert_eq!(
+        alice_filtered["devices"][0]["device_id"], "dev1",
+        "{alice_filtered}"
+    );
     let (status, _, alice_entities) = call(
         &w.h.app,
         Method::GET,
