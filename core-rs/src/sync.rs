@@ -6,7 +6,7 @@
 use sqlx::{QueryBuilder, Sqlite};
 use zeroize::Zeroizing;
 
-use crate::auth;
+use crate::auth::{self, CurrentUser};
 use crate::connector;
 use crate::error::AppError;
 use crate::models::{SiteRecord, SiteView};
@@ -23,12 +23,17 @@ async fn record_failure(
     site_id: &str,
     expected_revision: i64,
     message: &str,
+    auth: Option<&CurrentUser>,
 ) -> Result<(), AppError> {
     let safe: String = message
         .chars()
         .filter(|c| !c.is_control())
         .take(300)
         .collect();
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    if let Some(current) = auth {
+        auth::authorize_admin_in_tx(&mut tx, current).await?;
+    }
     sqlx::query(
         "UPDATE site_status SET ok = 0, error = ? WHERE site_id = ? \
          AND EXISTS (SELECT 1 FROM sites WHERE id = ? AND revision = ?)",
@@ -37,8 +42,9 @@ async fn record_failure(
     .bind(site_id)
     .bind(site_id)
     .bind(expected_revision)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -88,13 +94,17 @@ fn load_sync_record(row: &sqlx::sqlite::SqliteRow) -> Result<SiteRecord, sqlx::E
 /// Concurrency: the global sync slot bounds how many syncs run at once, and
 /// the per-site lock serializes syncs of the same site. Results from a sync
 /// whose site configuration changed while it was in flight are discarded.
-pub async fn sync_site(state: &AppState, site_id: &str) -> Result<SiteView, AppError> {
+pub async fn sync_site(
+    state: &AppState,
+    site_id: &str,
+    auth: Option<&CurrentUser>,
+) -> Result<SiteView, AppError> {
     // Take the per-site lock before a global slot so queued same-site syncs do
     // not consume global permits while they wait.
     let site_lock = state.site_sync_lock(site_id);
     let _guard = site_lock.lock().await;
     let slot = state.try_sync_slot()?;
-    sync_site_locked(state, site_id, slot).await
+    sync_site_locked(state, site_id, slot, auth).await
 }
 
 /// Run a sync with a slot the caller already reserved (used by `create_site`
@@ -103,16 +113,18 @@ pub async fn sync_site_with_slot(
     state: &AppState,
     site_id: &str,
     slot: tokio::sync::OwnedSemaphorePermit,
+    auth: Option<&CurrentUser>,
 ) -> Result<SiteView, AppError> {
     let site_lock = state.site_sync_lock(site_id);
     let _guard = site_lock.lock().await;
-    sync_site_locked(state, site_id, slot).await
+    sync_site_locked(state, site_id, slot, auth).await
 }
 
 async fn sync_site_locked(
     state: &AppState,
     site_id: &str,
     _slot: tokio::sync::OwnedSemaphorePermit,
+    auth: Option<&CurrentUser>,
 ) -> Result<SiteView, AppError> {
     let site: Option<SiteRecord> =
         sqlx::query("SELECT id, url, token_env, revision FROM sites WHERE id = ?")
@@ -137,6 +149,7 @@ async fn sync_site_locked(
             site_id,
             site.revision,
             "token_env is not in the operator allowlist (CASTELLAN_TOKEN_ENVS)",
+            auth,
         )
         .await?;
         return load_site(state, site_id)
@@ -152,6 +165,7 @@ async fn sync_site_locked(
                 site_id,
                 site.revision,
                 &format!("environment variable {} is not set", site.token_env),
+                auth,
             )
             .await?;
             return load_site(state, site_id)
@@ -167,14 +181,15 @@ async fn sync_site_locked(
     match result {
         Err(err) => {
             tracing::warn!(site_id = %site_id, error = %err, "site sync failed");
-            record_failure(state, site_id, expected_revision, &err).await?;
+            record_failure(state, site_id, expected_revision, &err, auth).await?;
         }
         Ok(inventory) => {
-            match replace_inventory(state, site_id, expected_revision, &inventory).await {
+            match replace_inventory(state, site_id, expected_revision, &inventory, auth).await {
                 Ok(true) => {
                     tracing::info!(
                         site_id = %site_id,
                         entities = inventory.entities.len(),
+                        devices = inventory.devices.len(),
                         areas = inventory.areas.len(),
                         floors = inventory.floors.len(),
                         "site sync succeeded"
@@ -187,12 +202,20 @@ async fn sync_site_locked(
                     );
                 }
                 Err(err) => {
-                    tracing::warn!(site_id = %site_id, error = %err, "could not store site inventory");
+                    if matches!(err, AppError::Unauthorized(_) | AppError::Forbidden(_)) {
+                        return Err(err);
+                    }
+                    tracing::warn!(
+                        site_id = %site_id,
+                        error = %err.message(),
+                        "could not store site inventory"
+                    );
                     record_failure(
                         state,
                         site_id,
                         expected_revision,
                         "failed to store inventory",
+                        auth,
                     )
                     .await?;
                 }
@@ -243,6 +266,87 @@ async fn insert_areas(
     Ok(())
 }
 
+async fn clear_returning_device_grants(
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    site_id: &str,
+    devices: &[connector::Device],
+) -> Result<(), sqlx::Error> {
+    if devices.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<&str> = devices.iter().map(|d| d.device_id.as_str()).collect();
+    let ids_json = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_string());
+    // A device that was absent and is now back could be a different physical
+    // device reassigned the old HA device_id. Clear its old grants before
+    // marking it present again: an admin must explicitly re-grant it.
+    sqlx::query(
+        "DELETE FROM device_group_access WHERE site_id = ? AND device_id IN ( \
+           SELECT d.device_id FROM devices d \
+           WHERE d.site_id = ? AND d.absent = 1 \
+             AND d.device_id IN (SELECT value FROM json_each(?)) \
+         )",
+    )
+    .bind(site_id)
+    .bind(site_id)
+    .bind(ids_json)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn insert_devices(
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    site_id: &str,
+    devices: &[connector::Device],
+) -> Result<(), sqlx::Error> {
+    // Upsert (not INSERT OR REPLACE) so grants of devices that stay present
+    // survive a resync. Grants of a returning absent device were cleared by
+    // clear_returning_device_grants before this call.
+    for chunk in devices.chunks(INSERT_CHUNK) {
+        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+            "INSERT INTO devices (site_id, device_id, name, manufacturer, model, area_id) ",
+        );
+        qb.push_values(chunk, |mut b, device| {
+            b.push_bind(site_id)
+                .push_bind(&device.device_id)
+                .push_bind(&device.name)
+                .push_bind(&device.manufacturer)
+                .push_bind(&device.model)
+                .push_bind(&device.area_id);
+        });
+        qb.push(
+            " ON CONFLICT(site_id, device_id) DO UPDATE SET \
+             name = excluded.name, manufacturer = excluded.manufacturer, \
+             model = excluded.model, area_id = excluded.area_id, \
+             absent = 0, absent_at = NULL",
+        );
+        qb.build().execute(&mut **tx).await?;
+    }
+    Ok(())
+}
+
+async fn mark_missing_devices_absent(
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    site_id: &str,
+    devices: &[connector::Device],
+) -> Result<(), sqlx::Error> {
+    let ids: Vec<&str> = devices.iter().map(|d| d.device_id.as_str()).collect();
+    let ids_json = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_string());
+    // Retain the row (and its grants) fail-closed instead of deleting. Even
+    // an empty/transient registry marks every device absent; the grants are
+    // never used while absent and are cleared when the device returns.
+    sqlx::query(
+        "UPDATE devices SET absent = 1, absent_at = coalesce(absent_at, ?) \
+         WHERE site_id = ? AND device_id NOT IN (SELECT value FROM json_each(?))",
+    )
+    .bind(auth::now_iso())
+    .bind(site_id)
+    .bind(ids_json)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 async fn insert_entities(
     tx: &mut sqlx::Transaction<'_, Sqlite>,
     site_id: &str,
@@ -251,7 +355,7 @@ async fn insert_entities(
     for chunk in entities.chunks(INSERT_CHUNK) {
         let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
             "INSERT OR REPLACE INTO entities \
-             (site_id, entity_id, domain, friendly_name, state, area_id, area_name, \
+             (site_id, entity_id, domain, friendly_name, state, device_id, area_id, area_name, \
               floor_id, floor_name, last_updated) ",
         );
         qb.push_values(chunk, |mut b, entity| {
@@ -260,6 +364,7 @@ async fn insert_entities(
                 .push_bind(&entity.domain)
                 .push_bind(&entity.friendly_name)
                 .push_bind(&entity.state)
+                .push_bind(&entity.device_id)
                 .push_bind(&entity.area_id)
                 .push_bind(&entity.area_name)
                 .push_bind(&entity.floor_id)
@@ -279,8 +384,12 @@ async fn replace_inventory(
     site_id: &str,
     expected_revision: i64,
     inventory: &connector::Inventory,
-) -> Result<bool, sqlx::Error> {
+    auth: Option<&CurrentUser>,
+) -> Result<bool, AppError> {
     let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    if let Some(current) = auth {
+        auth::authorize_admin_in_tx(&mut tx, current).await?;
+    }
 
     let revision: Option<i64> = sqlx::query_scalar("SELECT revision FROM sites WHERE id = ?")
         .bind(site_id)
@@ -306,6 +415,9 @@ async fn replace_inventory(
 
     insert_floors(&mut tx, site_id, &inventory.floors).await?;
     insert_areas(&mut tx, site_id, &inventory.areas).await?;
+    clear_returning_device_grants(&mut tx, site_id, &inventory.devices).await?;
+    insert_devices(&mut tx, site_id, &inventory.devices).await?;
+    mark_missing_devices_absent(&mut tx, site_id, &inventory.devices).await?;
     insert_entities(&mut tx, site_id, &inventory.entities).await?;
 
     let unavailable = inventory
@@ -331,7 +443,7 @@ async fn replace_inventory(
     .await?;
     if updated.rows_affected() != 1 {
         tx.rollback().await?;
-        return Err(sqlx::Error::RowNotFound);
+        return Err(sqlx::Error::RowNotFound.into());
     }
 
     tx.commit().await?;
@@ -347,7 +459,7 @@ pub async fn sync_all(state: &AppState) {
     match ids {
         Ok(ids) => {
             for id in ids {
-                if let Err(err) = sync_site(state, &id).await {
+                if let Err(err) = sync_site(state, &id, None).await {
                     tracing::warn!(site_id = %id, error = %err.message(), "sync skipped");
                 }
             }

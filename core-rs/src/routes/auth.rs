@@ -58,7 +58,8 @@ pub async fn login(
     }
 
     let row = sqlx::query(
-        "SELECT id, username, display_name, password_hash, is_admin, is_active, created_at, updated_at, last_login_at \
+        "SELECT id, username, display_name, password_hash, is_admin, is_active, \
+         created_at, updated_at, last_login_at, security_version \
          FROM users WHERE username = ?",
     )
     .bind(&username)
@@ -83,16 +84,43 @@ pub async fn login(
     if !password_ok || !record.view.is_active {
         return Err(fail());
     }
+    if let Some(gate) = &state.test_hooks.after_login_verify {
+        gate.pass().await;
+    }
 
-    state.login_throttle.record_success(&username);
+    // Argon2 ran outside the transaction; now re-read the live account under
+    // the write lock and only create a session if the verified password hash
+    // and security version still match and the account is still active. A
+    // password reset, deactivation or role change committed during Argon2 wins.
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    let live =
+        sqlx::query("SELECT password_hash, security_version, is_active FROM users WHERE id = ?")
+            .bind(&record.view.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let still_valid = match live {
+        Some(row) => {
+            let hash: String = row.try_get("password_hash")?;
+            let version: i64 = row.try_get("security_version")?;
+            let active: i64 = row.try_get("is_active")?;
+            hash == record.password_hash && version == record.security_version && active != 0
+        }
+        None => false,
+    };
+    if !still_valid {
+        tx.rollback().await?;
+        return Err(fail());
+    }
     let (token, expires_at) =
-        auth::create_session(&state.pool, &record.view.id, state.config.session_ttl_secs).await?;
+        auth::create_session_conn(&mut tx, &record.view.id, state.config.session_ttl_secs).await?;
     let now = auth::now_iso();
     sqlx::query("UPDATE users SET last_login_at = ? WHERE id = ?")
         .bind(&now)
         .bind(&record.view.id)
-        .execute(&state.pool)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
+    state.login_throttle.record_success(&username);
 
     let mut view = record.view;
     view.last_login_at = Some(now);
@@ -116,7 +144,7 @@ pub async fn logout(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
-    if let Some(token) = auth::read_session_token(&headers) {
+    if let Some(token) = auth::read_session_token(&headers, state.config.cookie_secure) {
         auth::delete_session(&state.pool, &token).await?;
     }
     let mut resp = StatusCode::NO_CONTENT.into_response();
@@ -155,22 +183,80 @@ pub async fn change_own_password(
         .await?;
     let hash: String = row.try_get("password_hash")?;
     let _slot = state.try_hash_slot()?;
-    if !auth::verify_password(req.current_password, hash).await {
+    if !auth::verify_password(req.current_password, hash.clone()).await {
         state.login_throttle.record_failure(&throttle_key);
         return Err(AppError::Unauthorized(
             "current password is incorrect".to_string(),
         ));
     }
-    state.login_throttle.record_success(&throttle_key);
+    if let Some(gate) = &state.test_hooks.after_password_change_verify {
+        gate.pass().await;
+    }
     let new_hash = auth::hash_password(req.new_password).await?;
-    sqlx::query("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
-        .bind(&new_hash)
-        .bind(auth::now_iso())
-        .bind(&current.user.id)
-        .execute(&state.pool)
+    // Changing the password invalidates all other sessions and every API
+    // token, atomically with the password update. The caller's own session
+    // stays valid; API tokens are never exempt from this security event.
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    // Revalidate the live session and the verified password hash inside the
+    // write transaction: a concurrent admin reset/deactivation revokes the
+    // session and changes the hash, so this stale change is rejected rather
+    // than overwriting the reset password.
+    if let Err(err) = auth::revalidate_session_in_tx(
+        &mut tx,
+        &current.token_hash,
+        &current.user.id,
+        current.security_version,
+        false,
+    )
+    .await
+    {
+        tx.rollback().await?;
+        return Err(err);
+    }
+    let live_row =
+        sqlx::query("SELECT password_hash, security_version, is_active FROM users WHERE id = ?")
+            .bind(&current.user.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let live_matches = match live_row {
+        Some(row) => {
+            let live_hash: String = row.try_get("password_hash")?;
+            let live_version: i64 = row.try_get("security_version")?;
+            let live_active: i64 = row.try_get("is_active")?;
+            live_hash == hash && live_version == current.security_version && live_active != 0
+        }
+        None => false,
+    };
+    if !live_matches {
+        tx.rollback().await?;
+        state.login_throttle.record_failure(&throttle_key);
+        return Err(AppError::Unauthorized(
+            "current password is incorrect".to_string(),
+        ));
+    }
+    let updated = sqlx::query(
+        "UPDATE users SET password_hash = ?, updated_at = ?, \
+         security_version = security_version + 1 \
+         WHERE id = ? AND password_hash = ? AND security_version = ? AND is_active = 1",
+    )
+    .bind(&new_hash)
+    .bind(auth::now_iso())
+    .bind(&current.user.id)
+    .bind(&hash)
+    .bind(current.security_version)
+    .execute(&mut *tx)
+    .await?;
+    if updated.rows_affected() != 1 {
+        tx.rollback().await?;
+        state.login_throttle.record_failure(&throttle_key);
+        return Err(AppError::Unauthorized(
+            "current password is incorrect".to_string(),
+        ));
+    }
+    auth::delete_user_sessions_except_conn(&mut tx, &current.user.id, Some(&current.token_hash))
         .await?;
-    // Sign out other sessions; the caller's own session stays valid.
-    auth::delete_user_sessions_except(&state.pool, &current.user.id, Some(&current.token_hash))
-        .await?;
+    auth::revoke_user_api_tokens_conn(&mut tx, &current.user.id).await?;
+    tx.commit().await?;
+    state.login_throttle.record_success(&throttle_key);
     Ok(StatusCode::NO_CONTENT)
 }

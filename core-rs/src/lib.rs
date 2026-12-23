@@ -2,9 +2,11 @@
 //!
 //! This crate is the Rust core for identity, sessions, users and groups.
 
+pub mod api_tokens;
 pub mod auth;
 pub mod config;
 pub mod connector;
+pub mod dashboards;
 pub mod db;
 pub mod error;
 pub mod models;
@@ -12,5 +14,6 @@ pub mod routes;
 pub mod state;
 pub mod sync;
 pub mod throttle;
+pub mod visibility;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

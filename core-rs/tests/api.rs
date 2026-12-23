@@ -39,6 +39,19 @@ async fn harness() -> Harness {
     harness_with_ttl(3600).await
 }
 
+async fn harness_with_cookie_secure(cookie_secure: bool) -> Harness {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut config = Config::for_tests(dir.path().join("castellan-test.db"));
+    config.cookie_secure = cookie_secure;
+    let pool = db::connect(&config.db_path).await.expect("db connect");
+    let app = routes::router(AppState::new(pool.clone(), config));
+    Harness {
+        app,
+        pool,
+        _dir: dir,
+    }
+}
+
 async fn call(
     app: &Router,
     method: Method,
@@ -48,7 +61,7 @@ async fn call(
 ) -> (StatusCode, HeaderMap, Value) {
     let mut builder = Request::builder().method(method).uri(path);
     if let Some(token) = cookie {
-        builder = builder.header(header::COOKIE, format!("castellan_session={token}"));
+        builder = builder.header(header::COOKIE, format!("__Host-castellan_session={token}"));
     }
     let request = match body {
         Some(value) => builder
@@ -272,6 +285,42 @@ async fn bootstrap_login_cookie_flags_and_me() {
         .unwrap();
     assert_eq!(stored_token_hash.len(), 64);
     assert_ne!(stored_token_hash, token);
+}
+
+#[tokio::test]
+async fn concurrent_first_admin_bootstrap_creates_exactly_one_admin() {
+    let h = harness().await;
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(4));
+    let mut tasks = Vec::new();
+    for i in 0..4 {
+        let pool = h.pool.clone();
+        let barrier = barrier.clone();
+        tasks.push(tokio::spawn(async move {
+            barrier.wait().await;
+            auth::bootstrap_admin(&pool, &format!("admin{i}"), "concurrent long password 42")
+                .await
+                .expect("bootstrap")
+        }));
+    }
+    let mut created = 0;
+    for task in tasks {
+        if task.await.expect("bootstrap task") {
+            created += 1;
+        }
+    }
+    assert_eq!(created, 1, "exactly one concurrent bootstrap may win");
+    let users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(users, 1);
+    let (username, is_admin): (String, i64) =
+        sqlx::query_as("SELECT username, is_admin FROM users")
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert!(username.starts_with("admin"));
+    assert_eq!(is_admin, 1);
 }
 
 #[tokio::test]
@@ -826,8 +875,14 @@ async fn logout_clears_session_and_cookie() {
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     let cookie = set_cookie(&headers);
+    assert!(
+        cookie.starts_with("__Host-castellan_session=;"),
+        "logout must clear the active Secure cookie name: {cookie}"
+    );
     assert!(cookie.contains("Max-Age=0"), "cookie: {cookie}");
     assert!(cookie.contains("HttpOnly"), "cookie: {cookie}");
+    assert!(cookie.contains("Secure"), "cookie: {cookie}");
+    assert!(cookie.contains("SameSite=Strict"), "cookie: {cookie}");
     let (status, _, _) = call(&h.app, Method::GET, "/api/v1/auth/me", Some(&admin), None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     let sessions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions")
@@ -840,6 +895,202 @@ async fn logout_clears_session_and_cookie() {
     let (status, headers, _) = call(&h.app, Method::POST, "/api/v1/auth/logout", None, None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert!(set_cookie(&headers).contains("Max-Age=0"));
+}
+
+async fn request_with_raw_cookie(
+    app: &Router,
+    method: Method,
+    path: &str,
+    cookie: Option<&str>,
+) -> StatusCode {
+    let mut builder = Request::builder().method(method).uri(path);
+    if let Some(value) = cookie {
+        builder = builder.header(header::COOKIE, value);
+    }
+    let response = app
+        .clone()
+        .oneshot(builder.body(Body::empty()).expect("request"))
+        .await
+        .expect("response");
+    response.status()
+}
+
+#[tokio::test]
+async fn secure_cookie_name_is_mode_specific_and_logout_clears_that_cookie() {
+    // Secure mode: only `__Host-castellan_session` is accepted. The plain
+    // sibling-subdomain-shadowable name must not authenticate, even with a
+    // valid token.
+    let h = harness_with_cookie_secure(true).await;
+    assert!(auth::bootstrap_admin(&h.pool, ADMIN_USER, ADMIN_PASSWORD)
+        .await
+        .unwrap());
+    let (status, headers, _) = call(
+        &h.app,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        Some(json!({ "username": ADMIN_USER, "password": ADMIN_PASSWORD })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let set = set_cookie(&headers);
+    assert!(
+        set.starts_with("__Host-castellan_session="),
+        "cookie: {set}"
+    );
+    assert!(set.contains("; Secure"), "cookie: {set}");
+    let token = session_token(&headers);
+    assert_eq!(
+        request_with_raw_cookie(
+            &h.app,
+            Method::GET,
+            "/api/v1/auth/me",
+            Some(&format!("castellan_session={token}")),
+        )
+        .await,
+        StatusCode::UNAUTHORIZED,
+        "plain cookie name must be ignored when Secure is enabled"
+    );
+    assert_eq!(
+        request_with_raw_cookie(
+            &h.app,
+            Method::GET,
+            "/api/v1/auth/me",
+            Some(&format!("__Host-castellan_session={token}")),
+        )
+        .await,
+        StatusCode::OK
+    );
+    let (status, headers, _) = call(
+        &h.app,
+        Method::POST,
+        "/api/v1/auth/logout",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let cleared = set_cookie(&headers);
+    assert!(
+        cleared.starts_with("__Host-castellan_session=;"),
+        "logout must clear the configured Secure cookie: {cleared}"
+    );
+    assert!(cleared.contains("; Secure"), "cookie: {cleared}");
+    assert!(cleared.contains("Max-Age=0"), "cookie: {cleared}");
+    let sessions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(sessions, 0);
+
+    // Plain-HTTP development mode: the plain name is issued/accepted and the
+    // `__Host-` name is not accepted under that configuration.
+    let h = harness_with_cookie_secure(false).await;
+    assert!(auth::bootstrap_admin(&h.pool, ADMIN_USER, ADMIN_PASSWORD)
+        .await
+        .unwrap());
+    let (status, headers, _) = call(
+        &h.app,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        Some(json!({ "username": ADMIN_USER, "password": ADMIN_PASSWORD })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let set = set_cookie(&headers);
+    assert!(set.starts_with("castellan_session="), "cookie: {set}");
+    assert!(!set.contains("; Secure"), "cookie: {set}");
+    let token = session_token(&headers);
+    assert_eq!(
+        request_with_raw_cookie(
+            &h.app,
+            Method::GET,
+            "/api/v1/auth/me",
+            Some(&format!("__Host-castellan_session={token}")),
+        )
+        .await,
+        StatusCode::UNAUTHORIZED,
+        "Secure-prefixed cookie name must be ignored when Secure is disabled"
+    );
+    assert_eq!(
+        request_with_raw_cookie(
+            &h.app,
+            Method::GET,
+            "/api/v1/auth/me",
+            Some(&format!("castellan_session={token}")),
+        )
+        .await,
+        StatusCode::OK
+    );
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/auth/logout")
+        .header(header::COOKIE, format!("castellan_session={token}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = h.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let cleared = set_cookie(response.headers());
+    assert!(
+        cleared.starts_with("castellan_session=;"),
+        "logout must clear the plain configured cookie: {cleared}"
+    );
+    assert!(!cleared.contains("; Secure"), "cookie: {cleared}");
+    assert!(cleared.contains("Max-Age=0"), "cookie: {cleared}");
+}
+
+#[tokio::test]
+async fn role_transitions_keep_sessions_but_apply_privileges_live() {
+    let h = harness().await;
+    let admin = admin_cookie(&h).await;
+    let bob_id = create_user(&h, &admin, "bob", USER_PASSWORD, false).await;
+    let bob = login(&h.app, "bob", USER_PASSWORD).await;
+
+    // Promotion makes the existing session admin without re-login.
+    let (status, _, _) = call(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/users/{bob_id}"),
+        Some(&admin),
+        Some(json!({ "is_admin": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = call(&h.app, Method::GET, "/api/v1/users", Some(&bob), None).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "promoted session reaches admin route"
+    );
+
+    // Demotion invalidates only admin privileges, not the session row itself:
+    // the user stays authenticated for non-admin routes and is immediately
+    // fenced off from admin routes.
+    let (status, _, _) = call(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/users/{bob_id}"),
+        Some(&admin),
+        Some(json!({ "is_admin": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, me) = call(&h.app, Method::GET, "/api/v1/auth/me", Some(&bob), None).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "role change must not delete the session"
+    );
+    assert_eq!(me["is_admin"], json!(false));
+    let (status, _, _) = call(&h.app, Method::GET, "/api/v1/users", Some(&bob), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let sessions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE user_id = ?")
+        .bind(&bob_id)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(sessions, 1);
 }
 
 #[tokio::test]
@@ -1272,10 +1523,10 @@ async fn concurrent_admin_demotions_cannot_remove_all_admins() {
     assert_eq!(
         statuses
             .iter()
-            .filter(|s| **s == StatusCode::CONFLICT)
+            .filter(|s| **s == StatusCode::FORBIDDEN)
             .count(),
         1,
-        "the other demotion must be refused: {statuses:?}"
+        "the other demotion must fail live admin revalidation: {statuses:?}"
     );
 
     // Read-back: at least one active admin remains.
@@ -1326,7 +1577,7 @@ async fn cross_origin_mutations_are_rejected() {
     let request = Request::builder()
         .method(Method::POST)
         .uri("/api/v1/auth/login")
-        .header(header::HOST, "castellan.example")
+        .header(header::HOST, "localhost")
         .header(header::ORIGIN, "https://evil.example")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(
@@ -1336,12 +1587,24 @@ async fn cross_origin_mutations_are_rejected() {
     let response = h.app.clone().oneshot(request).await.expect("response");
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
 
+    // DNS-rebinding-style Host not on the allowlist is rejected even when the
+    // Origin matches it.
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v1/sites")
+        .header(header::HOST, "evil.example")
+        .header(header::ORIGIN, "https://evil.example")
+        .body(Body::empty())
+        .expect("request");
+    let response = h.app.clone().oneshot(request).await.expect("response");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
     // Same-origin request is allowed through to normal handling (401 unauth).
     let request = Request::builder()
         .method(Method::POST)
         .uri("/api/v1/auth/login")
-        .header(header::HOST, "castellan.example")
-        .header(header::ORIGIN, "https://castellan.example")
+        .header(header::HOST, "localhost")
+        .header(header::ORIGIN, "http://localhost")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(
             json!({ "username": ADMIN_USER, "password": ADMIN_PASSWORD }).to_string(),

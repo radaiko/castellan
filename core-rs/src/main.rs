@@ -214,19 +214,20 @@ fn healthcheck() -> Result<(), String> {
     let bind: SocketAddr = raw_bind
         .parse()
         .map_err(|_| format!("CASTELLAN_BIND is not a host:port socket address: {raw_bind}"))?;
-    let host = if bind.ip().is_unspecified() {
-        std::net::IpAddr::from([127, 0, 0, 1])
-    } else {
-        bind.ip()
-    };
+    let host = castellan_core::config::healthcheck_connect_ip(bind);
+    let healthcheck_host = castellan_core::config::healthcheck_host(
+        std::env::var("CASTELLAN_ALLOWED_HOSTS").ok().as_deref(),
+    )?;
     let target = SocketAddr::new(host, bind.port());
     let mut stream = TcpStream::connect_timeout(&target, Duration::from_secs(2))
         .map_err(|err| format!("healthcheck connect failed: {err}"))?;
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
         .map_err(|err| err.to_string())?;
+    let request =
+        format!("GET /healthz HTTP/1.1\r\nHost: {healthcheck_host}\r\nConnection: close\r\n\r\n");
     stream
-        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .write_all(request.as_bytes())
         .map_err(|err| err.to_string())?;
     let mut response = String::new();
     std::io::Read::read_to_string(&mut stream, &mut response).map_err(|err| err.to_string())?;

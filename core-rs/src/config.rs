@@ -1,7 +1,7 @@
 //! Process configuration, read from the environment at startup.
 //! Source-available, All Rights Reserved (see LICENSE).
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 
 #[derive(Clone)]
@@ -28,6 +28,12 @@ pub struct Config {
     /// `CASTELLAN_ADMIN_PASSWORD`). Used only while the users table is empty.
     /// The password is never stored in plaintext and never logged.
     pub bootstrap_admin: Option<(String, String)>,
+    /// Host header allowlist used to reject DNS-rebinding requests
+    /// (`CASTELLAN_ALLOWED_HOSTS`, comma-separated host[:port]). Defaults to
+    /// loopback names (plus a concrete bind IP) so a browser cannot reach the
+    /// API through an attacker-controlled hostname; deployments behind a
+    /// proxy must list their public hostname explicitly.
+    pub allowed_hosts: Vec<String>,
 }
 
 /// Custom `Debug` so a `{:?}` of the config can never print the bootstrap
@@ -46,6 +52,7 @@ impl std::fmt::Debug for Config {
                 "bootstrap_admin",
                 &self.bootstrap_admin.as_ref().map(|(user, _)| user.as_str()),
             )
+            .field("allowed_hosts", &self.allowed_hosts)
             .finish()
     }
 }
@@ -103,6 +110,67 @@ pub fn validate_token_env_name(raw: &str) -> Result<String, String> {
         );
     }
     Ok(name.to_string())
+}
+
+pub fn default_allowed_hosts(bind: SocketAddr) -> Vec<String> {
+    let mut hosts = vec![
+        "localhost".to_string(),
+        "127.0.0.1".to_string(),
+        "[::1]".to_string(),
+    ];
+    if !bind.ip().is_unspecified() {
+        // Host headers and `split_host_port` represent IPv6 literals in
+        // brackets, so a concrete IPv6 bind address must be allowlisted in
+        // bracket form too (`[2001:db8::5]`, not `2001:db8::5`).
+        let ip = match bind.ip() {
+            IpAddr::V6(ip) => format!("[{ip}]"),
+            IpAddr::V4(ip) => ip.to_string(),
+        };
+        if !hosts.iter().any(|h| h == &ip) {
+            hosts.push(ip);
+        }
+    }
+    hosts
+}
+
+/// Pick the loopback address the `healthcheck` subcommand connects to. A
+/// wildcard IPv4 listener is reached on 127.0.0.1 and a wildcard IPv6 listener
+/// (`[::]`) must be reached on `[::1]`, not an IPv4 loopback address.
+pub fn healthcheck_connect_ip(bind: SocketAddr) -> IpAddr {
+    match bind.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ip => ip,
+    }
+}
+
+/// Pick the Host header used by the `healthcheck` subcommand. The Host
+/// allowlist middleware rejects `localhost` when `CASTELLAN_ALLOWED_HOSTS` is
+/// configured for a reverse-proxy hostname, so the probe must present the
+/// first configured allowlist entry (or `localhost` when defaults apply).
+pub fn healthcheck_host(allowed_hosts_env: Option<&str>) -> Result<String, String> {
+    if let Some(raw) = allowed_hosts_env {
+        for item in raw.split(',') {
+            let name = item.trim();
+            if !name.is_empty() {
+                return validate_allowed_host(name);
+            }
+        }
+    }
+    Ok("localhost".to_string())
+}
+
+fn validate_allowed_host(raw: &str) -> Result<String, String> {
+    let host = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty()
+        || host.len() > 255
+        || host
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '/' || c == '@')
+    {
+        return Err("CASTELLAN_ALLOWED_HOSTS entries must be host[:port] names".to_string());
+    }
+    Ok(host)
 }
 
 impl Config {
@@ -215,6 +283,28 @@ impl Config {
             Err(_) => Vec::new(),
         };
 
+        let allowed_hosts = match std::env::var("CASTELLAN_ALLOWED_HOSTS") {
+            Ok(raw) if !raw.trim().is_empty() => {
+                let mut out = Vec::new();
+                for item in raw.split(',') {
+                    let name = item.trim();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let normalized = validate_allowed_host(name)?;
+                    if !out.iter().any(|existing| existing == &normalized) {
+                        out.push(normalized);
+                    }
+                }
+                if out.is_empty() {
+                    default_allowed_hosts(bind)
+                } else {
+                    out
+                }
+            }
+            Ok(_) | Err(_) => default_allowed_hosts(bind),
+        };
+
         Ok(Self {
             bind,
             db_path,
@@ -224,12 +314,14 @@ impl Config {
             sync_enabled,
             allowed_token_envs,
             bootstrap_admin,
+            allowed_hosts,
         })
     }
 
     pub fn for_tests(db_path: impl Into<PathBuf>) -> Self {
+        let bind: SocketAddr = "127.0.0.1:0".parse().expect("valid literal address");
         Self {
-            bind: "127.0.0.1:0".parse().expect("valid literal address"),
+            bind,
             db_path: db_path.into(),
             session_ttl_secs: 3600,
             cookie_secure: true,
@@ -237,13 +329,91 @@ impl Config {
             sync_enabled: false,
             allowed_token_envs: Vec::new(),
             bootstrap_admin: None,
+            allowed_hosts: default_allowed_hosts(bind),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::validate_token_env_name;
+    use super::{
+        default_allowed_hosts, healthcheck_connect_ip, healthcheck_host, validate_allowed_host,
+        validate_token_env_name,
+    };
+
+    #[test]
+    fn healthcheck_host_tracks_configured_allowlist() {
+        assert_eq!(healthcheck_host(None).unwrap(), "localhost");
+        assert_eq!(healthcheck_host(Some("")).unwrap(), "localhost");
+        assert_eq!(healthcheck_host(Some(" , ")).unwrap(), "localhost");
+        assert_eq!(
+            healthcheck_host(Some(" Castellan.Example , localhost")).unwrap(),
+            "castellan.example"
+        );
+        assert_eq!(
+            healthcheck_host(Some("castellan.example:8443")).unwrap(),
+            "castellan.example:8443"
+        );
+        assert!(healthcheck_host(Some("bad\r\nhost")).is_err());
+    }
+
+    #[test]
+    fn healthcheck_connect_ip_uses_matching_loopback_for_wildcards() {
+        assert_eq!(
+            healthcheck_connect_ip("0.0.0.0:8080".parse().unwrap()),
+            "127.0.0.1".parse::<std::net::IpAddr>().unwrap()
+        );
+        assert_eq!(
+            healthcheck_connect_ip("[::]:8080".parse().unwrap()),
+            "::1".parse::<std::net::IpAddr>().unwrap()
+        );
+        assert_eq!(
+            healthcheck_connect_ip("127.0.0.1:8080".parse().unwrap()),
+            "127.0.0.1".parse::<std::net::IpAddr>().unwrap()
+        );
+        assert_eq!(
+            healthcheck_connect_ip("[::1]:8080".parse().unwrap()),
+            "::1".parse::<std::net::IpAddr>().unwrap()
+        );
+        assert_eq!(
+            healthcheck_connect_ip("[2001:db8::5]:8080".parse().unwrap()),
+            "2001:db8::5".parse::<std::net::IpAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn allowed_hosts_defaults_and_validation() {
+        let hosts = default_allowed_hosts("127.0.0.1:8080".parse().unwrap());
+        assert!(hosts.iter().any(|h| h == "localhost"));
+        assert!(hosts.iter().any(|h| h == "127.0.0.1"));
+        let hosts = default_allowed_hosts("10.0.0.5:8080".parse().unwrap());
+        assert!(hosts.iter().any(|h| h == "10.0.0.5"));
+        // IPv6 binds are represented with brackets in Host/split_host_port so
+        // the default allowlist must contain the bracketed literal.
+        let hosts = default_allowed_hosts("[2001:db8::5]:8080".parse().unwrap());
+        assert!(hosts.iter().any(|h| h == "[2001:db8::5]"), "{hosts:?}");
+        assert!(!hosts.iter().any(|h| h == "2001:db8::5"));
+        let hosts = default_allowed_hosts("[::]:8080".parse().unwrap());
+        assert!(hosts.iter().any(|h| h == "[::1]"), "{hosts:?}");
+        assert!(!hosts.iter().any(|h| h == "[::]"));
+        let hosts = default_allowed_hosts("[::1]:8080".parse().unwrap());
+        assert_eq!(
+            hosts.iter().filter(|h| h.as_str() == "[::1]").count(),
+            1,
+            "{hosts:?}"
+        );
+        assert_eq!(
+            validate_allowed_host(" Castellan.Example. ").unwrap(),
+            "castellan.example"
+        );
+        assert_eq!(
+            validate_allowed_host("localhost:8080").unwrap(),
+            "localhost:8080"
+        );
+        for bad in ["", "bad/host", "user@host", "has space", "x\ny"] {
+            assert!(validate_allowed_host(bad).is_err(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn token_env_names_are_trimmed_and_validated() {

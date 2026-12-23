@@ -82,6 +82,7 @@ pub async fn list_groups(
         ));
     }
 
+    let mut tx = state.pool.begin().await?;
     let (total, rows) = match &needle {
         Some(needle) => {
             let total: i64 = sqlx::query_scalar(
@@ -90,7 +91,7 @@ pub async fn list_groups(
             )
             .bind(needle)
             .bind(needle)
-            .fetch_one(&state.pool)
+            .fetch_one(&mut *tx)
             .await?;
             let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "{GROUP_SELECT} WHERE instr(lower(g.name), ?) > 0 \
@@ -101,24 +102,25 @@ pub async fn list_groups(
             .bind(needle)
             .bind(limit)
             .bind(offset)
-            .fetch_all(&state.pool)
+            .fetch_all(&mut *tx)
             .await?;
             (total, rows)
         }
         None => {
             let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM groups")
-                .fetch_one(&state.pool)
+                .fetch_one(&mut *tx)
                 .await?;
             let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "{GROUP_SELECT} ORDER BY g.name LIMIT ? OFFSET ?"
             )))
             .bind(limit)
             .bind(offset)
-            .fetch_all(&state.pool)
+            .fetch_all(&mut *tx)
             .await?;
             (total, rows)
         }
     };
+    tx.commit().await?;
 
     let groups = rows
         .iter()
@@ -148,7 +150,7 @@ pub struct CreateGroupRequest {
 
 pub async fn create_group(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    admin: AdminUser,
     Json(req): Json<CreateGroupRequest>,
 ) -> Result<(StatusCode, Json<GroupView>), AppError> {
     let name = validate_group_name(&req.name)?;
@@ -158,6 +160,8 @@ pub async fn create_group(
     };
     let id = uuid::Uuid::new_v4().to_string();
     let now = auth::now_iso();
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    auth::authorize_admin_in_tx(&mut tx, &admin.0).await?;
     let result = sqlx::query(
         "INSERT INTO groups (id, name, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
     )
@@ -166,15 +170,17 @@ pub async fn create_group(
     .bind(&description)
     .bind(&now)
     .bind(&now)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await;
     match result {
         Ok(_) => {}
         Err(err) if is_unique_violation(&err) => {
+            tx.rollback().await?;
             return Err(AppError::Conflict("group name already exists".to_string()));
         }
         Err(err) => return Err(err.into()),
     }
+    tx.commit().await?;
     Ok((
         StatusCode::CREATED,
         Json(get_group_or_404(&state, &id).await?),
@@ -189,11 +195,23 @@ pub struct UpdateGroupRequest {
 
 pub async fn update_group(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    admin: AdminUser,
     Path(id): Path<String>,
     Json(req): Json<UpdateGroupRequest>,
 ) -> Result<Json<GroupView>, AppError> {
-    let existing = get_group_or_404(&state, &id).await?;
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    auth::authorize_admin_in_tx(&mut tx, &admin.0).await?;
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "{GROUP_SELECT} WHERE g.id = ?"
+    )))
+    .bind(&id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(row) = row else {
+        tx.rollback().await?;
+        return Err(AppError::NotFound("group not found".to_string()));
+    };
+    let existing = GroupView::from_row(&row)?;
     let name = match &req.name {
         Some(name) => validate_group_name(name)?,
         None => existing.name.clone(),
@@ -208,107 +226,180 @@ pub async fn update_group(
             .bind(&description)
             .bind(auth::now_iso())
             .bind(&id)
-            .execute(&state.pool)
+            .execute(&mut *tx)
             .await;
     match result {
         Ok(_) => {}
         Err(err) if is_unique_violation(&err) => {
+            tx.rollback().await?;
             return Err(AppError::Conflict("group name already exists".to_string()));
         }
         Err(err) => return Err(err.into()),
     }
+    tx.commit().await?;
     Ok(Json(get_group_or_404(&state, &id).await?))
 }
 
 pub async fn delete_group(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    admin: AdminUser,
     Path(id): Path<String>,
 ) -> Result<StatusCode, AppError> {
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    auth::authorize_admin_in_tx(&mut tx, &admin.0).await?;
     let result = sqlx::query("DELETE FROM groups WHERE id = ?")
         .bind(&id)
-        .execute(&state.pool)
+        .execute(&mut *tx)
         .await?;
     if result.rows_affected() == 0 {
+        tx.rollback().await?;
         return Err(AppError::NotFound("group not found".to_string()));
     }
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Serialize)]
 pub struct MemberList {
     pub total: i64,
+    pub limit: i64,
+    pub offset: i64,
     pub members: Vec<UserView>,
+}
+
+#[derive(Deserialize)]
+pub struct MemberListParams {
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
 }
 
 pub async fn list_members(
     State(state): State<AppState>,
     _admin: AdminUser,
     Path(id): Path<String>,
+    Query(params): Query<MemberListParams>,
 ) -> Result<Json<MemberList>, AppError> {
     get_group_or_404(&state, &id).await?;
+    let (limit, offset) = crate::visibility::validate_page(params.limit, params.offset)?;
+    let mut tx = state.pool.begin().await?;
+    let total: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM group_members gm WHERE gm.group_id = ?")
+            .bind(&id)
+            .fetch_one(&mut *tx)
+            .await?;
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {USER_COLUMNS_ALIASED} FROM users u \
          JOIN group_members gm ON gm.user_id = u.id \
-         WHERE gm.group_id = ? ORDER BY u.username"
+         WHERE gm.group_id = ? ORDER BY u.username LIMIT ? OFFSET ?"
     )))
     .bind(&id)
-    .fetch_all(&state.pool)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(&mut *tx)
     .await?;
+    tx.commit().await?;
     let members = rows
         .iter()
         .map(UserView::from_row)
         .collect::<Result<Vec<_>, _>>()?;
-    let total = members.len() as i64;
-    Ok(Json(MemberList { total, members }))
+    Ok(Json(MemberList {
+        total,
+        limit,
+        offset,
+        members,
+    }))
 }
 
-async fn ensure_group_exists(state: &AppState, id: &str) -> Result<(), AppError> {
-    get_group_or_404(state, id).await.map(|_| ())
+#[derive(Deserialize, Default)]
+pub struct AddMemberRequest {
+    #[serde(default)]
+    pub acknowledge_data_disclosure: bool,
 }
 
-async fn ensure_user_exists(state: &AppState, id: &str) -> Result<(), AppError> {
-    let row = sqlx::query("SELECT id FROM users WHERE id = ?")
-        .bind(id)
-        .fetch_optional(&state.pool)
-        .await?;
-    match row {
-        Some(_) => Ok(()),
-        None => Err(AppError::NotFound("user not found".to_string())),
-    }
-}
+const MEMBER_DISCLOSURE_HINT: &str = "this group has shared dashboards whose HTML can contain \
+    copied privileged data not visible through device permissions; adding a member requires \
+    acknowledge_data_disclosure=true confirming the shared dashboard content may be disclosed";
 
 pub async fn add_member(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    admin: AdminUser,
     Path((group_id, user_id)): Path<(String, String)>,
+    body: Option<Json<AddMemberRequest>>,
 ) -> Result<StatusCode, AppError> {
-    ensure_group_exists(&state, &group_id).await?;
-    ensure_user_exists(&state, &user_id).await?;
+    let acknowledge = body.is_some_and(|Json(req)| req.acknowledge_data_disclosure);
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    auth::authorize_admin_in_tx(&mut tx, &admin.0).await?;
+    let group_exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM groups WHERE id = ?")
+        .bind(&group_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if group_exists.is_none() {
+        tx.rollback().await?;
+        return Err(AppError::NotFound("group not found".to_string()));
+    }
+    let user_exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM users WHERE id = ?")
+        .bind(&user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if user_exists.is_none() {
+        tx.rollback().await?;
+        return Err(AppError::NotFound("user not found".to_string()));
+    }
+    let already_member: Option<i64> =
+        sqlx::query_scalar("SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?")
+            .bind(&group_id)
+            .bind(&user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if already_member.is_some() {
+        tx.commit().await?;
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    let shared_dashboards: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM dashboard_group_access WHERE group_id = ?")
+            .bind(&group_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if shared_dashboards > 0 && !acknowledge {
+        tx.rollback().await?;
+        return Err(AppError::Unprocessable(MEMBER_DISCLOSURE_HINT.to_string()));
+    }
     sqlx::query(
         "INSERT OR IGNORE INTO group_members (group_id, user_id, added_at) VALUES (?, ?, ?)",
     )
     .bind(&group_id)
     .bind(&user_id)
     .bind(auth::now_iso())
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn remove_member(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    admin: AdminUser,
     Path((group_id, user_id)): Path<(String, String)>,
 ) -> Result<StatusCode, AppError> {
-    ensure_group_exists(&state, &group_id).await?;
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    auth::authorize_admin_in_tx(&mut tx, &admin.0).await?;
+    let group_exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM groups WHERE id = ?")
+        .bind(&group_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if group_exists.is_none() {
+        tx.rollback().await?;
+        return Err(AppError::NotFound("group not found".to_string()));
+    }
     let result = sqlx::query("DELETE FROM group_members WHERE group_id = ? AND user_id = ?")
         .bind(&group_id)
         .bind(&user_id)
-        .execute(&state.pool)
+        .execute(&mut *tx)
         .await?;
     if result.rows_affected() == 0 {
+        tx.rollback().await?;
         return Err(AppError::NotFound("member not found".to_string()));
     }
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }

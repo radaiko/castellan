@@ -38,6 +38,8 @@ impl UserView {
 pub struct UserRecord {
     pub view: UserView,
     pub password_hash: String,
+    /// Monotonic account security version (see migration 0005).
+    pub security_version: i64,
 }
 
 impl UserRecord {
@@ -45,6 +47,7 @@ impl UserRecord {
         Ok(Self {
             view: UserView::from_row(row)?,
             password_hash: row.try_get("password_hash")?,
+            security_version: row.try_get("security_version")?,
         })
     }
 }
@@ -120,6 +123,27 @@ impl SiteView {
             last_seen_at: row.try_get("last_seen_at")?,
             error: row.try_get("error")?,
         })
+    }
+}
+
+/// Reduced non-admin representation of a site. Deliberately excludes the
+/// connection URL, token environment-variable name, HA version/location,
+/// error text and aggregate inventory counts (counts could reveal devices the
+/// caller has no grant for).
+#[derive(Debug, Clone, Serialize)]
+pub struct SiteSummary {
+    pub id: String,
+    pub name: String,
+    pub ok: bool,
+}
+
+impl From<&SiteView> for SiteSummary {
+    fn from(site: &SiteView) -> Self {
+        Self {
+            id: site.id.clone(),
+            name: site.name.clone(),
+            ok: site.ok,
+        }
     }
 }
 

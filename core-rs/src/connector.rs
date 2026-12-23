@@ -32,11 +32,21 @@ pub struct Area {
 }
 
 #[derive(Debug, Clone)]
+pub struct Device {
+    pub device_id: String,
+    pub name: Option<String>,
+    pub manufacturer: Option<String>,
+    pub model: Option<String>,
+    pub area_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct Entity {
     pub entity_id: String,
     pub domain: String,
     pub friendly_name: Option<String>,
     pub state: Option<String>,
+    pub device_id: Option<String>,
     pub area_id: Option<String>,
     pub area_name: Option<String>,
     pub floor_id: Option<String>,
@@ -50,6 +60,7 @@ pub struct Inventory {
     pub location_name: Option<String>,
     pub floors: Vec<Floor>,
     pub areas: Vec<Area>,
+    pub devices: Vec<Device>,
     pub entities: Vec<Entity>,
 }
 
@@ -352,13 +363,38 @@ pub async fn fetch_inventory(
     }
     let area_map: HashMap<&str, &Area> = areas.iter().map(|a| (a.area_id.as_str(), a)).collect();
 
+    let mut devices = Vec::with_capacity(devices_raw.len());
     let mut device_area: HashMap<String, String> = HashMap::new();
     for device in &devices_raw {
-        if let (Some(id), Some(area)) = (str_field(device, "id"), str_field(device, "area_id")) {
-            if !area.is_empty() && area.chars().count() <= 128 {
-                device_area.insert(id, area);
-            }
+        let Some(id) = str_field(device, "id") else {
+            return Err("Home Assistant returned an invalid device identifier".to_string());
+        };
+        if id.is_empty() || id.chars().count() > 128 {
+            return Err("Home Assistant returned an invalid device identifier".to_string());
         }
+        let area_id = match str_field(device, "area_id") {
+            None => None,
+            Some(value) if value.is_empty() || value.chars().count() > 128 => {
+                return Err("Home Assistant returned an invalid area identifier".to_string());
+            }
+            Some(value) => Some(value),
+        };
+        if let Some(area) = &area_id {
+            device_area.insert(id.clone(), area.clone());
+        }
+        let name = str_field(device, "name_by_user")
+            .filter(|n| !n.is_empty())
+            .or_else(|| str_field(device, "name"))
+            .map(|n| truncate_chars(&n, 255));
+        let manufacturer = str_field(device, "manufacturer").map(|m| truncate_chars(&m, 128));
+        let model = str_field(device, "model").map(|m| truncate_chars(&m, 128));
+        devices.push(Device {
+            device_id: id,
+            name,
+            manufacturer,
+            model,
+            area_id,
+        });
     }
     let mut entity_reg: HashMap<String, &Value> = HashMap::new();
     for entry in &entities_raw {
@@ -376,10 +412,19 @@ pub async fn fetch_inventory(
             return Err("Home Assistant returned an invalid entity identifier".to_string());
         }
         let entry = entity_reg.get(&entity_id).copied();
+        let entity_device_id = match entry.and_then(|e| e.get("device_id")) {
+            None | Some(Value::Null) => None,
+            Some(Value::String(value)) if !value.is_empty() && value.chars().count() <= 128 => {
+                Some(value.clone())
+            }
+            Some(_) => {
+                return Err("Home Assistant returned an invalid device identifier".to_string());
+            }
+        };
         let area_id = match entry.and_then(|e| str_field(e, "area_id")).or_else(|| {
-            entry
-                .and_then(|e| str_field(e, "device_id"))
-                .and_then(|device_id| device_area.get(&device_id).cloned())
+            entity_device_id
+                .as_deref()
+                .and_then(|device_id| device_area.get(device_id).cloned())
         }) {
             None => None,
             Some(id) if id.is_empty() || id.chars().count() > 128 => {
@@ -407,6 +452,7 @@ pub async fn fetch_inventory(
             domain: truncate_chars(&domain, 64),
             friendly_name: Some(truncate_chars(&friendly_name, 255)),
             state: str_field(state, "state").map(|s| truncate_chars(&s, 255)),
+            device_id: entity_device_id,
             area_name: area.and_then(|a| a.name.clone()),
             area_id,
             floor_id,
@@ -420,6 +466,7 @@ pub async fn fetch_inventory(
         location_name: str_field(&config, "location_name").map(|v| truncate_chars(&v, 255)),
         floors,
         areas,
+        devices,
         entities,
     })
 }

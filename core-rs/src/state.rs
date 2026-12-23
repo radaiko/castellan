@@ -2,10 +2,11 @@
 //! Source-available, All Rights Reserved (see LICENSE).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use sqlx::SqlitePool;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::auth;
 use crate::config::Config;
@@ -16,6 +17,57 @@ use crate::throttle::LoginThrottle;
 const MAX_CONCURRENT_HASHES: usize = 8;
 /// Maximum number of site syncs running at once (across all sites).
 const MAX_CONCURRENT_SYNCS: usize = 4;
+
+/// Deterministic synchronization gate for regression tests. Production code
+/// only pays an `Option` check; when a gate is installed it pauses the first
+/// armed request at a named hook until the test releases it, so race tests
+/// need no sleeps.
+pub struct TestGate {
+    armed: AtomicBool,
+    reached: Notify,
+    proceed: Notify,
+}
+
+impl TestGate {
+    /// Create a disarmed gate; call [`TestGate::arm`] immediately before the
+    /// request that should pause at the hook.
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            armed: AtomicBool::new(false),
+            reached: Notify::new(),
+            proceed: Notify::new(),
+        })
+    }
+
+    pub fn arm(&self) {
+        self.armed.store(true, Ordering::SeqCst);
+    }
+
+    pub async fn pass(&self) {
+        if self.armed.swap(false, Ordering::SeqCst) {
+            self.reached.notify_one();
+            self.proceed.notified().await;
+        }
+    }
+
+    pub async fn wait_reached(&self) {
+        self.reached.notified().await;
+    }
+
+    pub fn release(&self) {
+        self.proceed.notify_one();
+    }
+}
+
+/// Test-only hook points (`#[doc(hidden)]`); unset in normal deployments.
+#[derive(Clone, Default)]
+pub struct TestHooks {
+    pub after_login_verify: Option<Arc<TestGate>>,
+    pub after_password_change_verify: Option<Arc<TestGate>>,
+    pub after_admin_extract: Option<Arc<TestGate>>,
+    pub after_sync_authorize: Option<Arc<TestGate>>,
+    pub after_create_site_commit: Option<Arc<TestGate>>,
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -35,6 +87,9 @@ pub struct AppState {
     pub sync_slots: Arc<Semaphore>,
     /// Per-site async mutex family: serializes syncs for the same site.
     site_locks: Arc<std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>,
+    /// Deterministic test hook points; empty in production.
+    #[doc(hidden)]
+    pub test_hooks: TestHooks,
 }
 
 pub struct SiteSyncLock {
@@ -89,6 +144,7 @@ impl AppState {
                 .expect("HTTP client configuration must be valid"),
             sync_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_SYNCS)),
             site_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            test_hooks: TestHooks::default(),
         }
     }
 

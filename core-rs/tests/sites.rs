@@ -361,7 +361,7 @@ async fn call(
 ) -> (StatusCode, HeaderMap, Value) {
     let mut builder = Request::builder().method(method).uri(path);
     if let Some(token) = cookie {
-        builder = builder.header(header::COOKIE, format!("castellan_session={token}"));
+        builder = builder.header(header::COOKIE, format!("__Host-castellan_session={token}"));
     }
     let request = match body {
         Some(value) => builder
@@ -450,9 +450,10 @@ async fn sites_require_auth_and_admin() {
 
     let admin = bootstrap_admin(&h).await;
     let viewer = create_regular_user(&h, &admin).await;
+    // Regular users get a filtered, authenticated view (no grants => empty).
     let (status, _, body) = call(&h.app, Method::GET, "/api/v1/sites", Some(&viewer), None).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body["error"]["code"], "forbidden");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["sites"].as_array().unwrap().len(), 0);
     let (status, _, _) = call(
         &h.app,
         Method::POST,
@@ -462,6 +463,7 @@ async fn sites_require_auth_and_admin() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+    // Invisible/nonexistent site reads are 404 for regular users.
     let (status, _, _) = call(
         &h.app,
         Method::GET,
@@ -470,7 +472,26 @@ async fn sites_require_auth_and_admin() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    for (method, path) in [
+        (Method::PATCH, "/api/v1/sites/does-not-exist"),
+        (Method::DELETE, "/api/v1/sites/does-not-exist"),
+        (Method::POST, "/api/v1/sites/does-not-exist/sync"),
+        (
+            Method::PUT,
+            "/api/v1/sites/does-not-exist/devices/dev1/groups",
+        ),
+    ] {
+        let body = if method == Method::PUT {
+            Some(json!({ "group_ids": [] }))
+        } else if method == Method::PATCH {
+            Some(json!({ "name": "n" }))
+        } else {
+            None
+        };
+        let (status, _, _) = call(&h.app, method, path, Some(&viewer), body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+    }
 }
 
 #[tokio::test]
@@ -1127,7 +1148,7 @@ async fn stale_sync_after_config_patch_is_discarded() {
     // The in-flight result for the old revision must not mark the site ok.
     assert_eq!(stale["ok"], false, "{stale}");
     assert_eq!(stale["error"], "configuration changed; sync pending");
-    assert_eq!(stale["entity_count"], 3); // last-known data kept, not replaced
+    assert_eq!(stale["entity_count"], 0); // old inventory cleared fail-closed; new sync pending
                                           // The mock at the new URL has not been contacted by the stale sync.
     assert_eq!(new_mock.hits("/api/config"), 0);
 

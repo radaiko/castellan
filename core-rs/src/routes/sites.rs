@@ -1,4 +1,5 @@
-//! Site registry and read-only inventory routes (admin-only until RBAC).
+//! Site registry and read-only inventory routes. Mutations are admin-only;
+//! site/inventory reads are authenticated and filtered by device visibility.
 //! Source-available, All Rights Reserved (see LICENSE).
 
 use axum::extract::{Path, Query, State};
@@ -6,12 +7,13 @@ use axum::http::StatusCode;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{self, AdminUser};
+use crate::auth::{self, AdminUser, CurrentUser};
 use crate::connector;
 use crate::error::{is_unique_violation, AppError};
 use crate::models::{SiteView, SITE_COLUMNS};
 use crate::state::AppState;
 use crate::sync;
+use crate::visibility;
 
 fn validate_site_name(raw: &str) -> Result<String, AppError> {
     let name = raw.trim();
@@ -43,10 +45,28 @@ fn validate_url(raw: &str) -> Result<String, AppError> {
 
 pub async fn list_sites(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    current: CurrentUser,
+    Query(params): Query<ListParams>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let sites = sync::list_sites(&state).await?;
-    Ok(Json(serde_json::json!({ "sites": sites })))
+    let (limit, offset) = visibility::validate_page(params.limit, params.offset)?;
+    let (total, sites) =
+        visibility::list_visible_sites_page(&state, &current.user, limit, offset).await?;
+    let sites: Vec<_> = sites
+        .iter()
+        .map(|site| visibility::site_json_for_user(site, &current.user))
+        .collect();
+    Ok(Json(serde_json::json!({
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "sites": sites,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct ListParams {
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -58,7 +78,7 @@ pub struct CreateSiteRequest {
 
 pub async fn create_site(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    admin: AdminUser,
     Json(req): Json<CreateSiteRequest>,
 ) -> Result<(StatusCode, Json<SiteView>), AppError> {
     let name = validate_site_name(&req.name)?;
@@ -72,8 +92,10 @@ pub async fn create_site(
 
     // Site and its initial status row are created atomically, so a failure
     // cannot leave a site without status (the later sync then always has a
-    // status row to update).
+    // status row to update). Admin authorization is revalidated under the same
+    // write lock, so a stale admin cannot create a site after demotion.
     let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    auth::authorize_admin_in_tx(&mut tx, &admin.0).await?;
     let result = sqlx::query(
         "INSERT INTO sites (id, name, url, token_env, created_at, updated_at) \
          VALUES (?, ?, ?, ?, ?, ?)",
@@ -89,6 +111,7 @@ pub async fn create_site(
     match result {
         Ok(_) => {}
         Err(err) if is_unique_violation(&err) => {
+            tx.rollback().await?;
             return Err(AppError::Conflict("site name already exists".to_string()));
         }
         Err(err) => return Err(err.into()),
@@ -98,20 +121,35 @@ pub async fn create_site(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    if let Some(gate) = &state.test_hooks.after_create_site_commit {
+        gate.pass().await;
+    }
 
-    let site = sync::sync_site_with_slot(&state, &id, slot).await?;
-    Ok((StatusCode::CREATED, Json(site)))
+    // Creation is already committed and is the authorization linearization
+    // point: never turn a post-commit sync failure (for example the admin was
+    // demoted while this request was in flight) into a failure of the create.
+    // The outbound sync request itself cannot be cancelled retroactively, but
+    // any sync write is still re-authorized/revision-gated inside its own
+    // transaction. Return an actual read-back of the stored site/status so the
+    // caller sees accurate sync state (ok=false if the sync did not commit).
+    match sync::sync_site_with_slot(&state, &id, slot, Some(&admin.0)).await {
+        Ok(site) => Ok((StatusCode::CREATED, Json(site))),
+        Err(sync_err) => match sync::load_site(&state, &id).await? {
+            Some(site) => Ok((StatusCode::CREATED, Json(site))),
+            None => Err(sync_err),
+        },
+    }
 }
 
 pub async fn get_site(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    current: CurrentUser,
     Path(id): Path<String>,
-) -> Result<Json<SiteView>, AppError> {
-    sync::load_site(&state, &id)
+) -> Result<Json<serde_json::Value>, AppError> {
+    let site = visibility::get_visible_site(&state, &id, &current.user)
         .await?
-        .map(Json)
-        .ok_or_else(|| AppError::NotFound("site not found".to_string()))
+        .ok_or_else(|| AppError::NotFound("site not found".to_string()))?;
+    Ok(Json(visibility::site_json_for_user(&site, &current.user)))
 }
 
 #[derive(Deserialize)]
@@ -123,12 +161,13 @@ pub struct UpdateSiteRequest {
 
 pub async fn update_site(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    admin: AdminUser,
     Path(id): Path<String>,
     Json(req): Json<UpdateSiteRequest>,
 ) -> Result<Json<SiteView>, AppError> {
     use sqlx::Row;
     let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    auth::authorize_admin_in_tx(&mut tx, &admin.0).await?;
     let row = sqlx::query("SELECT name, url, token_env, revision FROM sites WHERE id = ?")
         .bind(&id)
         .fetch_optional(&mut *tx)
@@ -170,10 +209,36 @@ pub async fn update_site(
         Err(err) => return Err(err.into()),
     }
     if connection_changed {
-        // Previous inventory is last-known data for the old destination. Mark
-        // it not current until a sync against the new configuration succeeds.
+        // The old inventory belongs to the previous HA destination/token. A
+        // replacement instance can reuse the same HA device IDs, so keeping
+        // grants or entities would transfer access to different physical
+        // devices. Clear everything transactionally; the revision bump above
+        // also causes any in-flight sync for the old configuration to discard
+        // its result.
+        sqlx::query("DELETE FROM device_group_access WHERE site_id = ?")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM entities WHERE site_id = ?")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM areas WHERE site_id = ?")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM floors WHERE site_id = ?")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM devices WHERE site_id = ?")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query(
-            "UPDATE site_status SET ok = 0, error = 'configuration changed; sync pending' \
+            "UPDATE site_status SET ok = 0, error = 'configuration changed; sync pending', \
+             ha_version = NULL, location_name = NULL, entity_count = 0, \
+             unavailable_count = 0, area_count = 0, floor_count = 0, last_seen_at = NULL \
              WHERE site_id = ?",
         )
         .bind(&id)
@@ -189,25 +254,37 @@ pub async fn update_site(
 
 pub async fn delete_site(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    admin: AdminUser,
     Path(id): Path<String>,
 ) -> Result<StatusCode, AppError> {
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    auth::authorize_admin_in_tx(&mut tx, &admin.0).await?;
     let result = sqlx::query("DELETE FROM sites WHERE id = ?")
         .bind(&id)
-        .execute(&state.pool)
+        .execute(&mut *tx)
         .await?;
     if result.rows_affected() == 0 {
+        tx.rollback().await?;
         return Err(AppError::NotFound("site not found".to_string()));
     }
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn trigger_sync(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    admin: AdminUser,
     Path(id): Path<String>,
 ) -> Result<Json<SiteView>, AppError> {
-    Ok(Json(sync::sync_site(&state, &id).await?))
+    // Authorize against the live admin session/serialization point before
+    // attempting any outbound sync work.
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    auth::authorize_admin_in_tx(&mut tx, &admin.0).await?;
+    tx.commit().await?;
+    if let Some(gate) = &state.test_hooks.after_sync_authorize {
+        gate.pass().await;
+    }
+    Ok(Json(sync::sync_site(&state, &id, Some(&admin.0)).await?))
 }
 
 #[derive(Deserialize)]
@@ -225,6 +302,7 @@ pub struct EntityView {
     pub domain: String,
     pub friendly_name: Option<String>,
     pub state: Option<String>,
+    pub device_id: Option<String>,
     pub area_id: Option<String>,
     pub area_name: Option<String>,
     pub floor_id: Option<String>,
@@ -234,151 +312,132 @@ pub struct EntityView {
 
 pub async fn list_entities(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    current: CurrentUser,
     Path(id): Path<String>,
     Query(params): Query<EntityParams>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    sync::load_site(&state, &id)
+    let filters = visibility::validate_entity_filters(
+        params.domain.as_deref(),
+        params.area_id.as_deref(),
+        params.q.as_deref(),
+        params.limit,
+        params.offset,
+    )?;
+    let page = visibility::list_visible_entities(&state, &id, &current.user, &filters)
         .await?
         .ok_or_else(|| AppError::NotFound("site not found".to_string()))?;
-
-    let limit = params.limit.unwrap_or(100).clamp(1, 500);
-    let offset = params.offset.unwrap_or(0).max(0);
-    let domain = params
-        .domain
-        .map(|d| d.trim().to_string())
-        .filter(|d| !d.is_empty());
-    if domain.as_deref().is_some_and(|d| d.len() > 64) {
-        return Err(AppError::Unprocessable(
-            "domain must be at most 64 characters".to_string(),
-        ));
-    }
-    let area_id = params
-        .area_id
-        .map(|a| a.trim().to_string())
-        .filter(|a| !a.is_empty());
-    if area_id.as_deref().is_some_and(|a| a.len() > 128) {
-        return Err(AppError::Unprocessable(
-            "area_id must be at most 128 characters".to_string(),
-        ));
-    }
-    let q = params
-        .q
-        .map(|q| q.trim().to_lowercase())
-        .filter(|q| !q.is_empty());
-    if q.as_deref().is_some_and(|q| q.chars().count() > 128) {
-        return Err(AppError::Unprocessable(
-            "q must be at most 128 characters".to_string(),
-        ));
-    }
-
-    let total: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM entities WHERE site_id = ? \
-         AND (? IS NULL OR domain = ?) \
-         AND (? IS NULL OR area_id = ?) \
-         AND (? IS NULL OR instr(lower(entity_id), ?) > 0 \
-              OR instr(lower(coalesce(friendly_name, '')), ?) > 0)",
-    )
-    .bind(&id)
-    .bind(domain.as_deref())
-    .bind(domain.as_deref())
-    .bind(area_id.as_deref())
-    .bind(area_id.as_deref())
-    .bind(q.as_deref())
-    .bind(q.as_deref())
-    .bind(q.as_deref())
-    .fetch_one(&state.pool)
-    .await?;
-
-    use sqlx::Row;
-    let rows = sqlx::query(
-        "SELECT entity_id, domain, friendly_name, state, area_id, area_name, \
-         floor_id, floor_name, last_updated FROM entities WHERE site_id = ? \
-         AND (? IS NULL OR domain = ?) \
-         AND (? IS NULL OR area_id = ?) \
-         AND (? IS NULL OR instr(lower(entity_id), ?) > 0 \
-              OR instr(lower(coalesce(friendly_name, '')), ?) > 0) \
-         ORDER BY entity_id LIMIT ? OFFSET ?",
-    )
-    .bind(&id)
-    .bind(domain.as_deref())
-    .bind(domain.as_deref())
-    .bind(area_id.as_deref())
-    .bind(area_id.as_deref())
-    .bind(q.as_deref())
-    .bind(q.as_deref())
-    .bind(q.as_deref())
-    .bind(limit)
-    .bind(offset)
-    .fetch_all(&state.pool)
-    .await?;
-
-    let entities = rows
-        .iter()
-        .map(|row| {
-            Ok(EntityView {
-                entity_id: row.try_get("entity_id")?,
-                domain: row.try_get("domain")?,
-                friendly_name: row.try_get("friendly_name")?,
-                state: row.try_get("state")?,
-                area_id: row.try_get("area_id")?,
-                area_name: row.try_get("area_name")?,
-                floor_id: row.try_get("floor_id")?,
-                floor_name: row.try_get("floor_name")?,
-                last_updated: row.try_get("last_updated")?,
-            })
-        })
-        .collect::<Result<Vec<_>, sqlx::Error>>()?;
-
     Ok(Json(serde_json::json!({
-        "total": total,
-        "limit": limit,
-        "offset": offset,
-        "entities": entities,
+        "total": page.total,
+        "limit": page.limit,
+        "offset": page.offset,
+        "entities": page.entities,
     })))
+}
+
+#[derive(Deserialize)]
+pub struct PageParams {
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+/// Areas and floors use independent pagination so offset/limit for one
+/// collection never truncates or skips the other.
+#[derive(Deserialize)]
+pub struct AreasParams {
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+    pub area_limit: Option<i64>,
+    pub area_offset: Option<i64>,
+    pub floor_limit: Option<i64>,
+    pub floor_offset: Option<i64>,
 }
 
 pub async fn list_areas(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    current: CurrentUser,
     Path(id): Path<String>,
+    Query(params): Query<AreasParams>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    sync::load_site(&state, &id)
-        .await?
-        .ok_or_else(|| AppError::NotFound("site not found".to_string()))?;
-    use sqlx::Row;
-    let areas = sqlx::query(
-        "SELECT area_id, name, floor_id, floor_name FROM areas WHERE site_id = ? ORDER BY area_id",
+    let (area_limit, area_offset, floor_limit, floor_offset) =
+        visibility::validate_area_page_params(
+            params.limit,
+            params.offset,
+            params.area_limit,
+            params.area_offset,
+            params.floor_limit,
+            params.floor_offset,
+        )?;
+    let page = visibility::list_visible_areas_page(
+        &state,
+        &id,
+        &current.user,
+        area_limit,
+        area_offset,
+        floor_limit,
+        floor_offset,
     )
-    .bind(&id)
-    .fetch_all(&state.pool)
     .await?
-    .iter()
-    .map(|row| {
-        Ok(serde_json::json!({
-            "area_id": row.try_get::<String, _>("area_id")?,
-            "name": row.try_get::<Option<String>, _>("name")?,
-            "floor_id": row.try_get::<Option<String>, _>("floor_id")?,
-            "floor_name": row.try_get::<Option<String>, _>("floor_name")?,
-        }))
-    })
-    .collect::<Result<Vec<_>, sqlx::Error>>()?;
-    let floors =
-        sqlx::query("SELECT floor_id, name FROM floors WHERE site_id = ? ORDER BY floor_id")
-            .bind(&id)
-            .fetch_all(&state.pool)
-            .await?
-            .iter()
-            .map(|row| {
-                Ok(serde_json::json!({
-                    "floor_id": row.try_get::<String, _>("floor_id")?,
-                    "name": row.try_get::<Option<String>, _>("name")?,
-                }))
-            })
-            .collect::<Result<Vec<_>, sqlx::Error>>()?;
+    .ok_or_else(|| AppError::NotFound("site not found".to_string()))?;
     Ok(Json(
-        serde_json::json!({ "areas": areas, "floors": floors }),
+        serde_json::to_value(page).unwrap_or(serde_json::Value::Null),
     ))
+}
+
+pub async fn list_devices(
+    State(state): State<AppState>,
+    current: CurrentUser,
+    Path(id): Path<String>,
+    Query(params): Query<PageParams>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let (limit, offset) = visibility::validate_page(params.limit, params.offset)?;
+    let (total, devices) =
+        visibility::list_visible_devices_page(&state, &id, &current.user, limit, offset)
+            .await?
+            .ok_or_else(|| AppError::NotFound("site not found".to_string()))?;
+    Ok(Json(serde_json::json!({
+        "site_id": id,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "devices": devices,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct DeviceGroupsRequest {
+    pub group_ids: Vec<String>,
+}
+
+pub async fn get_device_groups(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+    Path((site_id, device_id)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let group_ids = visibility::list_device_groups(&state, &site_id, &device_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("device not found".to_string()))?;
+    Ok(Json(serde_json::json!({
+        "site_id": site_id,
+        "device_id": device_id,
+        "group_ids": group_ids,
+    })))
+}
+
+pub async fn put_device_groups(
+    State(state): State<AppState>,
+    admin: AdminUser,
+    Path((site_id, device_id)): Path<(String, String)>,
+    Json(req): Json<DeviceGroupsRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let group_ids =
+        visibility::set_device_groups(&state, &admin.0, &site_id, &device_id, &req.group_ids)
+            .await?
+            .ok_or_else(|| AppError::NotFound("device not found".to_string()))?;
+    Ok(Json(serde_json::json!({
+        "site_id": site_id,
+        "device_id": device_id,
+        "group_ids": group_ids,
+    })))
 }
 
 // Referenced so the shared column list stays single-sourced.

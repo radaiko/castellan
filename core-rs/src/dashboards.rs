@@ -1,0 +1,618 @@
+//! Dashboard validation, persistence and visibility shared by the REST routes
+//! and the MCP tools. Dashboards are stored as untrusted raw HTML; the sandbox
+//! CSP applied when serving them is the security boundary.
+//! Source-available, All Rights Reserved (see LICENSE).
+
+use serde::Serialize;
+use sqlx::{QueryBuilder, Row, Sqlite, SqliteConnection, Transaction};
+
+use crate::error::{is_unique_violation, AppError};
+use crate::models::UserView;
+use crate::state::AppState;
+
+pub const MAX_HTML_BYTES: usize = 1_000_000;
+/// Worst case JSON encoding expands a valid 1 MB HTML fragment to roughly six
+/// bytes per byte (`\u00XX` escapes). The HTTP body limit is aligned to this
+/// so every valid dashboard payload is actually accepted.
+pub const MAX_JSON_BODY_BYTES: usize = 6 * MAX_HTML_BYTES + 64 * 1024;
+pub const MAX_GROUPS: usize = 100;
+
+const ACK_HINT: &str = "non-admin dashboard sharing requires acknowledge_data_disclosure=true \
+    from a trusted admin confirming the HTML contains no data those groups may not see";
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DashboardView {
+    pub id: String,
+    pub site_id: String,
+    pub name: String,
+    pub slug: String,
+    pub created_by_user_id: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub revision: i64,
+    pub has_html: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_ids: Option<Vec<String>>,
+}
+
+pub struct CreateDashboardInput {
+    pub site_id: String,
+    pub name: String,
+    pub html: String,
+    pub slug: Option<String>,
+    pub group_ids: Option<Vec<String>>,
+    pub acknowledge_data_disclosure: bool,
+}
+
+pub struct UpdateDashboardInput {
+    pub name: Option<String>,
+    pub slug: Option<String>,
+    pub html: Option<String>,
+    pub group_ids: Option<Vec<String>>,
+    pub acknowledge_data_disclosure: bool,
+}
+
+/// Live authorization requirement enforced *inside* a dashboard write
+/// transaction: either a session caller (REST) or an API-token caller (MCP).
+/// Both are re-read under the same BEGIN IMMEDIATE transaction as the
+/// mutation so revocation, demotion, deactivation, password reset or scope
+/// removal that commits first is observed before any write.
+pub enum WriteAuth<'a> {
+    Session(&'a crate::auth::CurrentUser),
+    Token {
+        token_hash: &'a str,
+        scope: &'a str,
+        require_admin: bool,
+    },
+}
+
+impl<'a> WriteAuth<'a> {
+    pub fn session(current: &'a crate::auth::CurrentUser) -> Self {
+        Self::Session(current)
+    }
+
+    pub fn token(token_hash: &'a str, scope: &'a str, require_admin: bool) -> Self {
+        Self::Token {
+            token_hash,
+            scope,
+            require_admin,
+        }
+    }
+}
+
+async fn authorize_write_in_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    write_auth: Option<&WriteAuth<'_>>,
+) -> Result<(), AppError> {
+    let Some(req) = write_auth else {
+        return Ok(());
+    };
+    match req {
+        WriteAuth::Session(current) => {
+            crate::auth::authorize_admin_in_tx(&mut *tx, current).await?;
+            Ok(())
+        }
+        WriteAuth::Token {
+            token_hash,
+            scope,
+            require_admin,
+        } => {
+            let live = crate::api_tokens::verify_token_in_tx(&mut *tx, token_hash).await?;
+            if *require_admin && !live.user.is_admin {
+                return Err(AppError::Forbidden(
+                    "admin token owner required for write:dashboards".to_string(),
+                ));
+            }
+            if !live.has_scope(scope) {
+                return Err(AppError::Forbidden(format!(
+                    "missing required scope: {}",
+                    scope
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_name(raw: &str) -> Result<String, AppError> {
+    let name = raw.trim();
+    if name.is_empty() || name.chars().count() > 80 || name.chars().any(|c| c.is_control()) {
+        return Err(AppError::Unprocessable(
+            "name must be 1-80 characters and contain no control characters".to_string(),
+        ));
+    }
+    Ok(name.to_string())
+}
+
+fn validate_slug(raw: &str) -> Result<String, AppError> {
+    let valid = !raw.is_empty()
+        && raw.len() <= 80
+        && raw
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    if !valid {
+        return Err(AppError::Unprocessable(
+            "slug must be 1-80 characters of [a-z0-9-]".to_string(),
+        ));
+    }
+    Ok(raw.to_string())
+}
+
+fn validate_html(raw: &str) -> Result<(), AppError> {
+    if raw.is_empty() || raw.len() > MAX_HTML_BYTES {
+        return Err(AppError::Unprocessable(
+            "html must be 1-1000000 bytes".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_raw_group_ids(raw: &[String]) -> Result<(), AppError> {
+    let mut seen = std::collections::HashSet::new();
+    let unique = raw.iter().filter(|id| seen.insert(*id)).count();
+    if unique > MAX_GROUPS {
+        return Err(AppError::Unprocessable(
+            "at most 100 groups may be assigned".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+async fn validate_group_ids_in(
+    conn: &mut SqliteConnection,
+    raw: &[String],
+) -> Result<Vec<String>, AppError> {
+    validate_raw_group_ids(raw)?;
+    crate::visibility::validate_group_ids(conn, raw).await
+}
+
+const DASHBOARD_COLUMNS: &str = "id, site_id, name, slug, \
+    CASE WHEN length(html) > 0 THEN 1 ELSE 0 END AS has_html, \
+    created_by_user_id, created_at, updated_at, revision";
+
+fn dashboard_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<DashboardView, sqlx::Error> {
+    Ok(DashboardView {
+        id: row.try_get("id")?,
+        site_id: row.try_get("site_id")?,
+        name: row.try_get("name")?,
+        slug: row.try_get("slug")?,
+        created_by_user_id: row.try_get("created_by_user_id")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+        revision: row.try_get("revision")?,
+        has_html: row.try_get::<i64, _>("has_html")? != 0,
+        group_ids: None,
+    })
+}
+
+async fn group_ids_for(
+    conn: &mut SqliteConnection,
+    dashboard_id: &str,
+) -> Result<Vec<String>, AppError> {
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT group_id FROM dashboard_group_access WHERE dashboard_id = ? ORDER BY group_id",
+    )
+    .bind(dashboard_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(ids)
+}
+
+pub async fn list_dashboards(
+    state: &AppState,
+    user: &UserView,
+    limit: i64,
+    offset: i64,
+) -> Result<(i64, Vec<DashboardView>), AppError> {
+    let mut tx = state.pool.begin().await?;
+    let (total, rows) = if user.is_admin {
+        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dashboards")
+            .fetch_one(&mut *tx)
+            .await?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {DASHBOARD_COLUMNS} FROM dashboards ORDER BY created_at, id LIMIT ? OFFSET ?"
+        )))
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&mut *tx)
+        .await?;
+        (total, rows)
+    } else {
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM dashboards d WHERE EXISTS ( \
+               SELECT 1 FROM dashboard_group_access dga \
+               JOIN group_members gm ON gm.group_id = dga.group_id \
+               WHERE dga.dashboard_id = d.id AND gm.user_id = ? \
+             )",
+        )
+        .bind(&user.id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {DASHBOARD_COLUMNS} FROM dashboards d \
+             WHERE EXISTS ( \
+               SELECT 1 FROM dashboard_group_access dga \
+               JOIN group_members gm ON gm.group_id = dga.group_id \
+               WHERE dga.dashboard_id = d.id AND gm.user_id = ? \
+             ) ORDER BY created_at, id LIMIT ? OFFSET ?"
+        )))
+        .bind(&user.id)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&mut *tx)
+        .await?;
+        (total, rows)
+    };
+    tx.commit().await?;
+    let dashboards = rows
+        .iter()
+        .map(dashboard_from_row)
+        .collect::<Result<Vec<_>, sqlx::Error>>()?;
+    Ok((total, dashboards))
+}
+
+/// Dashboard metadata when visible to the user, otherwise `None` (404).
+/// Group ids are only disclosed to admins.
+pub async fn get_dashboard(
+    state: &AppState,
+    id: &str,
+    user: &UserView,
+) -> Result<Option<DashboardView>, AppError> {
+    let row = if user.is_admin {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {DASHBOARD_COLUMNS} FROM dashboards WHERE id = ?"
+        )))
+        .bind(id)
+        .fetch_optional(&state.pool)
+        .await?
+    } else {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {DASHBOARD_COLUMNS} FROM dashboards d WHERE d.id = ? AND EXISTS ( \
+               SELECT 1 FROM dashboard_group_access dga \
+               JOIN group_members gm ON gm.group_id = dga.group_id \
+               WHERE dga.dashboard_id = d.id AND gm.user_id = ? \
+             )"
+        )))
+        .bind(id)
+        .bind(&user.id)
+        .fetch_optional(&state.pool)
+        .await?
+    };
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let mut view = dashboard_from_row(&row)?;
+    if user.is_admin {
+        let mut conn = state.pool.acquire().await?;
+        view.group_ids = Some(group_ids_for(&mut conn, &view.id).await?);
+    }
+    Ok(Some(view))
+}
+
+pub async fn get_dashboard_html(
+    state: &AppState,
+    id: &str,
+    user: &UserView,
+) -> Result<Option<String>, AppError> {
+    let html: Option<String> = if user.is_admin {
+        sqlx::query_scalar("SELECT html FROM dashboards WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&state.pool)
+            .await?
+    } else {
+        sqlx::query_scalar(
+            "SELECT d.html FROM dashboards d WHERE d.id = ? AND EXISTS ( \
+               SELECT 1 FROM dashboard_group_access dga \
+               JOIN group_members gm ON gm.group_id = dga.group_id \
+               WHERE dga.dashboard_id = d.id AND gm.user_id = ? \
+             )",
+        )
+        .bind(id)
+        .bind(&user.id)
+        .fetch_optional(&state.pool)
+        .await?
+    };
+    Ok(html)
+}
+
+async fn insert_dashboard_groups(
+    tx: &mut Transaction<'_, Sqlite>,
+    dashboard_id: &str,
+    group_ids: &[String],
+) -> Result<(), sqlx::Error> {
+    for chunk in group_ids.chunks(MAX_GROUPS) {
+        let mut qb: QueryBuilder<Sqlite> =
+            QueryBuilder::new("INSERT INTO dashboard_group_access (dashboard_id, group_id) ");
+        qb.push_values(chunk, |mut b, group_id| {
+            b.push_bind(dashboard_id).push_bind(group_id);
+        });
+        qb.build().execute(&mut **tx).await?;
+    }
+    Ok(())
+}
+
+pub async fn create_dashboard(
+    state: &AppState,
+    created_by_user_id: &str,
+    input: CreateDashboardInput,
+    write_auth: Option<&WriteAuth<'_>>,
+) -> Result<DashboardView, AppError> {
+    let name = validate_name(&input.name)?;
+    let html = input.html;
+    validate_html(&html)?;
+    let provided_slug = match &input.slug {
+        Some(raw) => Some(validate_slug(raw)?),
+        None => None,
+    };
+    let site_exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM sites WHERE id = ?")
+        .bind(&input.site_id)
+        .fetch_optional(&state.pool)
+        .await?;
+    if site_exists.is_none() {
+        return Err(AppError::Unprocessable(
+            "site_id does not reference an existing site".to_string(),
+        ));
+    }
+
+    let group_ids = input.group_ids.unwrap_or_default();
+    validate_raw_group_ids(&group_ids)?;
+    if !group_ids.is_empty() && !input.acknowledge_data_disclosure {
+        return Err(AppError::Unprocessable(ACK_HINT.to_string()));
+    }
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let slug = provided_slug.unwrap_or_else(|| format!("dash-{}", &id[..8]));
+    let now = crate::auth::now_iso();
+
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    if let Err(err) = authorize_write_in_tx(&mut tx, write_auth).await {
+        tx.rollback().await?;
+        return Err(err);
+    }
+    let group_ids = match validate_group_ids_in(&mut tx, &group_ids).await {
+        Ok(ids) => ids,
+        Err(err) => {
+            tx.rollback().await?;
+            return Err(err);
+        }
+    };
+    let result = sqlx::query(
+        "INSERT INTO dashboards \
+         (id, site_id, name, slug, html, created_by_user_id, created_at, updated_at, revision) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)",
+    )
+    .bind(&id)
+    .bind(&input.site_id)
+    .bind(&name)
+    .bind(&slug)
+    .bind(&html)
+    .bind(created_by_user_id)
+    .bind(&now)
+    .bind(&now)
+    .execute(&mut *tx)
+    .await;
+    match result {
+        Ok(_) => {}
+        Err(err) if is_unique_violation(&err) => {
+            tx.rollback().await?;
+            return Err(AppError::Conflict(
+                "dashboard slug already exists".to_string(),
+            ));
+        }
+        Err(err) => return Err(err.into()),
+    }
+    insert_dashboard_groups(&mut tx, &id, &group_ids).await?;
+    tx.commit().await?;
+
+    let admin = admin_view(created_by_user_id);
+    get_dashboard(state, &id, &admin)
+        .await?
+        .ok_or_else(|| AppError::Internal("dashboard disappeared after create".to_string()))
+}
+
+/// A synthetic admin view used only for internal read-back of fields that are
+/// admin-visible (group ids). Never returned as an authenticated identity.
+fn admin_view(user_id: &str) -> UserView {
+    UserView {
+        id: user_id.to_string(),
+        username: String::new(),
+        display_name: None,
+        is_admin: true,
+        is_active: true,
+        created_at: String::new(),
+        updated_at: String::new(),
+        last_login_at: None,
+    }
+}
+
+pub async fn update_dashboard(
+    state: &AppState,
+    id: &str,
+    input: UpdateDashboardInput,
+    write_auth: Option<&WriteAuth<'_>>,
+) -> Result<DashboardView, AppError> {
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    if let Err(err) = authorize_write_in_tx(&mut tx, write_auth).await {
+        tx.rollback().await?;
+        return Err(err);
+    }
+    let row = sqlx::query("SELECT name, slug, html FROM dashboards WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let Some(row) = row else {
+        tx.rollback().await?;
+        return Err(AppError::NotFound("dashboard not found".to_string()));
+    };
+    let old_name: String = row.try_get("name")?;
+    let old_slug: String = row.try_get("slug")?;
+    let old_html: String = row.try_get("html")?;
+
+    let name = match &input.name {
+        Some(raw) => match validate_name(raw) {
+            Ok(v) => v,
+            Err(err) => {
+                tx.rollback().await?;
+                return Err(err);
+            }
+        },
+        None => old_name,
+    };
+    let slug = match &input.slug {
+        Some(raw) => match validate_slug(raw) {
+            Ok(v) => v,
+            Err(err) => {
+                tx.rollback().await?;
+                return Err(err);
+            }
+        },
+        None => old_slug,
+    };
+    let html = match &input.html {
+        Some(raw) => {
+            if let Err(err) = validate_html(raw) {
+                tx.rollback().await?;
+                return Err(err);
+            }
+            raw.clone()
+        }
+        None => old_html,
+    };
+    let validated_groups = match &input.group_ids {
+        Some(raw) => match validate_group_ids_in(&mut tx, raw).await {
+            Ok(ids) => Some(ids),
+            Err(err) => {
+                tx.rollback().await?;
+                return Err(err);
+            }
+        },
+        None => None,
+    };
+
+    // Fail closed on disclosure: changing the HTML of a dashboard that is (or
+    // remains) shared with non-admin groups, or adding group grants, requires
+    // an explicit trusted-admin acknowledgement each time.
+    let existing_groups: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM dashboard_group_access WHERE dashboard_id = ?")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+    let resulting_shared = match &validated_groups {
+        Some(ids) => !ids.is_empty(),
+        None => existing_groups > 0,
+    };
+    let adding_groups = validated_groups.as_ref().is_some_and(|ids| !ids.is_empty());
+    let changing_html_on_shared = resulting_shared && input.html.is_some();
+    if (adding_groups || changing_html_on_shared) && !input.acknowledge_data_disclosure {
+        tx.rollback().await?;
+        return Err(AppError::Unprocessable(ACK_HINT.to_string()));
+    }
+
+    let result = sqlx::query(
+        "UPDATE dashboards SET name = ?, slug = ?, html = ?, updated_at = ?, \
+         revision = revision + 1 WHERE id = ?",
+    )
+    .bind(&name)
+    .bind(&slug)
+    .bind(&html)
+    .bind(crate::auth::now_iso())
+    .bind(id)
+    .execute(&mut *tx)
+    .await;
+    match result {
+        Ok(done) if done.rows_affected() == 1 => {}
+        Ok(_) => {
+            tx.rollback().await?;
+            return Err(AppError::NotFound("dashboard not found".to_string()));
+        }
+        Err(err) if is_unique_violation(&err) => {
+            tx.rollback().await?;
+            return Err(AppError::Conflict(
+                "dashboard slug already exists".to_string(),
+            ));
+        }
+        Err(err) => return Err(err.into()),
+    }
+    if let Some(group_ids) = validated_groups {
+        sqlx::query("DELETE FROM dashboard_group_access WHERE dashboard_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        insert_dashboard_groups(&mut tx, id, &group_ids).await?;
+    }
+    let created_by: Option<String> =
+        sqlx::query_scalar("SELECT created_by_user_id FROM dashboards WHERE id = ?")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+    tx.commit().await?;
+
+    let admin = admin_view(created_by.as_deref().unwrap_or(""));
+    get_dashboard(state, id, &admin)
+        .await?
+        .ok_or_else(|| AppError::NotFound("dashboard not found".to_string()))
+}
+
+pub async fn delete_dashboard(
+    state: &AppState,
+    id: &str,
+    write_auth: Option<&WriteAuth<'_>>,
+) -> Result<bool, AppError> {
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    if let Err(err) = authorize_write_in_tx(&mut tx, write_auth).await {
+        tx.rollback().await?;
+        return Err(err);
+    }
+    let result = sqlx::query("DELETE FROM dashboards WHERE id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(result.rows_affected() > 0)
+}
+
+pub async fn set_dashboard_groups(
+    state: &AppState,
+    id: &str,
+    raw_group_ids: &[String],
+    acknowledge_data_disclosure: bool,
+    write_auth: Option<&WriteAuth<'_>>,
+) -> Result<Option<DashboardView>, AppError> {
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    if let Err(err) = authorize_write_in_tx(&mut tx, write_auth).await {
+        tx.rollback().await?;
+        return Err(err);
+    }
+    let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM dashboards WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if exists.is_none() {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+    let group_ids = match validate_group_ids_in(&mut tx, raw_group_ids).await {
+        Ok(ids) => ids,
+        Err(err) => {
+            tx.rollback().await?;
+            return Err(err);
+        }
+    };
+    if !group_ids.is_empty() && !acknowledge_data_disclosure {
+        tx.rollback().await?;
+        return Err(AppError::Unprocessable(ACK_HINT.to_string()));
+    }
+    sqlx::query("DELETE FROM dashboard_group_access WHERE dashboard_id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    insert_dashboard_groups(&mut tx, id, &group_ids).await?;
+    let created_by: Option<String> =
+        sqlx::query_scalar("SELECT created_by_user_id FROM dashboards WHERE id = ?")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+    tx.commit().await?;
+    let admin = admin_view(created_by.as_deref().unwrap_or(""));
+    get_dashboard(state, id, &admin).await
+}
