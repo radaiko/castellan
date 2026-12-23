@@ -516,6 +516,25 @@ to ignore out-of-order responses; paginated option loads fail visibly instead
 of silently returning a truncated list; and list loaders clamp/reset an
 out-of-range offset after deletions.
 
+**UI polish & accessibility**: create/add forms (dashboards, sites, users,
+groups, tokens) are disclosed on demand with `aria-expanded` triggers, in-place
+expand animation, first-field focus and Escape-to-close (dashboard edit flows
+open the same disclosure). The active navigation tab uses a gliding pill
+indicator recalculated on resize/tab switches, with keyboard arrow/Home/End
+navigation and a non-animated active state under `prefers-reduced-motion`.
+List loads render skeleton rows with `aria-busy` and crossfade to content.
+Async action buttons show a spinner/ellipsis, disable and set `aria-busy` until
+settled. Destructive actions (delete dashboard/user/group, revoke token,
+remove member) use an accessible press-and-hold confirmation (720 ms progress
+fill, cancels on release/leave/Escape, works with Space/Enter and announces
+state) instead of one-click confirmation. Action feedback uses an `aria-live`
+toast stack with drawn checkmark/pulse for success, auto-dismiss for
+non-errors and persistent dismissible errors; inline field/form errors stay
+near their inputs and toasts never include secrets. Controls use >=44px touch
+targets, larger checkbox/label hit areas, focus-visible rings, subtle press and
+section/list transitions, and a sticky compact mobile header with scrollable
+tabs; all motion is disabled or reduced under `prefers-reduced-motion`.
+
 What the UI supports:
 
 - **Dashboards** — list visible dashboards and view a selected dashboard in a

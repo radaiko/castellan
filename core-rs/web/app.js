@@ -63,6 +63,10 @@
   function clearNode(node) {
     if (node) {
       node.textContent = "";
+      node.classList.remove("is-loaded");
+      if (node.hasAttribute("aria-busy")) {
+        node.setAttribute("aria-busy", "false");
+      }
     }
   }
 
@@ -132,25 +136,443 @@
     return button;
   }
 
-  function clearNotification() {
-    const banner = byId("notification");
-    if (!banner) {
+  function announce(message) {
+    const region = byId("action-status");
+    if (region) {
+      region.textContent = message || "";
+    }
+  }
+
+  function dismissToast(toast) {
+    if (!toast || toast.classList.contains("is-leaving")) {
       return;
     }
-    banner.hidden = true;
-    banner.textContent = "";
-    banner.className = "notification";
+    if (toast._dismissTimer) {
+      clearTimeout(toast._dismissTimer);
+      toast._dismissTimer = null;
+    }
+    toast.classList.add("is-leaving");
+    setTimeout(function () {
+      if (toast.parentNode) {
+        toast.parentNode.removeChild(toast);
+      }
+    }, 200);
+  }
+
+  function clearNotification() {
+    const region = byId("toast-region");
+    if (region) {
+      Array.prototype.slice.call(region.children).forEach(function (toast) {
+        if (toast._dismissTimer) {
+          clearTimeout(toast._dismissTimer);
+          toast._dismissTimer = null;
+        }
+        if (toast.parentNode) {
+          toast.parentNode.removeChild(toast);
+        }
+      });
+    }
+    announce("");
   }
 
   function notify(message, kind) {
-    const banner = byId("notification");
-    if (!banner) {
+    const region = byId("toast-region");
+    if (!region) {
       return;
     }
-    banner.textContent = message;
-    banner.className = "notification " + (kind === "error" ? "is-error" : "is-info");
-    banner.setAttribute("role", kind === "error" ? "alert" : "status");
-    banner.hidden = false;
+    const type = kind === "error" ? "error" : (kind === "success" ? "success" : "info");
+    while (region.children.length >= 4) {
+      const oldest = region.firstElementChild;
+      if (!oldest) {
+        break;
+      }
+      if (oldest._dismissTimer) {
+        clearTimeout(oldest._dismissTimer);
+      }
+      region.removeChild(oldest);
+    }
+    const toast = make("div", {
+      class: "toast is-" + type,
+      role: type === "error" ? "alert" : "status"
+    });
+    const icon = make("span", { class: "toast-icon", "aria-hidden": "true" });
+    if (type === "success") {
+      icon.appendChild(make("span", { class: "toast-check" }));
+    } else {
+      icon.appendChild(make("span", { class: "toast-glyph" }, type === "error" ? "!" : "i"));
+    }
+    toast.appendChild(icon);
+    toast.appendChild(make("span", { class: "toast-message" }, message));
+    const close = make("button", {
+      type: "button",
+      class: "toast-close",
+      "aria-label": "Dismiss notification"
+    }, "\u00d7");
+    close.addEventListener("click", function () {
+      dismissToast(toast);
+    });
+    toast.appendChild(close);
+    region.appendChild(toast);
+    if (type !== "error") {
+      let remaining = type === "success" ? 4200 : 5200;
+      let startedAt = 0;
+      const schedule = function () {
+        startedAt = Date.now();
+        toast._dismissTimer = setTimeout(function () {
+          toast._dismissTimer = null;
+          dismissToast(toast);
+        }, remaining);
+      };
+      const pause = function () {
+        if (!toast._dismissTimer) {
+          return;
+        }
+        clearTimeout(toast._dismissTimer);
+        toast._dismissTimer = null;
+        remaining = Math.max(1200, remaining - (Date.now() - startedAt));
+      };
+      const resume = function () {
+        if (!toast._dismissTimer && toast.parentNode && !toast.classList.contains("is-leaving")) {
+          schedule();
+        }
+      };
+      toast.addEventListener("mouseenter", pause);
+      toast.addEventListener("mouseleave", resume);
+      toast.addEventListener("focusin", pause);
+      toast.addEventListener("focusout", resume);
+      schedule();
+    }
+  }
+
+  function showFormError(errorId, message) {
+    const node = byId(errorId);
+    if (!node) {
+      if (message) {
+        notify(message, "error");
+      }
+      return;
+    }
+    node.textContent = message || "";
+    node.hidden = !message;
+  }
+
+  function clearFormError(errorId) {
+    showFormError(errorId, "");
+  }
+
+  function buttonLabelNode(button) {
+    return button ? button.querySelector(".hold-label") : null;
+  }
+
+  function beginBusy(button, busyLabel) {
+    if (!button || button.dataset.busy === "1") {
+      return false;
+    }
+    const labelNode = buttonLabelNode(button);
+    const original = labelNode ? labelNode.textContent : button.textContent;
+    button.dataset.busy = "1";
+    button.dataset.wasDisabled = button.disabled ? "1" : "0";
+    button.dataset.originalLabel = original;
+    button.classList.add("is-busy");
+    button.disabled = true;
+    button.setAttribute("aria-busy", "true");
+    const next = (busyLabel || original) + "\u2026";
+    if (labelNode) {
+      labelNode.textContent = next;
+    } else {
+      button.textContent = next;
+    }
+    return true;
+  }
+
+  function endBusy(button) {
+    if (!button || button.dataset.busy !== "1") {
+      return;
+    }
+    const labelNode = buttonLabelNode(button);
+    const original = button.dataset.originalLabel;
+    if (original !== undefined) {
+      if (labelNode) {
+        labelNode.textContent = original;
+      } else {
+        button.textContent = original;
+      }
+      delete button.dataset.originalLabel;
+    }
+    button.classList.remove("is-busy");
+    button.removeAttribute("aria-busy");
+    if (button.dataset.wasDisabled !== "1") {
+      button.disabled = false;
+    }
+    delete button.dataset.busy;
+    delete button.dataset.wasDisabled;
+  }
+
+  const HOLD_MS = 720;
+
+  function attachHoldBehavior(button, defaultLabel, onConfirm, options) {
+    const opts = options || {};
+    const ariaLabel = opts.ariaLabel || defaultLabel;
+    let labelNode = buttonLabelNode(button);
+    if (!labelNode) {
+      labelNode = make("span", { class: "hold-label" }, defaultLabel);
+      button.appendChild(make("span", { class: "hold-fill", "aria-hidden": "true" }));
+      button.appendChild(labelNode);
+    }
+    button.classList.add("hold-btn");
+    if (!button.hasAttribute("aria-label")) {
+      button.setAttribute("aria-label", ariaLabel);
+    }
+    let timer = null;
+    let holding = false;
+    const clearTimer = function () {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+    const cancel = function (wasHolding) {
+      if (!holding) {
+        return;
+      }
+      holding = false;
+      clearTimer();
+      button.classList.remove("is-holding");
+      labelNode.textContent = defaultLabel;
+      if (wasHolding) {
+        announce("Action cancelled.");
+      }
+    };
+    const start = function () {
+      if (holding || button.disabled || button.dataset.busy === "1") {
+        return;
+      }
+      holding = true;
+      button.classList.add("is-holding");
+      if (typeof button.focus === "function") {
+        button.focus({ preventScroll: true });
+      }
+      labelNode.textContent = opts.holdingLabel || "Keep holding\u2026";
+      announce("Hold to confirm: " + ariaLabel + ". Release or press Escape to cancel.");
+      timer = setTimeout(function () {
+        timer = null;
+        holding = false;
+        button.classList.remove("is-holding");
+        labelNode.textContent = defaultLabel;
+        if (button.dataset.busy === "1") {
+          return;
+        }
+        if (!beginBusy(button, opts.busyLabel || "Working")) {
+          return;
+        }
+        announce("Confirmed. Working\u2026");
+        try {
+          onConfirm(button);
+        } catch (err) {
+          endBusy(button);
+          throw err;
+        }
+      }, HOLD_MS);
+    };
+    button.addEventListener("pointerdown", function (event) {
+      if (event.button !== undefined && event.button !== 0) {
+        return;
+      }
+      if (event.pointerType === "mouse" && event.button !== 0) {
+        return;
+      }
+      start();
+    });
+    button.addEventListener("pointerup", function () {
+      cancel(false);
+    });
+    button.addEventListener("pointerleave", function () {
+      cancel(false);
+    });
+    button.addEventListener("pointercancel", function () {
+      cancel(true);
+    });
+    button.addEventListener("keydown", function (event) {
+      if (event.key === " " || event.key === "Enter") {
+        event.preventDefault();
+        if (!event.repeat) {
+          start();
+        }
+      } else if (event.key === "Escape") {
+        event.preventDefault();
+        cancel(true);
+      }
+    });
+    button.addEventListener("keyup", function (event) {
+      if (event.key === " " || event.key === "Enter") {
+        event.preventDefault();
+        cancel(false);
+      }
+    });
+    button.addEventListener("blur", function () {
+      cancel(false);
+    });
+    button.addEventListener("click", function (event) {
+      event.preventDefault();
+    });
+    return button;
+  }
+
+  function makeHoldButton(label, className, onConfirm, options) {
+    const button = make("button", {
+      type: "button",
+      class: className || "btn"
+    });
+    attachHoldBehavior(button, label, onConfirm, options);
+    return button;
+  }
+
+  function collapseCard(node) {
+    return new Promise(function (resolve) {
+      if (!node || !node.classList || (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches)) {
+        resolve();
+        return;
+      }
+      node.classList.add("is-removing");
+      let finished = false;
+      const finish = function () {
+        if (finished) {
+          return;
+        }
+        finished = true;
+        resolve();
+      };
+      node.addEventListener("animationend", finish, { once: true });
+      setTimeout(finish, 260);
+    });
+  }
+
+  function setDisclosure(toggleId, bodyId, open, shouldFocus) {
+    const toggle = byId(toggleId);
+    const body = byId(bodyId);
+    if (!toggle || !body) {
+      return;
+    }
+    const isOpen = Boolean(open);
+    body.classList.toggle("is-open", isOpen);
+    toggle.setAttribute("aria-expanded", isOpen ? "true" : "false");
+    const closedLabel = toggle.getAttribute("data-closed-label") || toggle.textContent;
+    const openLabel = toggle.getAttribute("data-open-label") || closedLabel;
+    toggle.textContent = isOpen ? openLabel : closedLabel;
+    if (isOpen && shouldFocus) {
+      const candidates = body.querySelectorAll("input:not([type=hidden]), select, textarea");
+      let target = null;
+      for (let i = 0; i < candidates.length; i += 1) {
+        if (!candidates[i].disabled) {
+          target = candidates[i];
+          break;
+        }
+      }
+      if (target) {
+        setTimeout(function () {
+          if (body.classList.contains("is-open")) {
+            target.focus();
+          }
+        }, 0);
+      }
+    }
+  }
+
+  function toggleDisclosure(toggleId, bodyId) {
+    const body = byId(bodyId);
+    if (!body) {
+      return;
+    }
+    setDisclosure(toggleId, bodyId, !body.classList.contains("is-open"), true);
+  }
+
+  function bindDisclosure(toggleId, bodyId, allowEscapeClose) {
+    const toggle = byId(toggleId);
+    const body = byId(bodyId);
+    if (!toggle || !body) {
+      return;
+    }
+    toggle.addEventListener("click", function () {
+      toggleDisclosure(toggleId, bodyId);
+    });
+    body.addEventListener("keydown", function (event) {
+      if (event.key !== "Escape") {
+        return;
+      }
+      if (!body.classList.contains("is-open")) {
+        return;
+      }
+      if (allowEscapeClose && !allowEscapeClose()) {
+        return;
+      }
+      event.preventDefault();
+      setDisclosure(toggleId, bodyId, false, false);
+      toggle.focus();
+    });
+  }
+
+  function showSkeleton(containerId, rows) {
+    const container = byId(containerId);
+    if (!container) {
+      return;
+    }
+    clearNode(container);
+    container.setAttribute("aria-busy", "true");
+    const list = make("div", { class: "skeleton-list", "aria-hidden": "true" });
+    const count = rows || 3;
+    for (let i = 0; i < count; i += 1) {
+      const row = make("div", { class: "skeleton-row" });
+      row.appendChild(make("div", { class: "skeleton-line skeleton-title" }));
+      row.appendChild(make("div", { class: "skeleton-line skeleton-text" }));
+      row.appendChild(make("div", { class: "skeleton-line skeleton-short" }));
+      list.appendChild(row);
+    }
+    container.appendChild(list);
+  }
+
+  function finishList(containerId) {
+    const container = byId(containerId);
+    if (!container) {
+      return;
+    }
+    container.setAttribute("aria-busy", "false");
+    container.classList.remove("is-loaded");
+    container.classList.add("is-loaded");
+  }
+
+  function updateTabPill() {
+    const nav = document.querySelector(".tabs");
+    const pill = byId("tab-pill");
+    if (!nav || !pill) {
+      return;
+    }
+    const active = nav.querySelector(".nav-tab.is-active");
+    if (!active || active.hidden || nav.offsetParent === null || active.offsetWidth === 0) {
+      nav.classList.remove("has-pill");
+      return;
+    }
+    nav.classList.add("has-pill");
+    nav.style.setProperty("--pill-x", active.offsetLeft + "px");
+    nav.style.setProperty("--pill-y", active.offsetTop + "px");
+    nav.style.setProperty("--pill-w", active.offsetWidth + "px");
+    nav.style.setProperty("--pill-h", active.offsetHeight + "px");
+  }
+
+  function scheduleTabPill() {
+    updateTabPill();
+    if (typeof window.requestAnimationFrame === "function") {
+      window.requestAnimationFrame(updateTabPill);
+    }
+  }
+
+  function getVisibleTabs() {
+    const tabs = [];
+    document.querySelectorAll(".nav-tab").forEach(function (button) {
+      if (!button.hidden && button.offsetParent !== null) {
+        tabs.push(button);
+      }
+    });
+    return tabs;
   }
 
   function showListMessage(containerId, text) {
@@ -362,6 +784,21 @@
     }
   }
 
+  async function runListLoad(containerId, rows, pagerId, action) {
+    showSkeleton(containerId, rows);
+    if (pagerId) {
+      clearNode(byId(pagerId));
+    }
+    const ok = await runAction(action);
+    if (!ok) {
+      const list = byId(containerId);
+      if (list && list.getAttribute("aria-busy") === "true") {
+        showListMessage(containerId, "Could not load this list.");
+      }
+    }
+    return ok;
+  }
+
   function resetOffsets() {
     Object.keys(state.offsets).forEach(function (key) {
       state.offsets[key] = 0;
@@ -407,6 +844,9 @@
     state.dashboardEditGeneration += 1;
     state.deviceListGeneration += 1;
     state.dashboardOriginal = null;
+    document.querySelectorAll(".is-busy").forEach(function (button) {
+      endBusy(button);
+    });
     ["dashboards-list", "dashboards-pager", "sites-list", "sites-pager",
       "devices-list", "devices-pager", "users-list", "users-pager",
       "groups-list", "groups-pager", "group-members-list", "tokens-list",
@@ -455,6 +895,18 @@
     if (dashboardSite) {
       dashboardSite.disabled = false;
     }
+    clearFormError("dashboard-error");
+    clearFormError("site-error");
+    clearFormError("user-error");
+    clearFormError("group-error");
+    clearFormError("token-error");
+    clearFormError("password-error");
+    clearFormError("add-member-error");
+    setDisclosure("dashboard-toggle", "dashboard-form-body", false, false);
+    setDisclosure("site-toggle", "site-form-body", false, false);
+    setDisclosure("user-toggle", "user-form-body", false, false);
+    setDisclosure("group-toggle", "group-form-body", false, false);
+    setDisclosure("token-toggle", "token-form-body", false, false);
     clearTokenReveal();
     state.tokenUsers = [];
     state.selectedDashboardId = null;
@@ -496,6 +948,8 @@
       site.disabled = false;
     }
     clearNode(byId("dashboard-groups"));
+    clearFormError("dashboard-error");
+    setDisclosure("dashboard-toggle", "dashboard-form-body", false, false);
   }
 
   function renderUserIdentity() {
@@ -532,6 +986,7 @@
     document.querySelectorAll(".admin-only").forEach(function (node) {
       node.hidden = !admin;
     });
+    scheduleTabPill();
   }
 
   function enterLoginView(message, kind) {
@@ -560,6 +1015,7 @@
     if (message) {
       notify(message, kind || "error");
     }
+    scheduleTabPill();
   }
 
   function enterApp() {
@@ -581,6 +1037,7 @@
     applyAdminVisibility();
     clearNotification();
     switchTab("dashboards");
+    scheduleTabPill();
   }
 
   async function checkSession() {
@@ -741,35 +1198,44 @@
           viewDashboard(item);
         }));
         if (isAdmin()) {
-          actions.appendChild(makeButton("Edit", "btn", function () {
-            runAction(function () {
-              return openDashboardEdit(item.id);
-            });
-          }));
-          actions.appendChild(makeButton("Delete", "btn danger", function () {
-            deleteDashboard(item);
-          }));
+          const editButton = makeButton("Edit", "btn", async function () {
+            if (!beginBusy(editButton, "Loading")) {
+              return;
+            }
+            try {
+              await runAction(function () {
+                return openDashboardEdit(item.id);
+              });
+            } finally {
+              endBusy(editButton);
+            }
+          });
+          actions.appendChild(editButton);
+          actions.appendChild(makeHoldButton("Hold to delete", "btn danger", function (button) {
+            return deleteDashboard(item, button);
+          }, { ariaLabel: "Hold to delete dashboard " + (item.name || "untitled"), holdingLabel: "Keep holding\u2026", busyLabel: "Deleting" }));
         }
         li.appendChild(actions);
         ul.appendChild(li);
       });
       list.appendChild(ul);
     }
+    finishList("dashboards-list");
     renderPager("dashboards-pager", data, items.length, "dashboards", loadDashboards);
   }
 
   async function loadDashboards() {
-    showListMessage("dashboards-list", "Loading dashboards...");
-    await runAction(async function () {
+    await runListLoad("dashboards-list", 2, "dashboards-pager", async function () {
       const offset = state.offsets.dashboards;
       const data = await api("/api/v1/dashboards?limit=" + PAGE_SIZE + "&offset=" + offset);
       if (!data || !Array.isArray(data.dashboards)) {
         throw new Error("Unexpected response from server.");
       }
       if (await reloadIfOffsetClamped("dashboards", data, data.dashboards, loadDashboards)) {
-        return;
+        return true;
       }
       renderDashboards(data);
+      return true;
     });
   }
 
@@ -847,7 +1313,9 @@
     byId("dashboard-html").value = html || "";
     populateGroupCheckboxes(byId("dashboard-groups"), groups, groupIds);
     byId("dashboard-ack").checked = false;
+    clearFormError("dashboard-error");
     byId("dashboard-submit").textContent = "Save dashboard";
+    setDisclosure("dashboard-toggle", "dashboard-form-body", true, true);
     byId("dashboard-cancel").hidden = false;
     const reloadButton = byId("dashboard-reload");
     if (reloadButton) {
@@ -867,17 +1335,17 @@
     }
   }
 
-  async function deleteDashboard(item) {
-    const name = item && typeof item.name === "string" ? item.name : "this dashboard";
-    if (!window.confirm("Delete dashboard \"" + name + "\"? This cannot be undone.")) {
-      return;
-    }
+  async function deleteDashboard(item, button) {
+    const card = button ? button.closest(".card") : null;
     try {
       await api("/api/v1/dashboards/" + encodeURIComponent(item.id), { method: "DELETE" });
       if (state.selectedDashboardId === item.id) {
         closeDashboardViewer();
       }
-      notify("Dashboard deleted.", "info");
+      if (card) {
+        await collapseCard(card);
+      }
+      notify("Dashboard deleted.", "success");
       state.offsets.dashboards = 0;
       if (byId("dashboard-id") && byId("dashboard-id").value === item.id) {
         resetDashboardForm();
@@ -886,6 +1354,10 @@
       await loadDashboards();
     } catch (err) {
       handleActionError(err);
+    } finally {
+      if (button) {
+        endBusy(button);
+      }
     }
   }
 
@@ -901,6 +1373,11 @@
   async function onDashboardSubmit(event) {
     event.preventDefault();
     clearNotification();
+    clearFormError("dashboard-error");
+    const button = byId("dashboard-submit");
+    if (button.dataset.busy === "1") {
+      return;
+    }
     const id = byId("dashboard-id").value;
     const siteId = byId("dashboard-site").value;
     const name = byId("dashboard-name").value.trim();
@@ -908,17 +1385,16 @@
     const html = byId("dashboard-html").value;
     const acknowledge = byId("dashboard-ack").checked;
     if (!name) {
-      notify("Enter a dashboard name.", "error");
+      showFormError("dashboard-error", "Enter a dashboard name.");
       return;
     }
     if (!html) {
-      notify("Enter dashboard HTML.", "error");
+      showFormError("dashboard-error", "Enter dashboard HTML.");
       return;
     }
-    const button = byId("dashboard-submit");
     if (!id) {
       if (!siteId) {
-        notify("Select a site for the dashboard.", "error");
+        showFormError("dashboard-error", "Select a site for the dashboard.");
         return;
       }
       const createBody = {
@@ -931,11 +1407,14 @@
       if (slug) {
         createBody.slug = slug;
       }
-      button.disabled = true;
+      if (!beginBusy(button, "Creating")) {
+        return;
+      }
       try {
         await api("/api/v1/dashboards", { method: "POST", body: createBody });
-        notify("Dashboard created.", "info");
+        notify("Dashboard created.", "success");
         closeDashboardViewer();
+        endBusy(button);
         resetDashboardForm();
         state.offsets.dashboards = 0;
         await loadDashboardOptions();
@@ -943,18 +1422,18 @@
       } catch (err) {
         handleActionError(err);
       } finally {
-        button.disabled = false;
+        endBusy(button);
       }
       return;
     }
 
     const original = state.dashboardOriginal;
     if (!original || original.id !== id || typeof original.revision !== "number") {
-      notify("Reload this dashboard before saving so the current revision is known.", "error");
+      showFormError("dashboard-error", "Reload this dashboard before saving so the current revision is known.");
       return;
     }
     if (slug !== original.slug && !slug) {
-      notify("A dashboard slug cannot be cleared once set. Enter a new 1-80 character [a-z0-9-] slug or restore the existing one.", "error");
+      showFormError("dashboard-error", "A dashboard slug cannot be cleared once set. Enter a new 1-80 character [a-z0-9-] slug or restore the existing one.");
       return;
     }
     const currentGroups = selectedDashboardGroupIds();
@@ -981,7 +1460,9 @@
       return;
     }
     body.acknowledge_data_disclosure = acknowledge;
-    button.disabled = true;
+    if (!beginBusy(button, "Saving")) {
+      return;
+    }
     try {
       const updated = await api("/api/v1/dashboards/" + encodeURIComponent(id), { method: "PATCH", body: body });
       let latest = updated;
@@ -996,8 +1477,9 @@
       const revision = latest && typeof latest.revision === "number"
         ? latest.revision
         : (updated && typeof updated.revision === "number" ? updated.revision : "unknown");
-      notify("Dashboard updated. Revision " + revision + " read back from server.", "info");
+      notify("Dashboard updated. Revision " + revision + " read back from server.", "success");
       closeDashboardViewer();
+      endBusy(button);
       resetDashboardForm();
       state.offsets.dashboards = 0;
       await loadDashboardOptions();
@@ -1009,7 +1491,7 @@
         await handleActionError(err);
       }
     } finally {
-      button.disabled = false;
+      endBusy(button);
     }
   }
 
@@ -1060,30 +1542,39 @@
           selectSite(site);
         }));
         if (isAdmin()) {
-          actions.appendChild(makeButton("Sync now", "btn", function () {
-            syncSite(site);
-          }));
+          const syncButton = makeButton("Sync now", "btn", async function () {
+            if (!beginBusy(syncButton, "Syncing")) {
+              return;
+            }
+            try {
+              await syncSite(site);
+            } finally {
+              endBusy(syncButton);
+            }
+          });
+          actions.appendChild(syncButton);
         }
         li.appendChild(actions);
         ul.appendChild(li);
       });
       list.appendChild(ul);
     }
+    finishList("sites-list");
     renderPager("sites-pager", data, items.length, "sites", loadSites);
   }
 
   async function loadSites() {
-    showListMessage("sites-list", "Loading sites...");
-    await runAction(async function () {
+    await runListLoad("sites-list", 2, "sites-pager", async function () {
       const offset = state.offsets.sites;
       const data = await api("/api/v1/sites?limit=" + PAGE_SIZE + "&offset=" + offset);
       if (!data || !Array.isArray(data.sites)) {
         throw new Error("Unexpected response from server.");
       }
       if (await reloadIfOffsetClamped("sites", data, data.sites, loadSites)) {
-        return;
+        return true;
       }
       renderSites(data);
+      return true;
     });
   }
 
@@ -1098,7 +1589,7 @@
     try {
       const result = await api("/api/v1/sites/" + encodeURIComponent(site.id) + "/sync", { method: "POST" });
       if (result && result.ok === true) {
-        notify("Sync completed successfully.", "info");
+        notify("Sync completed successfully.", "success");
       } else {
         notify("Sync finished with an error; see the site status.", "error");
       }
@@ -1146,9 +1637,17 @@
         const actions = make("div", { class: "actions" });
         if (isAdmin()) {
           const panel = make("div", { class: "device-group-editor" });
-          actions.appendChild(makeButton("Edit group access", "btn", function () {
-            openDeviceGroupEditor(panel, siteId, deviceId, title);
-          }));
+          const editButton = makeButton("Edit group access", "btn", async function () {
+            if (!beginBusy(editButton, "Loading")) {
+              return;
+            }
+            try {
+              await openDeviceGroupEditor(panel, siteId, deviceId, title);
+            } finally {
+              endBusy(editButton);
+            }
+          });
+          actions.appendChild(editButton);
           li.appendChild(actions);
           li.appendChild(panel);
         } else {
@@ -1158,6 +1657,7 @@
       });
       list.appendChild(ul);
     }
+    finishList("devices-list");
     renderPager("devices-pager", data, items.length, "devices", function () {
       if (state.selectedSiteId) {
         loadDevices(state.selectedSiteId);
@@ -1172,13 +1672,11 @@
     if (title) {
       title.textContent = state.selectedSiteName ? "Devices in " + state.selectedSiteName : "Devices";
     }
-    showListMessage("devices-list", "Loading devices...");
-    clearNode(byId("devices-pager"));
-    await runAction(async function () {
+    await runListLoad("devices-list", 3, "devices-pager", async function () {
       const offset = state.offsets.devices;
       const data = await api("/api/v1/sites/" + encodeURIComponent(siteId) + "/devices?limit=" + PAGE_SIZE + "&offset=" + offset);
       if (generation !== state.deviceListGeneration || state.selectedSiteId !== siteId) {
-        return;
+        return true;
       }
       if (!data || !Array.isArray(data.devices)) {
         throw new Error("Unexpected response from server.");
@@ -1186,12 +1684,13 @@
       if (await reloadIfOffsetClamped("devices", data, data.devices, function () {
         return loadDevices(siteId);
       })) {
-        return;
+        return true;
       }
       if (generation !== state.deviceListGeneration || state.selectedSiteId !== siteId) {
-        return;
+        return true;
       }
       renderDevices(siteId, data);
+      return true;
     });
   }
 
@@ -1232,7 +1731,9 @@
           ids.push(checkbox.value);
         }
       });
-      saveButton.disabled = true;
+      if (!beginBusy(saveButton, "Saving")) {
+        return;
+      }
       saveDeviceGroups(panel, siteId, deviceId, deviceTitle, groups, ids, saveButton);
     });
     actions.appendChild(saveButton);
@@ -1272,11 +1773,12 @@
       const message = actual.length
         ? "Saved. Current grants read back from server: " + names.join(", ") + "."
         : "Saved. Current grants read back from server: no groups.";
+      endBusy(saveButton);
       renderDeviceGroupEditor(panel, siteId, deviceId, deviceTitle, groups, actual, message);
-      notify("Device group access updated and verified by read-back.", "info");
+      notify("Device group access updated and verified by read-back.", "success");
     } catch (err) {
       if (saveButton) {
-        saveButton.disabled = false;
+        endBusy(saveButton);
       }
       handleActionError(err);
     }
@@ -1285,28 +1787,35 @@
   async function onSiteSubmit(event) {
     event.preventDefault();
     clearNotification();
+    clearFormError("site-error");
+    const button = byId("site-submit");
+    if (button.dataset.busy === "1") {
+      return;
+    }
     const name = byId("site-name").value.trim();
     const url = byId("site-url").value.trim();
     const tokenEnv = byId("site-token-env").value.trim();
     if (!name || !url || !tokenEnv) {
-      notify("Enter site name, URL and token environment variable name.", "error");
+      showFormError("site-error", "Enter site name, URL and token environment variable name.");
       return;
     }
-    const button = byId("site-submit");
-    button.disabled = true;
+    if (!beginBusy(button, "Adding site")) {
+      return;
+    }
     try {
       await api("/api/v1/sites", {
         method: "POST",
         body: { name: name, url: url, token_env: tokenEnv }
       });
-      notify("Site created. The sync status shown in the list is read back from the server.", "info");
+      notify("Site created. The sync status shown in the list is read back from the server.", "success");
       byId("site-form").reset();
+      setDisclosure("site-toggle", "site-form-body", false, false);
       state.offsets.sites = 0;
       await loadSites();
     } catch (err) {
       handleActionError(err);
     } finally {
-      button.disabled = false;
+      endBusy(button);
     }
   }
 
@@ -1334,35 +1843,52 @@
         parts.push("Last login: " + (user.last_login_at || "never"));
         li.appendChild(make("p", { class: "meta" }, parts.join(" | ")));
         const actions = make("div", { class: "actions" });
-        actions.appendChild(makeButton(user.is_active ? "Deactivate" : "Activate", "btn", function () {
-          updateUser(user, { is_active: !user.is_active }, user.is_active ? "User deactivated." : "User activated.");
-        }));
-        actions.appendChild(makeButton(user.is_admin ? "Remove admin" : "Make admin", "btn", function () {
-          updateUser(user, { is_admin: !user.is_admin }, user.is_admin ? "Admin role removed." : "Admin role granted.");
-        }));
-        actions.appendChild(makeButton("Delete user", "btn danger", function () {
-          deleteUser(user);
-        }));
+        const activeButton = makeButton(user.is_active ? "Deactivate" : "Activate", "btn", async function () {
+          if (!beginBusy(activeButton, "Updating")) {
+            return;
+          }
+          try {
+            await updateUser(user, { is_active: !user.is_active }, user.is_active ? "User deactivated." : "User activated.");
+          } finally {
+            endBusy(activeButton);
+          }
+        });
+        actions.appendChild(activeButton);
+        const adminButton = makeButton(user.is_admin ? "Remove admin" : "Make admin", "btn", async function () {
+          if (!beginBusy(adminButton, "Updating")) {
+            return;
+          }
+          try {
+            await updateUser(user, { is_admin: !user.is_admin }, user.is_admin ? "Admin role removed." : "Admin role granted.");
+          } finally {
+            endBusy(adminButton);
+          }
+        });
+        actions.appendChild(adminButton);
+        actions.appendChild(makeHoldButton("Hold to delete", "btn danger", function (button) {
+          return deleteUser(user, button);
+        }, { ariaLabel: "Hold to delete user " + user.username, holdingLabel: "Keep holding\u2026", busyLabel: "Deleting" }));
         li.appendChild(actions);
         ul.appendChild(li);
       });
       list.appendChild(ul);
     }
+    finishList("users-list");
     renderPager("users-pager", data, items.length, "users", loadUsers);
   }
 
   async function loadUsers() {
-    showListMessage("users-list", "Loading users...");
-    await runAction(async function () {
+    await runListLoad("users-list", 3, "users-pager", async function () {
       const offset = state.offsets.users;
       const data = await api("/api/v1/users?limit=" + PAGE_SIZE + "&offset=" + offset);
       if (!data || !Array.isArray(data.users)) {
         throw new Error("Unexpected response from server.");
       }
       if (await reloadIfOffsetClamped("users", data, data.users, loadUsers)) {
-        return;
+        return true;
       }
       renderUsers(data);
+      return true;
     });
   }
 
@@ -1385,7 +1911,7 @@
         const result = applySessionUser(current);
         roleChanged = result.changed && !isAdmin();
       }
-      notify(roleChanged ? successMessage + " Admin controls were hidden." : successMessage, "info");
+      notify(roleChanged ? successMessage + " Admin controls were hidden." : successMessage, "success");
       if (roleChanged) {
         return;
       }
@@ -1398,13 +1924,14 @@
     }
   }
 
-  async function deleteUser(user) {
-    if (!window.confirm("Delete user " + user.username + "? This cannot be undone.")) {
-      return;
-    }
+  async function deleteUser(user, button) {
+    const card = button ? button.closest(".card") : null;
     try {
       await api("/api/v1/users/" + encodeURIComponent(user.id), { method: "DELETE" });
-      notify("User deleted.", "info");
+      if (card) {
+        await collapseCard(card);
+      }
+      notify("User deleted.", "success");
       state.offsets.users = 0;
       await loadUsers();
       await loadGroups();
@@ -1413,31 +1940,42 @@
       }
     } catch (err) {
       handleActionError(err);
+    } finally {
+      if (button) {
+        endBusy(button);
+      }
     }
   }
 
   async function onUserSubmit(event) {
     event.preventDefault();
     clearNotification();
+    clearFormError("user-error");
+    const button = byId("user-submit");
+    if (button.dataset.busy === "1") {
+      return;
+    }
     const username = byId("user-username").value.trim();
     const displayName = byId("user-display-name").value.trim();
     const passwordInput = byId("user-password");
     const password = passwordInput.value;
     const adminFlag = byId("user-is-admin").checked;
     if (!username || !password) {
-      notify("Enter username and password.", "error");
+      showFormError("user-error", "Enter username and password.");
       return;
     }
     const body = { username: username, password: password, is_admin: adminFlag };
     if (displayName) {
       body.display_name = displayName;
     }
-    const button = byId("user-submit");
-    button.disabled = true;
+    if (!beginBusy(button, "Creating user")) {
+      return;
+    }
     try {
       await api("/api/v1/users", { method: "POST", body: body });
-      notify("User created.", "info");
+      notify("User created.", "success");
       byId("user-form").reset();
+      setDisclosure("user-toggle", "user-form-body", false, false);
       state.offsets.users = 0;
       await loadUsers();
       await loadGroups();
@@ -1445,7 +1983,7 @@
       handleActionError(err);
     } finally {
       passwordInput.value = "";
-      button.disabled = false;
+      endBusy(button);
     }
   }
 
@@ -1470,29 +2008,30 @@
         actions.appendChild(makeButton("Manage members", "btn primary", function () {
           selectGroup(group);
         }));
-        actions.appendChild(makeButton("Delete group", "btn danger", function () {
-          deleteGroup(group);
-        }));
+        actions.appendChild(makeHoldButton("Hold to delete", "btn danger", function (button) {
+          return deleteGroup(group, button);
+        }, { ariaLabel: "Hold to delete group " + (group.name || "unnamed"), holdingLabel: "Keep holding\u2026", busyLabel: "Deleting" }));
         li.appendChild(actions);
         ul.appendChild(li);
       });
       list.appendChild(ul);
     }
+    finishList("groups-list");
     renderPager("groups-pager", data, items.length, "groups", loadGroups);
   }
 
   async function loadGroups() {
-    showListMessage("groups-list", "Loading groups...");
-    await runAction(async function () {
+    await runListLoad("groups-list", 2, "groups-pager", async function () {
       const offset = state.offsets.groups;
       const data = await api("/api/v1/groups?limit=" + PAGE_SIZE + "&offset=" + offset);
       if (!data || !Array.isArray(data.groups)) {
         throw new Error("Unexpected response from server.");
       }
       if (await reloadIfOffsetClamped("groups", data, data.groups, loadGroups)) {
-        return;
+        return true;
       }
       renderGroups(data);
+      return true;
     });
   }
 
@@ -1513,28 +2052,35 @@
   async function onGroupSubmit(event) {
     event.preventDefault();
     clearNotification();
+    clearFormError("group-error");
+    const button = byId("group-submit");
+    if (button.dataset.busy === "1") {
+      return;
+    }
     const name = byId("group-name").value.trim();
     const description = byId("group-description").value.trim();
     if (!name) {
-      notify("Enter a group name.", "error");
+      showFormError("group-error", "Enter a group name.");
       return;
     }
     const body = { name: name };
     if (description) {
       body.description = description;
     }
-    const button = byId("group-submit");
-    button.disabled = true;
+    if (!beginBusy(button, "Creating group")) {
+      return;
+    }
     try {
       await api("/api/v1/groups", { method: "POST", body: body });
-      notify("Group created.", "info");
+      notify("Group created.", "success");
       byId("group-form").reset();
+      setDisclosure("group-toggle", "group-form-body", false, false);
       state.offsets.groups = 0;
       await loadGroups();
     } catch (err) {
       handleActionError(err);
     } finally {
-      button.disabled = false;
+      endBusy(button);
     }
   }
 
@@ -1575,14 +2121,15 @@
         parts.push(member.is_active ? "active" : "inactive");
         li.appendChild(make("p", { class: "meta" }, parts.join(" | ")));
         const actions = make("div", { class: "actions" });
-        actions.appendChild(makeButton("Remove from group", "btn danger", function () {
-          removeGroupMember(groupId, member);
-        }));
+        actions.appendChild(makeHoldButton("Hold to remove", "btn danger", function (button) {
+          return removeGroupMember(groupId, member, button);
+        }, { ariaLabel: "Hold to remove " + label + " from group", holdingLabel: "Keep holding\u2026", busyLabel: "Removing" }));
         li.appendChild(actions);
         ul.appendChild(li);
       });
       list.appendChild(ul);
     }
+    finishList("group-members-list");
 
     const select = byId("add-member-user");
     clearNode(select);
@@ -1609,71 +2156,87 @@
   }
 
   async function loadGroupMembers(groupId) {
-    await runAction(async function () {
+    await runListLoad("group-members-list", 2, null, async function () {
       const results = await Promise.all([
         fetchAll("/api/v1/groups/" + encodeURIComponent(groupId) + "/members", "members"),
         fetchAll("/api/v1/users", "users")
       ]);
       if (state.selectedGroupId !== groupId) {
-        return;
+        return true;
       }
       renderGroupMembers(groupId, results[0], results[1]);
+      return true;
     });
   }
 
   async function onAddMemberSubmit(event) {
     event.preventDefault();
     clearNotification();
+    clearFormError("add-member-error");
     const groupId = state.selectedGroupId;
     if (!groupId) {
       return;
     }
+    const button = byId("add-member-submit");
+    if (button.dataset.busy === "1") {
+      return;
+    }
     const userId = byId("add-member-user").value;
     if (!userId) {
-      notify("Select a user to add.", "error");
+      showFormError("add-member-error", "Select a user to add.");
       return;
     }
     const acknowledge = byId("add-member-ack").checked;
-    const button = byId("add-member-submit");
-    button.disabled = true;
+    if (!beginBusy(button, "Adding member")) {
+      return;
+    }
     try {
       await api("/api/v1/groups/" + encodeURIComponent(groupId) + "/members/" + encodeURIComponent(userId), {
         method: "PUT",
         body: { acknowledge_data_disclosure: acknowledge }
       });
-      notify("Member added. Member list read back from server.", "info");
+      notify("Member added. Member list read back from server.", "success");
       byId("add-member-ack").checked = false;
       await loadGroupMembers(groupId);
       await loadGroups();
     } catch (err) {
       handleActionError(err);
     } finally {
+      endBusy(button);
       const select = byId("add-member-user");
       button.disabled = !select || select.options.length <= 1;
     }
   }
 
-  async function removeGroupMember(groupId, member) {
+  async function removeGroupMember(groupId, member, button) {
+    const card = button ? button.closest(".card") : null;
     try {
       await api("/api/v1/groups/" + encodeURIComponent(groupId) + "/members/" + encodeURIComponent(member.id), {
         method: "DELETE"
       });
-      notify("Member removed.", "info");
+      if (card) {
+        await collapseCard(card);
+      }
+      notify("Member removed.", "success");
       await loadGroupMembers(groupId);
       await loadGroups();
     } catch (err) {
       handleActionError(err);
+    } finally {
+      if (button) {
+        endBusy(button);
+      }
     }
   }
 
-  async function deleteGroup(group) {
-    const name = group && typeof group.name === "string" ? group.name : "this group";
-    if (!window.confirm("Delete group \"" + name + "\"? Membership and grants to this group will be removed. This cannot be undone.")) {
-      return;
-    }
+  async function deleteGroup(group, button) {
+    const card = button ? button.closest(".card") : null;
     try {
       await api("/api/v1/groups/" + encodeURIComponent(group.id), { method: "DELETE" });
-      notify("Group deleted.", "info");
+      if (card) {
+        await collapseCard(card);
+      }
+      notify("Group deleted.", "success");
       if (state.selectedGroupId === group.id) {
         state.selectedGroupId = null;
         state.selectedGroupName = "";
@@ -1687,15 +2250,22 @@
       await loadGroups();
     } catch (err) {
       handleActionError(err);
+    } finally {
+      if (button) {
+        endBusy(button);
+      }
     }
   }
 
-  function deleteSelectedGroup() {
+  function deleteSelectedGroup(button) {
     const groupId = state.selectedGroupId;
     if (!groupId) {
+      if (button) {
+        endBusy(button);
+      }
       return;
     }
-    deleteGroup({ id: groupId, name: state.selectedGroupName || "this group" });
+    deleteGroup({ id: groupId, name: state.selectedGroupName || "this group" }, button);
   }
 
   function populateTokenUserSelect(users, preserveValue) {
@@ -1759,21 +2329,21 @@
         li.appendChild(make("p", { class: "meta" }, "Token ID: " + token.id));
         if (!token.revoked_at) {
           const actions = make("div", { class: "actions" });
-          actions.appendChild(makeButton("Revoke", "btn danger", function () {
-            revokeToken(token);
-          }));
+          actions.appendChild(makeHoldButton("Hold to revoke", "btn danger", function (button) {
+            return revokeToken(token, button);
+          }, { ariaLabel: "Hold to revoke token " + (token.name || "unnamed"), holdingLabel: "Keep holding\u2026", busyLabel: "Revoking" }));
           li.appendChild(actions);
         }
         ul.appendChild(li);
       });
       list.appendChild(ul);
     }
+    finishList("tokens-list");
     renderPager("tokens-pager", data, items.length, "tokens", loadTokens);
   }
 
   async function loadTokens() {
-    showListMessage("tokens-list", "Loading API tokens...");
-    await runAction(async function () {
+    await runListLoad("tokens-list", 3, "tokens-pager", async function () {
       const offset = state.offsets.tokens;
       const results = await Promise.all([
         api("/api/v1/api-tokens?limit=" + PAGE_SIZE + "&offset=" + offset),
@@ -1785,19 +2355,25 @@
         throw new Error("Unexpected response from server.");
       }
       if (await reloadIfOffsetClamped("tokens", data, data.tokens, loadTokens)) {
-        return;
+        return true;
       }
       state.tokenUsers = users;
       const select = byId("token-user");
       const previous = select ? select.value : "";
       populateTokenUserSelect(users, previous);
       renderTokens(data, users);
+      return true;
     });
   }
 
   async function onTokenSubmit(event) {
     event.preventDefault();
     clearNotification();
+    clearFormError("token-error");
+    const button = byId("token-submit");
+    if (button.dataset.busy === "1") {
+      return;
+    }
     const userId = byId("token-user").value;
     const name = byId("token-name").value.trim();
     const scopes = [];
@@ -1808,19 +2384,20 @@
       scopes.push("write:dashboards");
     }
     if (!userId) {
-      notify("Select a token owner.", "error");
+      showFormError("token-error", "Select a token owner.");
       return;
     }
     if (!name) {
-      notify("Enter a token name.", "error");
+      showFormError("token-error", "Enter a token name.");
       return;
     }
     if (!scopes.length) {
-      notify("Select at least one scope.", "error");
+      showFormError("token-error", "Select at least one scope.");
       return;
     }
-    const button = byId("token-submit");
-    button.disabled = true;
+    if (!beginBusy(button, "Creating token")) {
+      return;
+    }
     try {
       const created = await api("/api/v1/api-tokens", {
         method: "POST",
@@ -1831,60 +2408,78 @@
         byId("new-token-field").value = created.token;
         byId("token-reveal").hidden = false;
         byId("copy-status").textContent = "";
-        notify("API token created. Copy it now; it will not be shown again.", "info");
+        notify("API token created. Copy it now; it will not be shown again.", "success");
       } else {
         notify("Token created, but no plaintext token was returned.", "error");
       }
       byId("token-form").reset();
+      setDisclosure("token-toggle", "token-form-body", false, false);
       await loadTokens();
     } catch (err) {
       handleActionError(err);
     } finally {
-      button.disabled = false;
+      endBusy(button);
     }
   }
 
-  async function revokeToken(token) {
-    const name = token && typeof token.name === "string" ? token.name : "this token";
-    if (!window.confirm("Revoke token \"" + name + "\"? This cannot be undone.")) {
-      return;
-    }
+  async function revokeToken(token, button) {
+    const card = button ? button.closest(".card") : null;
     try {
       await api("/api/v1/api-tokens/" + encodeURIComponent(token.id), { method: "DELETE" });
-      notify("Token revoked. Token list read back from server.", "info");
+      if (card) {
+        await collapseCard(card);
+      }
+      notify("Token revoked. Token list read back from server.", "success");
       await loadTokens();
     } catch (err) {
       handleActionError(err);
+    } finally {
+      if (button) {
+        endBusy(button);
+      }
     }
   }
 
-  async function onCopyToken() {
+  async function onCopyToken(event) {
+    const button = event && event.currentTarget ? event.currentTarget : byId("copy-token-btn");
     const field = byId("new-token-field");
     const status = byId("copy-status");
-    const value = field.value;
-    if (!value) {
-      status.textContent = "No token to copy.";
+    if (!beginBusy(button, "Copying")) {
       return;
     }
     try {
-      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-        await navigator.clipboard.writeText(value);
-        status.textContent = "Token copied to clipboard.";
-      } else {
+      const value = field.value;
+      if (!value) {
+        status.textContent = "No token to copy.";
+        return;
+      }
+      try {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+          await navigator.clipboard.writeText(value);
+          status.textContent = "Token copied to clipboard.";
+        } else {
+          field.focus();
+          field.select();
+          status.textContent = "Clipboard unavailable; the token is selected in the field, copy it manually.";
+        }
+      } catch (err) {
         field.focus();
         field.select();
-        status.textContent = "Clipboard unavailable; the token is selected in the field, copy it manually.";
+        status.textContent = "Copy failed; the token is selected in the field, copy it manually.";
       }
-    } catch (err) {
-      field.focus();
-      field.select();
-      status.textContent = "Copy failed; the token is selected in the field, copy it manually.";
+    } finally {
+      endBusy(button);
     }
   }
 
   async function onPasswordSubmit(event) {
     event.preventDefault();
     clearNotification();
+    clearFormError("password-error");
+    const button = byId("password-submit");
+    if (button.dataset.busy === "1") {
+      return;
+    }
     const currentInput = byId("password-current");
     const newInput = byId("password-new");
     const confirmInput = byId("password-confirm");
@@ -1892,24 +2487,26 @@
     const newPassword = newInput.value;
     const confirmPassword = confirmInput.value;
     if (!currentPassword || !newPassword) {
-      notify("Enter your current and new password.", "error");
+      showFormError("password-error", "Enter your current and new password.");
       return;
     }
     if (newPassword !== confirmPassword) {
-      notify("New passwords do not match.", "error");
+      showFormError("password-error", "New passwords do not match.");
       return;
     }
-    const button = byId("password-submit");
-    button.disabled = true;
+    if (!beginBusy(button, "Changing password")) {
+      return;
+    }
     try {
       await api("/api/v1/auth/password", {
         method: "POST",
         body: { current_password: currentPassword, new_password: newPassword }
       });
-      notify("Password changed. Other sessions and your API tokens were revoked.", "info");
+      notify("Password changed. Other sessions and your API tokens were revoked.", "success");
       byId("password-form").reset();
     } catch (err) {
       if (err && err.status === 401 && err.message && err.message.indexOf("current password") !== -1) {
+        showFormError("password-error", err.message);
         notify(err.message, "error");
       } else {
         handleActionError(err);
@@ -1918,13 +2515,15 @@
       currentInput.value = "";
       newInput.value = "";
       confirmInput.value = "";
-      button.disabled = false;
+      endBusy(button);
     }
   }
 
   async function onLogout() {
     const button = byId("logout-btn");
-    button.disabled = true;
+    if (!beginBusy(button, "Signing out")) {
+      return;
+    }
     clearTokenReveal();
     try {
       await api("/api/v1/auth/logout", { method: "POST" });
@@ -1936,22 +2535,28 @@
         notify(err && err.message ? err.message : "Sign out failed.", "error");
       }
     } finally {
-      button.disabled = false;
+      endBusy(button);
     }
   }
 
   async function onLogin(event) {
     event.preventDefault();
     clearNotification();
+    clearFormError("login-error");
+    const button = byId("login-submit");
+    if (button.dataset.busy === "1") {
+      return;
+    }
     const username = byId("login-username").value.trim();
     const passwordInput = byId("login-password");
     const password = passwordInput.value;
     if (!username || !password) {
-      notify("Enter your username and password.", "error");
+      showFormError("login-error", "Enter your username and password.");
       return;
     }
-    const button = byId("login-submit");
-    button.disabled = true;
+    if (!beginBusy(button, "Signing in")) {
+      return;
+    }
     try {
       await api("/api/v1/auth/login", {
         method: "POST",
@@ -1963,9 +2568,10 @@
       enterApp();
     } catch (err) {
       passwordInput.value = "";
+      showFormError("login-error", err && err.message ? err.message : "Sign in failed.");
       notify(err && err.message ? err.message : "Sign in failed.", "error");
     } finally {
-      button.disabled = false;
+      endBusy(button);
     }
   }
 
@@ -1982,6 +2588,8 @@
     document.querySelectorAll(".nav-tab").forEach(function (button) {
       const active = button.getAttribute("data-tab") === tab;
       button.classList.toggle("is-active", active);
+      button.setAttribute("aria-selected", active ? "true" : "false");
+      button.tabIndex = active ? 0 : -1;
       if (active) {
         button.setAttribute("aria-current", "page");
       } else {
@@ -1994,6 +2602,7 @@
         section.hidden = name !== tab;
       }
     });
+    scheduleTabPill();
     if (tab === "dashboards") {
       loadDashboards();
       loadDashboardOptions();
@@ -2022,27 +2631,74 @@
         switchTab(button.getAttribute("data-tab"));
       });
     });
+    const tabsNav = document.querySelector(".tabs");
+    if (tabsNav) {
+      tabsNav.addEventListener("keydown", function (event) {
+        if (event.key !== "ArrowRight" && event.key !== "ArrowLeft" && event.key !== "Home" && event.key !== "End") {
+          return;
+        }
+        const tabs = getVisibleTabs();
+        if (!tabs.length) {
+          return;
+        }
+        const currentIndex = tabs.indexOf(document.activeElement);
+        let nextIndex = currentIndex === -1 ? 0 : currentIndex;
+        if (event.key === "ArrowRight") {
+          nextIndex = (nextIndex + 1) % tabs.length;
+        } else if (event.key === "ArrowLeft") {
+          nextIndex = (nextIndex - 1 + tabs.length) % tabs.length;
+        } else if (event.key === "Home") {
+          nextIndex = 0;
+        } else if (event.key === "End") {
+          nextIndex = tabs.length - 1;
+        }
+        event.preventDefault();
+        const target = tabs[nextIndex];
+        switchTab(target.getAttribute("data-tab"));
+        target.focus();
+      });
+    }
+    window.addEventListener("resize", scheduleTabPill);
     byId("close-viewer-btn").addEventListener("click", closeDashboardViewer);
+    bindDisclosure("dashboard-toggle", "dashboard-form-body", function () {
+      return !(byId("dashboard-id") && byId("dashboard-id").value);
+    });
+    bindDisclosure("site-toggle", "site-form-body", null);
+    bindDisclosure("user-toggle", "user-form-body", null);
+    bindDisclosure("group-toggle", "group-form-body", null);
+    bindDisclosure("token-toggle", "token-form-body", null);
     byId("dashboard-form").addEventListener("submit", onDashboardSubmit);
     byId("dashboard-cancel").addEventListener("click", function () {
       resetDashboardForm();
       loadDashboardOptions();
       clearNotification();
     });
-    byId("dashboard-reload").addEventListener("click", function () {
+    const reloadButton = byId("dashboard-reload");
+    reloadButton.addEventListener("click", async function () {
       const id = byId("dashboard-id").value;
-      if (!id) {
+      if (!id || !beginBusy(reloadButton, "Reloading")) {
         return;
       }
-      runAction(function () {
-        return openDashboardEdit(id);
-      });
+      try {
+        await runAction(function () {
+          return openDashboardEdit(id);
+        });
+      } finally {
+        endBusy(reloadButton);
+      }
     });
     byId("site-form").addEventListener("submit", onSiteSubmit);
     byId("user-form").addEventListener("submit", onUserSubmit);
     byId("group-form").addEventListener("submit", onGroupSubmit);
     byId("add-member-form").addEventListener("submit", onAddMemberSubmit);
-    byId("group-delete-btn").addEventListener("click", deleteSelectedGroup);
+    const groupDelete = byId("group-delete-btn");
+    if (groupDelete) {
+      attachHoldBehavior(groupDelete, "Hold to delete group", deleteSelectedGroup, {
+        ariaLabel: "Hold to delete selected group",
+        holdingLabel: "Keep holding\u2026",
+        busyLabel: "Deleting"
+      });
+    }
     byId("token-form").addEventListener("submit", onTokenSubmit);
     byId("copy-token-btn").addEventListener("click", onCopyToken);
     byId("dismiss-token-btn").addEventListener("click", clearTokenReveal);

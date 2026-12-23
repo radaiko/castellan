@@ -9,13 +9,14 @@
   <script src="/app.js" defer></script>
 </head>
 <body>
-  <div id="notification" class="notification" role="status" aria-live="polite" hidden></div>
+  <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="false"></div>
+  <div id="action-status" class="sr-only" role="status" aria-live="polite"></div>
 
   <main id="login-view" class="login-view">
     <section class="login-card" aria-labelledby="login-heading">
       <h1 id="login-heading">Castellan</h1>
       <p class="subtitle">Sign in to the Castellan administration console.</p>
-      <form id="login-form">
+      <form id="login-form" novalidate>
         <div class="field">
           <label for="login-username">Username</label>
           <input id="login-username" name="username" type="text" autocomplete="username" maxlength="128" required>
@@ -24,6 +25,7 @@
           <label for="login-password">Password</label>
           <input id="login-password" name="password" type="password" autocomplete="current-password" maxlength="1024" required>
         </div>
+        <p id="login-error" class="form-error" role="alert" hidden></p>
         <div class="actions">
           <button id="login-submit" type="submit" class="btn primary">Sign in</button>
         </div>
@@ -41,17 +43,18 @@
         <button id="logout-btn" type="button" class="btn">Sign out</button>
       </div>
     </div>
-    <nav class="tabs" aria-label="Sections">
-      <button type="button" class="nav-tab is-active" data-tab="dashboards" aria-controls="section-dashboards">Dashboards</button>
-      <button type="button" class="nav-tab" data-tab="sites" aria-controls="section-sites">Sites &amp; Devices</button>
-      <button type="button" class="nav-tab admin-only" data-tab="users" aria-controls="section-users" hidden>Users &amp; Groups</button>
-      <button type="button" class="nav-tab admin-only" data-tab="tokens" aria-controls="section-tokens" hidden>API Tokens</button>
-      <button type="button" class="nav-tab" data-tab="account" aria-controls="section-account">Account</button>
+    <nav class="tabs" role="tablist" aria-label="Sections">
+      <span class="tab-pill" id="tab-pill" aria-hidden="true"></span>
+      <button type="button" role="tab" id="tab-dashboards" class="nav-tab is-active" data-tab="dashboards" aria-controls="section-dashboards" aria-selected="true" tabindex="0">Dashboards</button>
+      <button type="button" role="tab" id="tab-sites" class="nav-tab" data-tab="sites" aria-controls="section-sites" aria-selected="false" tabindex="-1">Sites &amp; Devices</button>
+      <button type="button" role="tab" id="tab-users" class="nav-tab admin-only" data-tab="users" aria-controls="section-users" aria-selected="false" tabindex="-1" hidden>Users &amp; Groups</button>
+      <button type="button" role="tab" id="tab-tokens" class="nav-tab admin-only" data-tab="tokens" aria-controls="section-tokens" aria-selected="false" tabindex="-1" hidden>API Tokens</button>
+      <button type="button" role="tab" id="tab-account" class="nav-tab" data-tab="account" aria-controls="section-account" aria-selected="false" tabindex="-1">Account</button>
     </nav>
   </header>
 
   <main id="app-main" class="app-main" hidden>
-    <section id="section-dashboards" class="panel" aria-labelledby="dashboards-heading">
+    <section id="section-dashboards" class="panel" role="tabpanel" aria-labelledby="dashboards-heading">
       <h2 id="dashboards-heading">Dashboards</h2>
       <p class="muted">Dashboards are static admin-authored HTML documents. They can contain copied privileged data; share only deliberately. No live Home Assistant data or built-in AI model is included.</p>
 
@@ -71,8 +74,13 @@
       </div>
 
       <div id="dashboard-admin" class="panel-block admin-only" hidden>
-        <h3 id="dashboard-form-title">Create dashboard</h3>
-        <form id="dashboard-form">
+        <div class="section-head">
+          <h3 id="dashboard-form-title">Create dashboard</h3>
+          <button id="dashboard-toggle" type="button" class="btn primary disclosure-toggle" aria-expanded="false" aria-controls="dashboard-form-body" data-closed-label="New dashboard" data-open-label="Close form">New dashboard</button>
+        </div>
+        <div id="dashboard-form-body" class="disclosure">
+          <div class="disclosure-inner">
+            <form id="dashboard-form" novalidate>
           <input type="hidden" id="dashboard-id" value="">
           <div class="form-grid">
             <div class="field">
@@ -102,16 +110,19 @@
               I acknowledge that sharing this dashboard HTML may disclose copied privileged data to the selected groups
             </label>
           </fieldset>
+          <p id="dashboard-error" class="form-error" role="alert" hidden></p>
           <div class="actions">
             <button id="dashboard-submit" type="submit" class="btn primary">Create dashboard</button>
             <button id="dashboard-cancel" type="button" class="btn" hidden>Cancel edit</button>
             <button id="dashboard-reload" type="button" class="btn" hidden>Reload latest</button>
           </div>
-        </form>
+            </form>
+          </div>
+        </div>
       </div>
     </section>
 
-    <section id="section-sites" class="panel" aria-labelledby="sites-heading" hidden>
+    <section id="section-sites" class="panel" role="tabpanel" aria-labelledby="sites-heading" hidden>
       <h2 id="sites-heading">Sites &amp; Devices</h2>
       <p class="muted">Visible sites and the devices you are allowed to see. Non-admin users see only devices granted to one of their groups.</p>
 
@@ -119,9 +130,14 @@
       <div id="sites-pager" class="pager"></div>
 
       <div id="site-admin" class="panel-block admin-only" hidden>
-        <h3>Add site</h3>
+        <div class="section-head">
+          <h3>Add site</h3>
+          <button id="site-toggle" type="button" class="btn primary disclosure-toggle" aria-expanded="false" aria-controls="site-form-body" data-closed-label="Add site" data-open-label="Close form">Add site</button>
+        </div>
         <p class="hint">Creating a site immediately starts a read-only sync. Only the environment-variable name is stored; never enter the token itself here.</p>
-        <form id="site-form">
+        <div id="site-form-body" class="disclosure">
+          <div class="disclosure-inner">
+            <form id="site-form" novalidate>
           <div class="form-grid">
             <div class="field">
               <label for="site-name">Site name</label>
@@ -137,10 +153,13 @@
               <p id="site-token-env-hint" class="hint">Name of an allowlisted environment variable (for example HA_HOME_TOKEN), never the token itself.</p>
             </div>
           </div>
+          <p id="site-error" class="form-error" role="alert" hidden></p>
           <div class="actions">
             <button id="site-submit" type="submit" class="btn primary">Add site and sync</button>
           </div>
-        </form>
+            </form>
+          </div>
+        </div>
       </div>
 
       <h3 id="devices-title">Devices</h3>
@@ -149,7 +168,7 @@
       <div id="devices-pager" class="pager"></div>
     </section>
 
-    <section id="section-users" class="panel" aria-labelledby="users-heading" hidden>
+    <section id="section-users" class="panel" role="tabpanel" aria-labelledby="users-heading" hidden>
       <h2 id="users-heading">Users &amp; Groups</h2>
 
       <h3>Users</h3>
@@ -157,8 +176,13 @@
       <div id="users-pager" class="pager"></div>
 
       <div class="panel-block">
-        <h4>Create user</h4>
-        <form id="user-form">
+        <div class="section-head">
+          <h4>Create user</h4>
+          <button id="user-toggle" type="button" class="btn primary disclosure-toggle" aria-expanded="false" aria-controls="user-form-body" data-closed-label="New user" data-open-label="Close form">New user</button>
+        </div>
+        <div id="user-form-body" class="disclosure">
+          <div class="disclosure-inner">
+            <form id="user-form" novalidate>
           <div class="form-grid">
             <div class="field">
               <label for="user-username">Username</label>
@@ -179,10 +203,13 @@
             <input id="user-is-admin" type="checkbox">
             Administrator (can manage users, groups, sites and dashboards)
           </label>
+          <p id="user-error" class="form-error" role="alert" hidden></p>
           <div class="actions">
             <button id="user-submit" type="submit" class="btn primary">Create user</button>
           </div>
-        </form>
+            </form>
+          </div>
+        </div>
       </div>
 
       <h3>Groups</h3>
@@ -190,8 +217,13 @@
       <div id="groups-pager" class="pager"></div>
 
       <div class="panel-block">
-        <h4>Create group</h4>
-        <form id="group-form">
+        <div class="section-head">
+          <h4>Create group</h4>
+          <button id="group-toggle" type="button" class="btn primary disclosure-toggle" aria-expanded="false" aria-controls="group-form-body" data-closed-label="New group" data-open-label="Close form">New group</button>
+        </div>
+        <div id="group-form-body" class="disclosure">
+          <div class="disclosure-inner">
+            <form id="group-form" novalidate>
           <div class="form-grid">
             <div class="field">
               <label for="group-name">Group name</label>
@@ -202,17 +234,20 @@
               <input id="group-description" type="text" maxlength="500">
             </div>
           </div>
+          <p id="group-error" class="form-error" role="alert" hidden></p>
           <div class="actions">
             <button id="group-submit" type="submit" class="btn primary">Create group</button>
           </div>
-        </form>
+            </form>
+          </div>
+        </div>
       </div>
 
       <div id="group-members-panel" class="panel-block" hidden>
         <h4 id="group-members-title">Group members</h4>
         <div id="group-members-list" class="list-container"></div>
 
-        <form id="add-member-form">
+        <form id="add-member-form" novalidate>
           <div class="field">
             <label for="add-member-user">Add user to group</label>
             <select id="add-member-user"></select>
@@ -222,15 +257,16 @@
             <input id="add-member-ack" type="checkbox">
             I acknowledge that adding this member may disclose shared dashboard HTML content
           </label>
+          <p id="add-member-error" class="form-error" role="alert" hidden></p>
           <div class="actions">
             <button id="add-member-submit" type="submit" class="btn primary">Add member</button>
-            <button id="group-delete-btn" type="button" class="btn danger">Delete group</button>
+            <button id="group-delete-btn" type="button" class="btn danger hold-btn" aria-label="Hold to delete group"><span class="hold-fill" aria-hidden="true"></span><span class="hold-label">Hold to delete group</span></button>
           </div>
         </form>
       </div>
     </section>
 
-    <section id="section-tokens" class="panel" aria-labelledby="tokens-heading" hidden>
+    <section id="section-tokens" class="panel" role="tabpanel" aria-labelledby="tokens-heading" hidden>
       <h2 id="tokens-heading">API Tokens</h2>
       <p class="muted">Scoped tokens for the REST API and MCP endpoint. Only metadata is listed; a token's plaintext is returned once at creation and never stored or shown again.</p>
 
@@ -247,8 +283,13 @@
       </div>
 
       <div class="panel-block">
-        <h3>Create token</h3>
-        <form id="token-form">
+        <div class="section-head">
+          <h3>Create token</h3>
+          <button id="token-toggle" type="button" class="btn primary disclosure-toggle" aria-expanded="false" aria-controls="token-form-body" data-closed-label="New token" data-open-label="Close form">New token</button>
+        </div>
+        <div id="token-form-body" class="disclosure">
+          <div class="disclosure-inner">
+            <form id="token-form" novalidate>
           <div class="form-grid">
             <div class="field">
               <label for="token-user">Token owner</label>
@@ -270,10 +311,13 @@
               write:dashboards (create/update dashboards via MCP; requires an admin owner)
             </label>
           </fieldset>
+          <p id="token-error" class="form-error" role="alert" hidden></p>
           <div class="actions">
             <button id="token-submit" type="submit" class="btn primary">Create token</button>
           </div>
-        </form>
+            </form>
+          </div>
+        </div>
       </div>
 
       <h3>Existing tokens</h3>
@@ -281,13 +325,13 @@
       <div id="tokens-pager" class="pager"></div>
     </section>
 
-    <section id="section-account" class="panel" aria-labelledby="account-heading" hidden>
+    <section id="section-account" class="panel" role="tabpanel" aria-labelledby="account-heading" hidden>
       <h2 id="account-heading">Account</h2>
       <p class="signed-in">Signed in as <span id="account-user"></span>.</p>
       <div class="panel-block">
         <h3>Change password</h3>
         <p class="hint">Changing your password revokes all other sessions and all of your API tokens. Your current session stays signed in.</p>
-        <form id="password-form">
+        <form id="password-form" novalidate>
           <div class="field">
             <label for="password-current">Current password</label>
             <input id="password-current" type="password" autocomplete="current-password" maxlength="1024" required>
@@ -301,6 +345,7 @@
             <label for="password-confirm">Confirm new password</label>
             <input id="password-confirm" type="password" autocomplete="new-password" maxlength="256" minlength="10" required>
           </div>
+          <p id="password-error" class="form-error" role="alert" hidden></p>
           <div class="actions">
             <button id="password-submit" type="submit" class="btn primary">Change password</button>
           </div>
