@@ -309,10 +309,67 @@ fn embedded_ui_has_no_inline_script_or_unsafe_rendering() {
     assert!(html.contains("minlength=\"10\""));
     assert!(html.contains("type=\"url\""));
     assert!(
-        html.contains("role=\"tabpanel\" aria-labelledby=\"dashboards-heading\" tabindex=\"0\"")
+        html.contains("id=\"page-dashboards\" class=\"app-page\" aria-labelledby=\"dashboards-heading\" tabindex=\"0\"")
+    );
+    assert!(
+        html.contains("id=\"page-settings\" class=\"app-page\" aria-labelledby=\"settings-heading\" tabindex=\"0\" hidden")
     );
     assert!(html.contains("id=\"toast-region\" class=\"toast-region\" role=\"region\""));
     assert!(!html.contains("id=\"toast-region\" class=\"toast-region\" aria-live"));
+    // Two-page shell with collapsible sidebar and settings subtabs.
+    assert!(html.contains("id=\"app-shell\" class=\"app-shell\" hidden"));
+    assert!(
+        !html.contains("app-header"),
+        "top navigation bar must be removed"
+    );
+    assert!(html.contains("id=\"sidebar\" class=\"sidebar\""));
+    assert!(html.contains("id=\"sidebar-nav\" class=\"sidebar-nav\" aria-label=\"Primary\""));
+    assert!(html.contains(
+        "class=\"side-nav-item is-active\" data-page=\"dashboards\" aria-current=\"page\""
+    ));
+    assert!(html.contains("class=\"side-nav-item\" data-page=\"settings\""));
+    assert!(html.contains("id=\"sidebar-toggle\" type=\"button\""));
+    assert!(html.contains(
+        "aria-controls=\"sidebar-nav\" aria-expanded=\"true\" aria-label=\"Collapse sidebar\""
+    ));
+    assert!(html.contains("id=\"menu-toggle\" type=\"button\""));
+    assert!(html.contains(
+        "aria-label=\"Open navigation\" aria-expanded=\"false\" aria-controls=\"sidebar\""
+    ));
+    assert!(html.contains("id=\"sidebar-close\""));
+    assert!(html.contains("id=\"sidebar-backdrop\" class=\"sidebar-backdrop\" hidden"));
+    assert!(html.contains("class=\"mobile-bar\""));
+    assert!(html.contains("class=\"sidebar-footer\""));
+    assert!(html.contains("id=\"user-label\""));
+    assert!(html.contains("id=\"user-role\""));
+    assert!(html.contains("id=\"logout-btn\""));
+    assert!(html.contains(
+        "class=\"tabs settings-tabs\" role=\"tablist\" aria-label=\"Settings sections\""
+    ));
+    assert!(html.contains("id=\"tab-sites\""));
+    assert!(html.contains("id=\"tab-users\""));
+    assert!(html.contains("id=\"tab-tokens\""));
+    assert!(html.contains("id=\"tab-account\""));
+    assert!(html.contains("data-settings-tab=\"sites\""));
+    assert!(html.contains("data-settings-tab=\"users\""));
+    assert!(html.contains("data-settings-tab=\"tokens\""));
+    assert!(html.contains("data-settings-tab=\"account\""));
+    assert!(html.contains("class=\"nav-tab admin-only\" data-settings-tab=\"users\""));
+    assert!(html.contains("class=\"nav-tab admin-only\" data-settings-tab=\"tokens\""));
+    assert!(html.contains("role=\"tabpanel\" aria-labelledby=\"sites-heading\" tabindex=\"0\""));
+    assert!(
+        html.contains("role=\"tabpanel\" aria-labelledby=\"users-heading\" tabindex=\"0\" hidden")
+    );
+    assert!(
+        html.contains("role=\"tabpanel\" aria-labelledby=\"tokens-heading\" tabindex=\"0\" hidden")
+    );
+    assert!(html
+        .contains("role=\"tabpanel\" aria-labelledby=\"account-heading\" tabindex=\"0\" hidden"));
+    assert!(html.contains("<svg class=\"icon\" viewBox=\"0 0 24 24\""));
+    assert!(
+        !html.contains("xmlns="),
+        "inline SVG must not rely on external namespaces"
+    );
     assert!(css.contains(".hold-fill"));
     assert!(css.contains(".tab-pill"));
     assert!(css.contains(".skeleton-row"));
@@ -324,6 +381,20 @@ fn embedded_ui_has_no_inline_script_or_unsafe_rendering() {
     assert!(css.contains("min-width: 44px"));
     assert!(css.contains("env(safe-area-inset-bottom"));
     assert!(css.contains(".confirm-dialog"));
+    assert!(css.contains(".app-shell"));
+    assert!(css.contains(".sidebar"));
+    assert!(css.contains(".app-shell.is-collapsed .sidebar"));
+    assert!(css.contains("width: 240px"));
+    assert!(css.contains("width: 64px"));
+    assert!(css.contains(".sidebar-backdrop"));
+    assert!(css.contains(".mobile-bar"));
+    assert!(css.contains(".settings-layout"));
+    assert!(css.contains(".settings-tabs"));
+    assert!(css.contains(".app-shell.is-drawer-open .sidebar"));
+    assert!(css.contains("transform: translateX(-100%)"));
+    assert!(css.contains("transition: width"));
+    assert!(css.contains("transition: transform"));
+    assert!(css.contains("@media (max-width: 900px)"));
     assert!(js.contains("showSkeleton"));
     assert!(js.contains("aria-busy"));
     assert!(js.contains("finishList"));
@@ -349,6 +420,38 @@ fn embedded_ui_has_no_inline_script_or_unsafe_rendering() {
     assert!(js.contains("setProperty"));
     assert!(js.contains("aria-selected"));
     assert!(js.contains("aria-expanded"));
+    assert!(js.contains("aria-current"));
+    // Two-page state, collapsible sidebar, mobile drawer and settings subtabs.
+    assert!(js.contains("activePage"));
+    assert!(js.contains("settingsTab"));
+    assert!(js.contains("sidebarCollapsed"));
+    assert!(js.contains("drawerOpen"));
+    assert!(js.contains("PRIMARY_PAGES"));
+    assert!(js.contains("SETTINGS_TABS"));
+    assert!(js.contains("MOBILE_QUERY"));
+    assert!(js.contains("switchPage"));
+    assert!(js.contains("switchSettingsTab"));
+    assert!(js.contains("sanitizeSettingsTab"));
+    assert!(js.contains("loadSettingsTab"));
+    assert!(js.contains("updatePrimaryNav"));
+    assert!(js.contains("updateSettingsTabs"));
+    assert!(js.contains("applySidebarState"));
+    assert!(js.contains("is-collapsed"));
+    assert!(js.contains("is-drawer-open"));
+    assert!(js.contains("sidebar-toggle"));
+    assert!(js.contains("menu-toggle"));
+    assert!(js.contains("sidebar-close"));
+    assert!(js.contains("sidebar-backdrop"));
+    assert!(js.contains("openDrawer"));
+    assert!(js.contains("closeDrawer"));
+    assert!(js.contains("toggleDrawer"));
+    assert!(js.contains("handleDrawerKeydown"));
+    assert!(js.contains("getDrawerFocusables"));
+    assert!(js.contains("data-page"));
+    assert!(js.contains("data-settings-tab"));
+    assert!(js.contains("inert"));
+    assert!(js.contains("isMobileLayout"));
+    assert!(js.contains("matchMedia"));
     assert!(js.contains("announce("));
     assert!(js.contains("showFormError"));
     assert!(js.contains("friendlyValidationMessage"));
