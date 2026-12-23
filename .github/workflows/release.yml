@@ -1,7 +1,7 @@
 name: Release container
 
-# Published images are immutable version tags on GitHub Container Registry.
-# Trigger by pushing a semantic-version tag on main, e.g.:
+# Published images are version-tagged on GitHub Container Registry (git tag
+# v0.0.1 publishes image tag 0.0.1). Trigger by pushing a semantic tag on main:
 #   git tag v0.0.1 && git push origin v0.0.1
 on:
   push:
