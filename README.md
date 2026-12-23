@@ -97,16 +97,20 @@ implementation; the Python M0 core above is legacy reference code.
   still work with no acknowledgement body.
 - **Auth routes**: `POST /api/v1/auth/login`, `POST /api/v1/auth/logout`,
   `GET /api/v1/auth/me`, `POST /api/v1/auth/password` (self change, revokes
-  other sessions). Everything except login/logout/healthz needs a session; all
-  `/users` and `/groups` routes need the admin flag (403 otherwise).
-- **First admin**: set `CASTELLAN_ADMIN_USERNAME` + `CASTELLAN_ADMIN_PASSWORD`,
-  or point `CASTELLAN_ADMIN_PASSWORD_FILE` at a secret file (recommended; the
-  password then never appears in the container environment). Used only while the
-  users table is empty; the server removes these variables from its own
-  environment after reading them and zeroizes/drops the password after
-  bootstrap. Alternatively run `castellan create-admin --username NAME` which
-  reads the password from the terminal/stdin. Passwords are never accepted on
-  the command line or logged.
+  other sessions). Everything except login/logout/healthz and the first-run
+  setup routes needs a session; all `/users` and `/groups` routes need the
+  admin flag (403 otherwise).
+- **First admin (web onboarding)**: on a fresh database, open the UI and create
+  the first administrator in the setup form. `GET /api/v1/setup/status` reports
+  only `needs_setup`; `POST /api/v1/setup/admin` succeeds only while the users
+  table is empty and is serialized so concurrent requests cannot create more
+  than one admin. Once a user exists the setup form disappears and the route
+  returns `409`. For headless automation, `castellan create-admin --username
+  NAME` still reads the password from the terminal/stdin, and one-shot
+  `CASTELLAN_ADMIN_USERNAME` + `CASTELLAN_ADMIN_PASSWORD_FILE` bootstrap is
+  still supported (variables are scrubbed from the process environment and the
+  password zeroized after first start). Passwords are never accepted on the
+  command line or logged.
 - **Sites** (reads authenticated and filtered; mutations admin-only):
   `GET/POST /api/v1/sites`, `GET/PATCH/DELETE /api/v1/sites/{id}`,
   `POST /api/v1/sites/{id}/sync`, `GET /api/v1/sites/{id}/entities`
@@ -480,14 +484,15 @@ in-process throttle is per-username and per-instance.
   healthcheck connect target maps wildcard IPv4 binds to `127.0.0.1` and
   wildcard IPv6 binds (`[::]`) to `[::1]`.
 - **Bootstrap lifecycle**: no bootstrap credential is required by
-  `compose.yaml`. Start the stack, then create the first admin interactively
-  with `docker compose exec castellan /usr/local/bin/castellan create-admin
-  --username owner` (password read from the terminal, never placed in env,
-  command line, files or logs). Alternatively the binary still supports
-  one-shot `CASTELLAN_ADMIN_USERNAME` + `CASTELLAN_ADMIN_PASSWORD_FILE`
-  bootstrap (the server scrubs the variables from its environment and
-  zeroizes the password after first start); if you use that path, remove the
-  secret file once the admin exists.
+  `compose.yaml`. Start the stack and open the UI: a fresh database shows the
+  first-run setup form, which creates the first administrator and signs it in.
+  Setup closes permanently after the first account exists. For headless setup
+  you can still run `docker compose exec castellan /usr/local/bin/castellan
+  create-admin --username owner` (password read from the terminal, never placed
+  in env, command line, files or logs) or use one-shot
+  `CASTELLAN_ADMIN_USERNAME` + `CASTELLAN_ADMIN_PASSWORD_FILE` bootstrap (the
+  server scrubs the variables from its environment and zeroizes the password
+  after first start; remove the secret file once the admin exists).
 - **Secrets in Compose**: `compose.yaml` loads runtime config and HA token
   variables from an optional, git-ignored `secrets/castellan.env` (`chmod 600`;
   requires Compose v2.24+ for the optional `env_file` form), passing
@@ -541,7 +546,7 @@ chmod 600 secrets/castellan.env
 CASTELLAN_IMAGE=castellan-core:dev docker compose up -d --build  # local source build
 # or, using the published release image:
 docker compose up -d
-docker compose exec castellan /usr/local/bin/castellan create-admin --username owner
+# open the UI and create the first administrator in the setup form
 # readback: health check passes, login works, no secret in logs
 docker compose ps
 curl -s -H 'Host: castellan.example' http://127.0.0.1:8080/healthz

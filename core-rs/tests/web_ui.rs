@@ -274,6 +274,16 @@ fn embedded_ui_has_no_inline_script_or_unsafe_rendering() {
     assert!(js.contains("appendChild"));
     assert!(js.contains("acknowledge_data_disclosure"));
     assert!(js.contains("navigator.clipboard"));
+    assert!(html.contains("id=\"login-form\""));
+    assert!(html.contains("id=\"setup-view\""));
+    assert!(html.contains("id=\"setup-form\""));
+    assert!(html.contains("id=\"setup-username\""));
+    assert!(html.contains("id=\"setup-password\""));
+    assert!(html.contains("id=\"setup-confirm\""));
+    assert!(js.contains("/api/v1/setup/status"));
+    assert!(js.contains("/api/v1/setup/admin"));
+    assert!(js.contains("showAuthView"));
+    assert!(js.contains("onSetupSubmit"));
     assert!(js.contains("/api/v1/auth/login"));
     assert!(js.contains("/api/v1/auth/me"));
     assert!(js.contains("/api/v1/auth/logout"));

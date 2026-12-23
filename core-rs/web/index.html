@@ -34,6 +34,34 @@
     </section>
   </main>
 
+  <main id="setup-view" class="login-view" hidden>
+    <section class="login-card" aria-labelledby="setup-heading">
+      <h1 id="setup-heading">Set up Castellan</h1>
+      <p class="subtitle">Create the first administrator account to finish onboarding.</p>
+      <form id="setup-form">
+        <div class="field">
+          <label for="setup-username">Username</label>
+          <input id="setup-username" name="username" type="text" minlength="3" maxlength="32" pattern="[a-z0-9][a-z0-9._-]{2,31}" autocomplete="username" required>
+          <p class="hint">3-32 characters: lowercase letters, digits, underscore, hyphen or dot; starts with a letter or digit.</p>
+        </div>
+        <div class="field">
+          <label for="setup-password">Password</label>
+          <input id="setup-password" name="password" type="password" minlength="10" maxlength="256" autocomplete="new-password" required>
+          <p class="hint">10-256 characters. Never logged or displayed after submission.</p>
+        </div>
+        <div class="field">
+          <label for="setup-confirm">Confirm password</label>
+          <input id="setup-confirm" name="confirm" type="password" minlength="10" maxlength="256" autocomplete="new-password" required>
+        </div>
+        <p id="setup-error" class="form-error" role="alert" hidden></p>
+        <div class="actions">
+          <button id="setup-submit" type="submit" class="btn primary">Create administrator</button>
+        </div>
+      </form>
+      <p class="muted">This setup is available only while Castellan has no user accounts. After the first administrator is created, onboarding closes permanently.</p>
+    </section>
+  </main>
+
   <div id="app-shell" class="app-shell" hidden>
     <aside id="sidebar" class="sidebar" aria-label="Castellan navigation">
       <div class="sidebar-head">

@@ -355,7 +355,7 @@
   function clearAllFormErrors() {
     [
       "dashboard-error", "site-error", "bucket-error", "user-error", "group-error",
-      "token-error", "password-error", "add-member-error", "login-error"
+      "token-error", "password-error", "add-member-error", "login-error", "setup-error"
     ].forEach(function (id) {
       clearFormError(id);
     });
@@ -1611,6 +1611,10 @@
     if (loginView) {
       loginView.hidden = false;
     }
+    const setupView = byId("setup-view");
+    if (setupView) {
+      setupView.hidden = true;
+    }
     const shell = byId("app-shell");
     if (shell) {
       shell.hidden = true;
@@ -1628,6 +1632,60 @@
     scheduleTabPill();
   }
 
+  function enterSetupView() {
+    state.user = null;
+    state.activePage = "dashboards";
+    state.settingsTab = "sites";
+    state.drawerOpen = false;
+    resetOffsets();
+    clearAppContent();
+    clearAllFormErrors();
+    const loginView = byId("login-view");
+    if (loginView) {
+      loginView.hidden = true;
+    }
+    const setupView = byId("setup-view");
+    if (setupView) {
+      setupView.hidden = false;
+    }
+    const shell = byId("app-shell");
+    if (shell) {
+      shell.hidden = true;
+    }
+    const password = byId("setup-password");
+    if (password) {
+      password.value = "";
+    }
+    const confirm = byId("setup-confirm");
+    if (confirm) {
+      confirm.value = "";
+    }
+    renderUserIdentity();
+    clearAllNotifications();
+    applySidebarState();
+    const username = byId("setup-username");
+    if (username && document.activeElement !== username) {
+      username.focus();
+    }
+    scheduleTabPill();
+  }
+
+  async function showAuthView(message, kind) {
+    try {
+      const status = await api("/api/v1/setup/status");
+      if (status && status.needs_setup === true) {
+        enterSetupView();
+        return;
+      }
+      enterLoginView(message || "", kind);
+    } catch (err) {
+      enterLoginView(
+        err && err.message ? err.message : "Unable to check setup status.",
+        "error"
+      );
+    }
+  }
+
   function enterApp() {
     resetOffsets();
     clearAppContent();
@@ -1638,6 +1696,10 @@
     const loginView = byId("login-view");
     if (loginView) {
       loginView.hidden = true;
+    }
+    const setupView = byId("setup-view");
+    if (setupView) {
+      setupView.hidden = true;
     }
     const shell = byId("app-shell");
     if (shell) {
@@ -1659,7 +1721,7 @@
       enterApp();
     } catch (err) {
       if (err && err.status === 401) {
-        enterLoginView("");
+        await showAuthView("");
       } else {
         enterLoginView(err && err.message ? err.message : "Unable to check session.", "error");
       }
@@ -3355,6 +3417,65 @@
     }
   }
 
+  async function onSetupSubmit(event) {
+    event.preventDefault();
+    clearNotification();
+    clearFormError("setup-error");
+    const button = byId("setup-submit");
+    if (button.dataset.busy === "1") {
+      return;
+    }
+    const username = byId("setup-username").value.trim();
+    const passwordInput = byId("setup-password");
+    const confirmInput = byId("setup-confirm");
+    const password = passwordInput.value;
+    const confirm = confirmInput.value;
+    if (!username || !password || !confirm) {
+      showFormError("setup-error", "Enter a username and both password fields.");
+      return;
+    }
+    if (password !== confirm) {
+      confirmInput.value = "";
+      showFormError("setup-error", "Passwords do not match.");
+      return;
+    }
+    if (!beginBusy(button, "Creating administrator")) {
+      return;
+    }
+    try {
+      await api("/api/v1/setup/admin", {
+        method: "POST",
+        body: { username: username, password: password }
+      });
+      passwordInput.value = "";
+      confirmInput.value = "";
+      try {
+        await api("/api/v1/auth/login", {
+          method: "POST",
+          body: { username: username, password: password }
+        });
+        const user = await api("/api/v1/auth/me");
+        state.user = user;
+        enterApp();
+      } catch (loginErr) {
+        enterLoginView("Administrator created. Sign in to continue.", "info");
+      }
+    } catch (err) {
+      if (err && err.status === 409) {
+        passwordInput.value = "";
+        confirmInput.value = "";
+        enterLoginView("Setup has already been completed. Sign in with the administrator account.", "error");
+        return;
+      }
+      const message = err && err.message ? err.message : "Setup failed.";
+      passwordInput.value = "";
+      confirmInput.value = "";
+      showFormError("setup-error", message);
+    } finally {
+      endBusy(button);
+    }
+  }
+
   function sanitizeSettingsTab(tab) {
     if ((tab === "buckets" || tab === "users" || tab === "tokens") && !isAdmin()) {
       return "sites";
@@ -3973,6 +4094,9 @@
     "site-url": "Enter a valid Home Assistant URL, including http:// or https://.",
     "site-token-env": "Enter an environment variable name: letters, digits and underscores, starting with a letter or underscore.",
     "user-username": "Username must be 3-32 characters: lowercase letters, digits, underscore, hyphen or dot; starts with a letter or digit.",
+    "setup-username": "Username must be 3-32 characters: lowercase letters, digits, underscore, hyphen or dot; starts with a letter or digit.",
+    "setup-password": "Password must be 10-256 characters.",
+    "setup-confirm": "Confirm password must be 10-256 characters.",
     "user-password": "Password must be 10-256 characters.",
     "password-new": "New password must be 10-256 characters.",
     "password-confirm": "Confirm password must be 10-256 characters."
@@ -4030,7 +4154,9 @@
 
   function init() {
     byId("login-form").addEventListener("submit", onLogin);
+    byId("setup-form").addEventListener("submit", onSetupSubmit);
     bindFormValidation("login-form", "login-error");
+    bindFormValidation("setup-form", "setup-error");
     bindFormValidation("dashboard-form", "dashboard-error");
     bindFormValidation("site-form", "site-error");
     bindFormValidation("bucket-form", "bucket-error");
