@@ -5,7 +5,9 @@
   const PAGE_SIZE = 100;
   const OPTION_PAGE_SIZE = 500;
   const MAX_OPTION_PAGES = 50;
-  const TABS = ["dashboards", "sites", "users", "tokens", "account"];
+  const PRIMARY_PAGES = ["dashboards", "settings"];
+  const SETTINGS_TABS = ["sites", "users", "tokens", "account"];
+  const MOBILE_QUERY = "(max-width: 900px)";
   const SAFE_PROPERTIES = {
     class: true,
     id: true,
@@ -32,7 +34,10 @@
 
   const state = {
     user: null,
-    activeTab: "dashboards",
+    activePage: "dashboards",
+    settingsTab: "sites",
+    sidebarCollapsed: false,
+    drawerOpen: false,
     selectedDashboardId: null,
     selectedSiteId: null,
     selectedSiteName: "",
@@ -67,6 +72,13 @@
 
   function isAdmin() {
     return !!(state.user && state.user.is_admin);
+  }
+
+  function isMobileLayout() {
+    if (typeof window.matchMedia === "function") {
+      return !!window.matchMedia(MOBILE_QUERY).matches;
+    }
+    return window.innerWidth <= 900;
   }
 
   function clearNode(node) {
@@ -338,7 +350,7 @@
   }
 
   function buttonLabelNode(button) {
-    return button ? button.querySelector(".hold-label") : null;
+    return button ? button.querySelector(".hold-label, .btn-label") : null;
   }
 
   function beginBusy(button, busyLabel) {
@@ -900,7 +912,7 @@
   }
 
   function updateTabPill() {
-    const nav = document.querySelector(".tabs");
+    const nav = document.querySelector(".settings-tabs");
     const pill = byId("tab-pill");
     if (!nav || !pill) {
       return;
@@ -911,10 +923,12 @@
       return;
     }
     nav.classList.add("has-pill");
-    nav.style.setProperty("--pill-x", active.offsetLeft + "px");
-    nav.style.setProperty("--pill-y", active.offsetTop + "px");
-    nav.style.setProperty("--pill-w", active.offsetWidth + "px");
-    nav.style.setProperty("--pill-h", active.offsetHeight + "px");
+    const navRect = nav.getBoundingClientRect();
+    const activeRect = active.getBoundingClientRect();
+    nav.style.setProperty("--pill-x", (activeRect.left - navRect.left + nav.scrollLeft) + "px");
+    nav.style.setProperty("--pill-y", (activeRect.top - navRect.top + nav.scrollTop) + "px");
+    nav.style.setProperty("--pill-w", activeRect.width + "px");
+    nav.style.setProperty("--pill-h", activeRect.height + "px");
   }
 
   function scheduleTabPill() {
@@ -938,16 +952,27 @@
     if (!tab) {
       return;
     }
-    const nav = tab.closest ? tab.closest(".tabs") : document.querySelector(".tabs");
-    if (!nav || nav.scrollWidth <= nav.clientWidth) {
+    const nav = tab.closest ? tab.closest(".tabs") : document.querySelector(".settings-tabs");
+    if (!nav) {
       return;
     }
-    const left = tab.offsetLeft;
-    const right = left + tab.offsetWidth;
-    if (left < nav.scrollLeft) {
-      nav.scrollLeft = left;
-    } else if (right > nav.scrollLeft + nav.clientWidth) {
-      nav.scrollLeft = right - nav.clientWidth;
+    if (nav.scrollWidth > nav.clientWidth) {
+      const left = tab.offsetLeft;
+      const right = left + tab.offsetWidth;
+      if (left < nav.scrollLeft) {
+        nav.scrollLeft = left;
+      } else if (right > nav.scrollLeft + nav.clientWidth) {
+        nav.scrollLeft = right - nav.clientWidth;
+      }
+    }
+    if (nav.scrollHeight > nav.clientHeight) {
+      const top = tab.offsetTop;
+      const bottom = top + tab.offsetHeight;
+      if (top < nav.scrollTop) {
+        nav.scrollTop = top;
+      } else if (bottom > nav.scrollTop + nav.clientHeight) {
+        nav.scrollTop = bottom - nav.clientHeight;
+      }
     }
   }
 
@@ -1109,8 +1134,14 @@
     const nowAdmin = isAdmin();
     if (wasAdmin && !nowAdmin) {
       resetDashboardForm();
-      const target = (state.activeTab === "users" || state.activeTab === "tokens") ? "dashboards" : state.activeTab;
-      switchTab(target);
+      if (state.settingsTab === "users" || state.settingsTab === "tokens") {
+        if (state.activePage === "settings") {
+          switchSettingsTab("sites");
+        } else {
+          state.settingsTab = "sites";
+          updateSettingsTabs();
+        }
+      }
     }
     return { wasAdmin: wasAdmin, changed: wasAdmin !== nowAdmin };
   }
@@ -1369,6 +1400,7 @@
     const label = byId("user-label");
     const role = byId("user-role");
     const accountUser = byId("account-user");
+    const avatar = byId("user-avatar");
     if (!user) {
       if (label) {
         label.textContent = "";
@@ -1378,6 +1410,14 @@
       }
       if (accountUser) {
         accountUser.textContent = "";
+      }
+      if (avatar) {
+        avatar.textContent = "";
+        avatar.removeAttribute("title");
+      }
+      const sidebarUserEmpty = byId("sidebar-user");
+      if (sidebarUserEmpty) {
+        sidebarUserEmpty.removeAttribute("title");
       }
       return;
     }
@@ -1391,6 +1431,15 @@
     if (accountUser) {
       accountUser.textContent = base;
     }
+    if (avatar) {
+      const source = user.username || user.display_name || "";
+      avatar.textContent = source ? source.charAt(0).toUpperCase() : "?";
+      avatar.setAttribute("title", base + " (" + (user.is_admin ? "Admin" : "Member") + ")");
+    }
+    const sidebarUser = byId("sidebar-user");
+    if (sidebarUser) {
+      sidebarUser.setAttribute("title", base + " (" + (user.is_admin ? "Admin" : "Member") + ")");
+    }
   }
 
   function applyAdminVisibility() {
@@ -1403,7 +1452,9 @@
 
   function enterLoginView(message, kind) {
     state.user = null;
-    state.activeTab = "dashboards";
+    state.activePage = "dashboards";
+    state.settingsTab = "sites";
+    state.drawerOpen = false;
     resetOffsets();
     clearAppContent();
     clearAllFormErrors();
@@ -1411,13 +1462,9 @@
     if (loginView) {
       loginView.hidden = false;
     }
-    const header = byId("app-header");
-    if (header) {
-      header.hidden = true;
-    }
-    const main = byId("app-main");
-    if (main) {
-      main.hidden = true;
+    const shell = byId("app-shell");
+    if (shell) {
+      shell.hidden = true;
     }
     const password = byId("login-password");
     if (password) {
@@ -1425,6 +1472,7 @@
     }
     renderUserIdentity();
     clearAllNotifications();
+    applySidebarState();
     if (message) {
       notify(message, kind || "error");
     }
@@ -1435,22 +1483,23 @@
     resetOffsets();
     clearAppContent();
     clearAllFormErrors();
+    state.activePage = "dashboards";
+    state.settingsTab = "sites";
+    state.drawerOpen = false;
     const loginView = byId("login-view");
     if (loginView) {
       loginView.hidden = true;
     }
-    const header = byId("app-header");
-    if (header) {
-      header.hidden = false;
-    }
-    const main = byId("app-main");
-    if (main) {
-      main.hidden = false;
+    const shell = byId("app-shell");
+    if (shell) {
+      shell.hidden = false;
     }
     renderUserIdentity();
     applyAdminVisibility();
+    applySidebarState();
     clearAllNotifications();
-    switchTab("dashboards");
+    updatePrimaryNav();
+    switchPage("dashboards");
     scheduleTabPill();
   }
 
@@ -3020,20 +3069,20 @@
     }
   }
 
-  function switchTab(tab) {
+  function sanitizeSettingsTab(tab) {
     if ((tab === "users" || tab === "tokens") && !isAdmin()) {
-      tab = "dashboards";
+      return "sites";
     }
-    if (TABS.indexOf(tab) === -1) {
-      tab = "dashboards";
+    if (SETTINGS_TABS.indexOf(tab) === -1) {
+      return "sites";
     }
-    clearTokenReveal();
-    clearAllFormErrors();
-    clearNotification();
-    state.activeTab = tab;
+    return tab;
+  }
+
+  function updateSettingsTabs() {
     let activeTabButton = null;
     document.querySelectorAll(".nav-tab").forEach(function (button) {
-      const active = button.getAttribute("data-tab") === tab;
+      const active = button.getAttribute("data-settings-tab") === state.settingsTab;
       button.classList.toggle("is-active", active);
       button.setAttribute("aria-selected", active ? "true" : "false");
       button.tabIndex = active ? 0 : -1;
@@ -3041,18 +3090,17 @@
         activeTabButton = button;
       }
     });
-    TABS.forEach(function (name) {
+    SETTINGS_TABS.forEach(function (name) {
       const section = byId("section-" + name);
       if (section) {
-        section.hidden = name !== tab;
+        section.hidden = name !== state.settingsTab;
       }
     });
-    scrollTabIntoView(activeTabButton);
-    scheduleTabPill();
-    if (tab === "dashboards") {
-      loadDashboards();
-      loadDashboardOptions();
-    } else if (tab === "sites") {
+    return activeTabButton;
+  }
+
+  function loadSettingsTab(tab) {
+    if (tab === "sites") {
       loadSites();
       if (state.selectedSiteId) {
         loadDevices(state.selectedSiteId);
@@ -3066,6 +3114,197 @@
       loadTokens();
     } else if (tab === "account") {
       renderUserIdentity();
+    }
+  }
+
+  function switchSettingsTab(tab) {
+    tab = sanitizeSettingsTab(tab);
+    clearTokenReveal();
+    clearAllFormErrors();
+    clearNotification();
+    state.settingsTab = tab;
+    const activeTabButton = updateSettingsTabs();
+    scrollTabIntoView(activeTabButton);
+    scheduleTabPill();
+    loadSettingsTab(tab);
+  }
+
+  function updatePrimaryNav() {
+    document.querySelectorAll(".side-nav-item").forEach(function (button) {
+      const active = button.getAttribute("data-page") === state.activePage;
+      button.classList.toggle("is-active", active);
+      if (active) {
+        button.setAttribute("aria-current", "page");
+      } else {
+        button.removeAttribute("aria-current");
+      }
+    });
+    PRIMARY_PAGES.forEach(function (name) {
+      const page = byId("page-" + name);
+      if (page) {
+        page.hidden = name !== state.activePage;
+      }
+    });
+  }
+
+  function switchPage(page) {
+    if (PRIMARY_PAGES.indexOf(page) === -1) {
+      page = "dashboards";
+    }
+    state.activePage = page;
+    if (isMobileLayout() && state.drawerOpen) {
+      closeDrawer(true);
+    }
+    if (page === "dashboards") {
+      clearTokenReveal();
+      clearAllFormErrors();
+      clearNotification();
+    }
+    updatePrimaryNav();
+    if (page === "dashboards") {
+      loadDashboards();
+      loadDashboardOptions();
+    } else {
+      switchSettingsTab(sanitizeSettingsTab(state.settingsTab));
+    }
+    scheduleTabPill();
+  }
+
+  function applySidebarState() {
+    const shell = byId("app-shell");
+    const sidebar = byId("sidebar");
+    const toggle = byId("sidebar-toggle");
+    const menu = byId("menu-toggle");
+    const backdrop = byId("sidebar-backdrop");
+    if (!shell) {
+      return;
+    }
+    const mobile = isMobileLayout();
+    if (mobile) {
+      shell.classList.remove("is-collapsed");
+      shell.classList.toggle("is-drawer-open", state.drawerOpen);
+      if (sidebar) {
+        if (state.drawerOpen) {
+          sidebar.removeAttribute("inert");
+          sidebar.removeAttribute("aria-hidden");
+        } else {
+          sidebar.setAttribute("inert", "");
+          sidebar.setAttribute("aria-hidden", "true");
+        }
+      }
+      if (backdrop) {
+        backdrop.hidden = !state.drawerOpen;
+      }
+      if (menu) {
+        menu.setAttribute("aria-expanded", state.drawerOpen ? "true" : "false");
+        menu.setAttribute("aria-label", state.drawerOpen ? "Close navigation" : "Open navigation");
+        menu.setAttribute("title", state.drawerOpen ? "Close navigation" : "Open navigation");
+      }
+    } else {
+      state.drawerOpen = false;
+      shell.classList.remove("is-drawer-open");
+      shell.classList.toggle("is-collapsed", state.sidebarCollapsed);
+      if (sidebar) {
+        sidebar.removeAttribute("inert");
+        sidebar.removeAttribute("aria-hidden");
+      }
+      if (backdrop) {
+        backdrop.hidden = true;
+      }
+      if (menu) {
+        menu.setAttribute("aria-expanded", "false");
+      }
+      if (toggle) {
+        toggle.setAttribute("aria-expanded", state.sidebarCollapsed ? "false" : "true");
+        const label = state.sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar";
+        toggle.setAttribute("aria-label", label);
+        toggle.setAttribute("title", label);
+      }
+    }
+    scheduleTabPill();
+  }
+
+  function getDrawerFocusables() {
+    const sidebar = byId("sidebar");
+    if (!sidebar) {
+      return [];
+    }
+    return Array.prototype.slice.call(
+      sidebar.querySelectorAll("button:not([disabled]):not([hidden]), [href], input:not([disabled]):not([hidden]), select:not([disabled]):not([hidden])")
+    ).filter(function (node) {
+      return node.offsetParent !== null;
+    });
+  }
+
+  function openDrawer() {
+    if (!isMobileLayout()) {
+      return;
+    }
+    state.drawerOpen = true;
+    applySidebarState();
+    const closeButton = byId("sidebar-close");
+    const target = closeButton || getDrawerFocusables()[0];
+    if (target && typeof target.focus === "function") {
+      try {
+        target.focus({ preventScroll: true });
+      } catch (err) {
+        target.focus();
+      }
+    }
+  }
+
+  function closeDrawer(restoreFocus) {
+    if (!state.drawerOpen) {
+      return;
+    }
+    state.drawerOpen = false;
+    applySidebarState();
+    if (restoreFocus) {
+      const menu = byId("menu-toggle");
+      if (menu && typeof menu.focus === "function") {
+        try {
+          menu.focus({ preventScroll: true });
+        } catch (err) {
+          menu.focus();
+        }
+      }
+    }
+  }
+
+  function toggleDrawer() {
+    if (state.drawerOpen) {
+      closeDrawer(true);
+    } else {
+      openDrawer();
+    }
+  }
+
+  function handleDrawerKeydown(event) {
+    if (!state.drawerOpen || !isMobileLayout()) {
+      return;
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      closeDrawer(true);
+      return;
+    }
+    if (event.key !== "Tab") {
+      return;
+    }
+    const items = getDrawerFocusables();
+    if (!items.length) {
+      return;
+    }
+    const current = items.indexOf(document.activeElement);
+    if (event.shiftKey) {
+      if (current <= 0) {
+        event.preventDefault();
+        items[items.length - 1].focus();
+      }
+    } else if (current === -1 || current === items.length - 1) {
+      event.preventDefault();
+      items[0].focus();
     }
   }
 
@@ -3140,15 +3379,20 @@
     bindFormValidation("token-form", "token-error");
     bindFormValidation("password-form", "password-error");
     byId("logout-btn").addEventListener("click", onLogout);
-    document.querySelectorAll(".nav-tab").forEach(function (button) {
+    document.querySelectorAll(".side-nav-item").forEach(function (button) {
       button.addEventListener("click", function () {
-        switchTab(button.getAttribute("data-tab"));
+        switchPage(button.getAttribute("data-page"));
       });
     });
-    const tabsNav = document.querySelector(".tabs");
+    document.querySelectorAll(".nav-tab").forEach(function (button) {
+      button.addEventListener("click", function () {
+        switchSettingsTab(button.getAttribute("data-settings-tab"));
+      });
+    });
+    const tabsNav = document.querySelector(".settings-tabs");
     if (tabsNav) {
       tabsNav.addEventListener("keydown", function (event) {
-        if (event.key !== "ArrowRight" && event.key !== "ArrowLeft" && event.key !== "Home" && event.key !== "End") {
+        if (event.key !== "ArrowRight" && event.key !== "ArrowLeft" && event.key !== "ArrowUp" && event.key !== "ArrowDown" && event.key !== "Home" && event.key !== "End") {
           return;
         }
         if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
@@ -3160,9 +3404,9 @@
         }
         const currentIndex = tabs.indexOf(document.activeElement);
         let nextIndex = currentIndex === -1 ? 0 : currentIndex;
-        if (event.key === "ArrowRight") {
+        if (event.key === "ArrowRight" || event.key === "ArrowDown") {
           nextIndex = (nextIndex + 1) % tabs.length;
-        } else if (event.key === "ArrowLeft") {
+        } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
           nextIndex = (nextIndex - 1 + tabs.length) % tabs.length;
         } else if (event.key === "Home") {
           nextIndex = 0;
@@ -3171,9 +3415,47 @@
         }
         event.preventDefault();
         const target = tabs[nextIndex];
-        switchTab(target.getAttribute("data-tab"));
+        switchSettingsTab(target.getAttribute("data-settings-tab"));
         target.focus();
       });
+    }
+    const sidebarToggle = byId("sidebar-toggle");
+    if (sidebarToggle) {
+      sidebarToggle.addEventListener("click", function () {
+        state.sidebarCollapsed = !state.sidebarCollapsed;
+        applySidebarState();
+      });
+    }
+    const menuToggle = byId("menu-toggle");
+    if (menuToggle) {
+      menuToggle.addEventListener("click", toggleDrawer);
+    }
+    const sidebarClose = byId("sidebar-close");
+    if (sidebarClose) {
+      sidebarClose.addEventListener("click", function () {
+        closeDrawer(true);
+      });
+    }
+    const sidebarBackdrop = byId("sidebar-backdrop");
+    if (sidebarBackdrop) {
+      sidebarBackdrop.addEventListener("click", function () {
+        closeDrawer(true);
+      });
+    }
+    document.addEventListener("keydown", handleDrawerKeydown);
+    if (typeof window.matchMedia === "function") {
+      const mobileMq = window.matchMedia(MOBILE_QUERY);
+      const handleLayoutChange = function () {
+        if (!isMobileLayout()) {
+          state.drawerOpen = false;
+        }
+        applySidebarState();
+      };
+      if (typeof mobileMq.addEventListener === "function") {
+        mobileMq.addEventListener("change", handleLayoutChange);
+      } else if (typeof mobileMq.addListener === "function") {
+        mobileMq.addListener(handleLayoutChange);
+      }
     }
     window.addEventListener("resize", scheduleTabPill);
     byId("close-viewer-btn").addEventListener("click", closeDashboardViewer);

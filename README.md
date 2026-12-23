@@ -11,6 +11,7 @@ multiple unmodified Home Assistant instances: user/group permissions,
 permission-aware entity mirroring, custom dashboards/widgets, and fleet
 management (updates, backups, health).
 
+- User guide (installation, first admin, sites, users/groups, dashboards, API tokens and MCP): [docs/USER_GUIDE.md](docs/USER_GUIDE.md)
 - Planning document: [PLAN.md](PLAN.md)
 - Licence: [LICENSE](LICENSE) (All Rights Reserved, review-only notice)
 - Contributing (prior permission and copyright assignment required for outside patches): [CONTRIBUTING.md](CONTRIBUTING.md)
@@ -29,7 +30,11 @@ Not implemented yet (see `PLAN.md`): fine-grained RBAC policy engine,
 mirroring, fleet updates, Mode B proxy, mobile shells, live data-bound
 dashboards (dashboard HTML is deliberately static).
 
-## Quick start (dev)
+## Quick start (dev, legacy Python reference)
+
+For the maintained Rust core and the built-in web UI, follow
+[docs/USER_GUIDE.md](docs/USER_GUIDE.md). The Python commands below are legacy
+reference material only.
 
 ```bash
 python3 -m venv .venv && . .venv/bin/activate
@@ -495,8 +500,10 @@ the Docker build already copies `core-rs/`, so no extra image step is needed):
 | GET | `/app.css` | `app.css` (`text/css; charset=utf-8`) |
 | GET | `/app.js` | `app.js` (`text/javascript; charset=utf-8`) |
 
-The UI is a hash/route-free shell with tab sections; it uses no build scripts,
-package manager, CDN, external fonts, inline scripts or inline styles. Every
+The UI is a hash/route-free two-page shell (Dashboards and Settings) with a
+collapsible left sidebar; it uses no build scripts, package manager, CDN,
+external fonts or images, inline SVG icons only (no `xmlns`/external assets),
+inline scripts or inline styles. Every
 static asset response carries `Cache-Control: no-store`,
 `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`,
 `X-Frame-Options: DENY` and the strict self-only CSP
@@ -509,14 +516,39 @@ only the login form
 /api/v1/auth/me`; `POST /api/v1/auth/logout` signs out. A 401 from any
 authenticated request returns to the login view; a 403 re-reads
 `/api/v1/auth/me` so demoted users immediately lose stale admin controls (and
-are moved off admin tabs), while 404 and validation errors are shown as text.
-Admin-only navigation is hidden from non-admin users while the server still
-enforces every authorization check. Each list load (dashboards, sites, devices,
+hidden admin-only settings sections fall back safely to Sites & Devices), while
+404 and validation errors are shown as text. Admin-only navigation is hidden
+from non-admin users while the server still enforces every authorization check.
+Non-admins keep Sites & Devices and Account in Settings; unauthorized or
+unknown settings subsections always sanitize/fall back to Sites & Devices.
+Each list load (dashboards, sites, devices,
 users, groups, tokens, group members) has a request-generation guard so slower
 out-of-order responses cannot overwrite newer data or clear a newer
 `aria-busy`/skeleton/error state; paginated option loads fail visibly instead
 of silently returning a truncated list; and list loaders clamp/reset an
 out-of-range offset after deletions.
+
+**Two-page sidebar shell**: primary pages are exactly **Dashboards**
+(dashboard list, view/edit, create, delete, preview) and **Settings** (the
+existing Sites & Devices, Users & Groups, API Tokens and Account management
+areas as settings subtabs/tabpanels). The left sidebar contains the Castellan
+brand, the two primary nav items with inline SVG icons, and the user identity,
+admin/member badge and Sign out at the bottom; the old top navigation/header
+was removed so content gets the vertical space. On desktop the sidebar is
+expanded at ~240px and collapses to an icon rail at ~64px via an accessible
+toggle (`aria-expanded`/`aria-controls`, dynamic label/title); icon-only items
+keep `aria-label`/`title`, the active item uses `aria-current="page"` and a
+clear accent state, and the content column expands into the freed width.
+Width/transform transitions respect `prefers-reduced-motion`. On narrow screens
+(<=900px) the sidebar becomes an off-canvas drawer opened by a hamburger
+(`aria-expanded`/`aria-controls`), with a backdrop, close button, Escape and
+close-on-navigation, a Tab focus loop, focus restoration to the menu button,
+and `inert`/`aria-hidden` while closed so hidden navigation is not focusable
+and main content is never obscured. Sidebar collapsed/drawer state lives in
+memory only (never `localStorage`/`sessionStorage`). Primary page state and
+settings-subsection state are separate; switching pages/tabs preserves loaders,
+generation guards, offsets, forms/edit state, hold-confirm, toasts, skeletons
+and dark/light CSS variables without dead controls.
 
 **UI polish & accessibility**: create/add forms (dashboards, sites, users,
 groups, tokens) are disclosed on demand with `aria-expanded` triggers, in-place
@@ -524,18 +556,19 @@ expand animation, first-field focus and Escape-to-close (dashboard edit flows
 open the same disclosure). Closing the dashboard form via its toggle or Escape
 cancels and resets edit state (clearing the loaded id/revision so reopening is
 a fresh create form and cannot PATCH the old dashboard); inline form and login
-errors are cleared on form close, tab navigation and logout. Forms use native
-browser constraint validation (no `novalidate`; `required`, `type=url`,
+errors are cleared on form close, page/tab navigation and logout. Forms use
+native browser constraint validation (no `novalidate`; `required`, `type=url`,
 `pattern`, `minlength`/`maxlength` constraints) with friendly inline error
 text rendered from the invalid field, while custom cross-field checks stay in
-the submit handlers and busy guards prevent double submits. The active
-navigation tab uses a gliding pill indicator recalculated on resize/tab
-switches and scrolled into view on narrow tab strips, with keyboard
-arrow/Home/End navigation that ignores Alt/Ctrl/Meta/Shift-modified shortcuts,
+the submit handlers and busy guards prevent double submits. The Settings
+section tablist uses a gliding pill indicator recalculated on resize/tab
+switches (vertical on desktop, scrollable strip on narrow screens) and scrolled
+into view on narrow strips, with keyboard arrow (including Up/Down)/Home/End
+navigation that ignores Alt/Ctrl/Meta/Shift-modified shortcuts,
 `role=tabpanel` sections labelled by their headings and focusable
-(`tabindex=0`), no noisy `aria-current` on `role=tab`, and a non-animated active
-state under `prefers-reduced-motion`. List loads render skeleton rows with
-`aria-busy` and crossfade to content. Async action buttons show a
+(`tabindex=0`), no noisy `aria-current` on `role=tab`, and a non-animated
+active state under `prefers-reduced-motion`. List loads render skeleton rows
+with `aria-busy` and crossfade to content. Async action buttons show a
 spinner/ellipsis, disable and set `aria-busy` (updating their accessible label)
 until settled. Destructive actions (delete dashboard/user/group, revoke token,
 remove member) use an accessible press-and-hold confirmation (720 ms progress
@@ -554,15 +587,17 @@ toast carries its own `role=alert` (persistent errors) or `role=status`
 transient timers pause independently on hover, focus and touch/pointer press,
 so leaving one input state while another is active does not auto-dismiss.
 Persistent error toasts are dismissible and are not wiped by form submits or
-tab switches (they clear on logout, login-view/app navigation or pagehide);
+page/tab switches (they clear on logout, login-view/app navigation or pagehide);
 closing toasts have >=44px touch targets, the stack respects mobile safe-area
 insets/caps its height and reserves bottom space so it does not block form
 actions, and toasts never include secrets. Controls use >=44px touch targets,
 larger checkbox/label hit areas, focus-visible rings, subtle press and
-section/list transitions, and a sticky compact mobile header with scrollable
-tabs; all motion is disabled or reduced under `prefers-reduced-motion`.
+section/list transitions, and a compact sticky mobile top bar with the
+hamburger; all motion is disabled or reduced under `prefers-reduced-motion`.
 
-What the UI supports:
+What the UI supports (all management areas except Dashboards live under
+**Settings**, split into Sites & Devices, Users & Groups, API Tokens and
+Account subtabs):
 
 - **Dashboards** — list visible dashboards and view a selected dashboard in a
   same-origin iframe pointing at `GET /api/v1/dashboards/{id}/html` (the server
@@ -604,7 +639,8 @@ deliberately granted to groups by an admin; the sandbox CSP only disables
 scripts and network/embedding capabilities, not the content already present in
 the HTML. Dashboard authoring/sharing remains admin-only.
 
-**MCP setup**: use the UI **API Tokens** tab (or `POST /api/v1/api-tokens`) to
+**MCP setup**: use the UI **Settings → API Tokens** section (or
+`POST /api/v1/api-tokens`) to
 create a token with `read:inventory` (and `write:dashboards` if the token owner
 is an admin), copy the plaintext token once, and configure your MCP client to
 call `POST /mcp` with `Authorization: Bearer <token>` and
