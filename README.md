@@ -677,11 +677,15 @@ out-of-order responses cannot overwrite newer data or clear a newer
 of silently returning a truncated list; and list loaders clamp/reset an
 out-of-range offset after deletions.
 
-**Two-page sidebar shell**: primary pages are exactly **Dashboards** (a
-collapsible tree of visible dashboards; selecting one opens its full view and
-hides the tree) and **Settings** (Sites & Devices, Dashboards (admin), Buckets
-(admin), Users & Groups, API Tokens and Account subtabs/tabpanels), with
-dashboard create/edit/delete management inside the Settings Dashboards tab. The left sidebar contains the Castellan
+**Two-page sidebar shell**: primary pages are exactly **Dashboards** and
+**Settings** (Sites & Devices, Dashboards (admin), Buckets (admin), Users &
+Groups, API Tokens and Account subtabs/tabpanels), with dashboard
+create/edit/delete management inside the Settings Dashboards tab and the
+visible dashboard list nested in the sidebar under the Dashboards navigation
+item. Selecting a sidebar dashboard opens it edge-to-edge with no outer page
+header, metadata, security notice or frame border; on narrow screens the app
+header hides in favour of a small floating drawer button. The left sidebar
+contains the Castellan
 brand, the two primary nav items with inline SVG icons, and the user identity,
 admin/member badge and Sign out at the bottom; the old top navigation/header
 was removed so content gets the vertical space. On desktop the sidebar is
@@ -749,9 +753,12 @@ What the UI supports (all management areas live under **Settings**, split into
 Sites & Devices, Dashboards (admin), Buckets (admin), Users & Groups, API
 Tokens and Account subtabs):
 
-- **Dashboards** — the main page shows visible dashboards only as a collapsible
-  tree; selecting one opens its full view in a sandboxed (opaque-origin) iframe
-  pointing at `GET /api/v1/dashboards/{id}/html` and Back returns to the tree.
+- **Dashboards** — the sidebar shows visible dashboards under the Dashboards
+  nav item; selecting one opens its edge-to-edge full view in a sandboxed
+  (opaque-origin) iframe pointing at `GET /api/v1/dashboards/{id}/html` with
+  no page heading, metadata, technical notice or frame border (on narrow
+  screens the app header hides and a small floating navigation button remains;
+  selecting Dashboards again returns to the placeholder).
   The server CSP sandbox allows only the nonce-protected trusted runtime and
   blocks network, form and frame access; the runtime renders server-filtered
   live values for bound entities (`data-castellan-entity` elements, optionally

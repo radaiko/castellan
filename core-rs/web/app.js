@@ -1419,6 +1419,18 @@
     }, DASHBOARD_LIVE_INTERVAL_MS);
   }
 
+  function updateDashboardNavActive() {
+    document.querySelectorAll(".dashboard-nav-item").forEach(function (button) {
+      const active = button.getAttribute("data-dashboard-id") === state.selectedDashboardId;
+      button.classList.toggle("is-active", active);
+      if (active) {
+        button.setAttribute("aria-current", "page");
+      } else {
+        button.removeAttribute("aria-current");
+      }
+    });
+  }
+
   function closeDashboardViewer() {
     stopDashboardLive();
     state.selectedDashboardId = null;
@@ -1429,23 +1441,14 @@
     const frame = byId("dashboard-frame");
     if (frame) {
       frame.removeAttribute("src");
+      frame.setAttribute("title", "Sandboxed dashboard content");
     }
-    const title = byId("viewer-title");
-    if (title) {
-      title.textContent = "Dashboard";
+    const placeholder = byId("dashboard-placeholder");
+    if (placeholder) {
+      placeholder.hidden = false;
     }
-    const meta = byId("viewer-meta");
-    if (meta) {
-      meta.textContent = "";
-    }
-    const browser = byId("dashboard-browser");
-    if (browser) {
-      browser.hidden = false;
-    }
-    const page = byId("page-dashboards");
-    if (page) {
-      page.classList.remove("is-viewing-dashboard");
-    }
+    document.body.classList.remove("is-dashboard-view");
+    updateDashboardNavActive();
   }
 
   function clearAppContent() {
@@ -1456,7 +1459,7 @@
     document.querySelectorAll(".is-busy").forEach(function (button) {
       endBusy(button);
     });
-    ["dashboard-tree", "dashboards-list", "dashboards-pager", "sites-list", "sites-pager",
+    ["dashboard-nav", "dashboards-list", "dashboards-pager", "sites-list", "sites-pager",
       "devices-list", "devices-pager", "buckets-list", "users-list", "users-pager",
       "groups-list", "groups-pager", "group-members-list", "tokens-list",
       "tokens-pager", "dashboard-groups", "add-member-user", "token-user"].forEach(function (id) {
@@ -1466,14 +1469,11 @@
     if (viewer) {
       viewer.hidden = true;
     }
-    const browser = byId("dashboard-browser");
-    if (browser) {
-      browser.hidden = false;
+    const placeholder = byId("dashboard-placeholder");
+    if (placeholder) {
+      placeholder.hidden = false;
     }
-    const dashboardsPage = byId("page-dashboards");
-    if (dashboardsPage) {
-      dashboardsPage.classList.remove("is-viewing-dashboard");
-    }
+    document.body.classList.remove("is-dashboard-view");
     const frame = byId("dashboard-frame");
     if (frame) {
       frame.removeAttribute("src");
@@ -1897,69 +1897,47 @@
     });
   }
 
-  function renderDashboardTree(items) {
-    const container = byId("dashboard-tree");
+  function renderDashboardNav(items) {
+    const container = byId("dashboard-nav");
     if (!container) {
       return;
     }
     clearNode(container);
     if (!items.length) {
-      container.appendChild(make("p", { class: "status" }, "No dashboards are visible to you."));
+      container.appendChild(make("p", { class: "dashboard-nav-empty" }, "No dashboards"));
     } else {
       const tree = make("ul", {
-        class: "dashboard-tree-list",
-        role: "tree",
+        class: "dashboard-nav-list",
         "aria-label": "Dashboards"
       });
-      const root = make("li", { class: "dashboard-tree-root", role: "treeitem", "aria-expanded": "true" });
-      const toggle = make("button", {
-        type: "button",
-        class: "dashboard-tree-toggle",
-        "aria-expanded": "true",
-        "aria-label": "Collapse dashboards"
-      });
-      toggle.appendChild(make("span", { class: "tree-caret", "aria-hidden": "true" }, "\u25be"));
-      toggle.appendChild(make("span", { class: "tree-label" }, "All dashboards"));
-      toggle.appendChild(make("span", { class: "tree-count" }, String(items.length)));
-      const group = make("ul", { class: "dashboard-tree-group", role: "group" });
       items.forEach(function (item) {
-        const leaf = make("li", { class: "dashboard-tree-leaf", role: "none" });
+        const leaf = make("li", { class: "dashboard-nav-leaf" });
         const button = make("button", {
           type: "button",
-          class: "dashboard-tree-item",
-          role: "treeitem",
+          class: "dashboard-nav-item",
           title: "Open " + (item.name || "untitled dashboard")
         });
-        button.appendChild(make("span", { class: "tree-label" }, item.name || "Untitled dashboard"));
+        button.setAttribute("data-dashboard-id", item.id);
+        button.appendChild(make("span", { class: "dashboard-nav-label" }, item.name || "Untitled dashboard"));
         button.addEventListener("click", function () {
           viewDashboard(item);
         });
         leaf.appendChild(button);
-        group.appendChild(leaf);
+        tree.appendChild(leaf);
       });
-      toggle.addEventListener("click", function () {
-        const expanded = toggle.getAttribute("aria-expanded") === "true";
-        toggle.setAttribute("aria-expanded", expanded ? "false" : "true");
-        root.setAttribute("aria-expanded", expanded ? "false" : "true");
-        toggle.setAttribute("aria-label", expanded ? "Expand dashboards" : "Collapse dashboards");
-        toggle.querySelector(".tree-caret").textContent = expanded ? "\u25b8" : "\u25be";
-        group.hidden = expanded;
-      });
-      root.appendChild(toggle);
-      root.appendChild(group);
-      tree.appendChild(root);
       container.appendChild(tree);
     }
-    finishList("dashboard-tree");
+    finishList("dashboard-nav");
+    updateDashboardNavActive();
   }
 
   async function loadDashboardTree() {
-    await runListLoad("dashboardTree", "dashboard-tree", 4, null, async function (isCurrent) {
+    await runListLoad("dashboardTree", "dashboard-nav", 3, null, async function (isCurrent) {
       const items = await fetchAll("/api/v1/dashboards", "dashboards");
       if (!isCurrent()) {
         return true;
       }
-      renderDashboardTree(items);
+      renderDashboardNav(items);
       return true;
     });
   }
@@ -2044,38 +2022,43 @@
   }
 
   function viewDashboard(item) {
+    const changedPage = state.activePage !== "dashboards";
+    if (changedPage) {
+      state.activePage = "dashboards";
+      clearTokenReveal();
+      clearAllFormErrors();
+      clearNotification();
+      updatePrimaryNav();
+    }
+    if (isMobileLayout() && state.drawerOpen) {
+      closeDrawer(false);
+    }
     state.selectedDashboardId = item.id;
     const viewer = byId("dashboard-viewer");
-    const browser = byId("dashboard-browser");
-    const page = byId("page-dashboards");
-    const title = byId("viewer-title");
-    const meta = byId("viewer-meta");
-    if (title) {
-      title.textContent = item.name || "Dashboard";
-    }
-    if (meta) {
-      const parts = [];
-      if (item.slug) {
-        parts.push("Slug: " + item.slug);
-      }
-      if (item.is_public === true) {
-        parts.push("Free-for-all (all active users)");
-      }
-      if (typeof item.revision === "number") {
-        parts.push("Revision " + item.revision);
-      }
-      meta.textContent = parts.join(" | ");
-    }
+    const placeholder = byId("dashboard-placeholder");
+    const frame = byId("dashboard-frame");
     if (viewer) {
-      if (browser) {
-        browser.hidden = true;
-      }
-      if (page) {
-        page.classList.add("is-viewing-dashboard");
+      if (placeholder) {
+        placeholder.hidden = true;
       }
       viewer.hidden = false;
+      if (frame) {
+        frame.setAttribute("title", (item.name || "Untitled dashboard") + " dashboard");
+      }
+      document.body.classList.add("is-dashboard-view");
+      updateDashboardNavActive();
       startDashboardLive();
-      viewer.scrollIntoView({ block: "start" });
+      const page = byId("page-dashboards");
+      if (page) {
+        try {
+          page.focus({ preventScroll: true });
+        } catch (err) {
+          page.focus();
+        }
+      }
+    }
+    if (changedPage) {
+      loadDashboardTree();
     }
   }
 
@@ -4551,6 +4534,7 @@
       page = "dashboards";
     }
     state.activePage = page;
+    closeDashboardViewer();
     if (isMobileLayout() && state.drawerOpen) {
       closeDrawer(true);
     }
@@ -4561,10 +4545,8 @@
     }
     updatePrimaryNav();
     if (page === "dashboards") {
-      closeDashboardViewer();
       loadDashboardTree();
     } else {
-      closeDashboardViewer();
       switchSettingsTab(sanitizeSettingsTab(state.settingsTab));
     }
     scheduleTabPill();
@@ -4575,6 +4557,7 @@
     const sidebar = byId("sidebar");
     const toggle = byId("sidebar-toggle");
     const menu = byId("menu-toggle");
+    const dashboardMenu = byId("dashboard-menu-btn");
     const backdrop = byId("sidebar-backdrop");
     if (!shell) {
       return;
@@ -4600,6 +4583,11 @@
         menu.setAttribute("aria-label", state.drawerOpen ? "Close navigation" : "Open navigation");
         menu.setAttribute("title", state.drawerOpen ? "Close navigation" : "Open navigation");
       }
+      if (dashboardMenu) {
+        dashboardMenu.setAttribute("aria-expanded", state.drawerOpen ? "true" : "false");
+        dashboardMenu.setAttribute("aria-label", state.drawerOpen ? "Close navigation" : "Open navigation");
+        dashboardMenu.setAttribute("title", state.drawerOpen ? "Close navigation" : "Open navigation");
+      }
     } else {
       state.drawerOpen = false;
       shell.classList.remove("is-drawer-open");
@@ -4613,6 +4601,9 @@
       }
       if (menu) {
         menu.setAttribute("aria-expanded", "false");
+      }
+      if (dashboardMenu) {
+        dashboardMenu.setAttribute("aria-expanded", "false");
       }
       if (toggle) {
         toggle.setAttribute("aria-expanded", state.sidebarCollapsed ? "false" : "true");
@@ -4660,7 +4651,9 @@
     state.drawerOpen = false;
     applySidebarState();
     if (restoreFocus) {
-      const menu = byId("menu-toggle");
+      const menu = document.body.classList.contains("is-dashboard-view")
+        ? byId("dashboard-menu-btn")
+        : byId("menu-toggle");
       if (menu && typeof menu.focus === "function") {
         try {
           menu.focus({ preventScroll: true });
@@ -4787,7 +4780,12 @@
     byId("logout-btn").addEventListener("click", onLogout);
     document.querySelectorAll(".side-nav-item").forEach(function (button) {
       button.addEventListener("click", function () {
-        switchPage(button.getAttribute("data-page"));
+        const page = button.getAttribute("data-page");
+        if (page === "dashboards" && state.sidebarCollapsed && !isMobileLayout()) {
+          state.sidebarCollapsed = false;
+          applySidebarState();
+        }
+        switchPage(page);
       });
     });
     document.querySelectorAll(".nav-tab").forEach(function (button) {
@@ -4836,6 +4834,10 @@
     if (menuToggle) {
       menuToggle.addEventListener("click", toggleDrawer);
     }
+    const dashboardMenuToggle = byId("dashboard-menu-btn");
+    if (dashboardMenuToggle) {
+      dashboardMenuToggle.addEventListener("click", toggleDrawer);
+    }
     const sidebarClose = byId("sidebar-close");
     if (sidebarClose) {
       sidebarClose.addEventListener("click", function () {
@@ -4864,7 +4866,6 @@
       }
     }
     window.addEventListener("resize", scheduleTabPill);
-    byId("close-viewer-btn").addEventListener("click", closeDashboardViewer);
     bindDisclosure("dashboard-toggle", "dashboard-form-body", {
       errorId: "dashboard-error",
       canClose: function () {

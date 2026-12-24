@@ -329,9 +329,9 @@ fn embedded_ui_has_no_inline_script_or_unsafe_rendering() {
     assert!(html.contains("minlength=\"3\""));
     assert!(html.contains("minlength=\"10\""));
     assert!(html.contains("type=\"url\""));
-    assert!(
-        html.contains("id=\"page-dashboards\" class=\"app-page\" aria-labelledby=\"dashboards-heading\" tabindex=\"0\"")
-    );
+    assert!(html.contains(
+        "id=\"page-dashboards\" class=\"app-page\" aria-label=\"Dashboard\" tabindex=\"0\""
+    ));
     assert!(
         html.contains("id=\"page-settings\" class=\"app-page\" aria-labelledby=\"settings-heading\" tabindex=\"0\" hidden")
     );
@@ -370,12 +370,18 @@ fn embedded_ui_has_no_inline_script_or_unsafe_rendering() {
     assert!(html.contains("id=\"tab-sites\""));
     assert!(html.contains("id=\"tab-dashboards\""));
     assert!(html.contains("id=\"section-dashboards\""));
-    assert!(html.contains("id=\"dashboard-tree\""));
-    assert!(html.contains("id=\"dashboard-browser\""));
-    assert!(js.contains("renderDashboardTree"));
+    assert!(html.contains("id=\"dashboard-nav\""));
+    assert!(html.contains("id=\"dashboard-placeholder\""));
+    assert!(html.contains("id=\"dashboard-menu-btn\""));
+    assert!(html.contains("class=\"side-nav-group\""));
+    assert!(js.contains("renderDashboardNav"));
     assert!(js.contains("loadDashboardTree"));
-    assert!(css.contains(".dashboard-tree"));
-    assert!(js.contains("is-viewing-dashboard"));
+    assert!(js.contains("updateDashboardNavActive"));
+    assert!(css.contains(".dashboard-nav"));
+    assert!(js.contains("is-dashboard-view"));
+    assert!(css.contains("body.is-dashboard-view"));
+    assert!(!html.contains("technical notice are removed"));
+    assert!(!html.contains("Opaque-origin sandboxed iframe"));
     assert!(html.contains("data-castellan-decimals=\"1\""));
     assert!(html.contains("id=\"tab-users\""));
     assert!(html.contains("id=\"tab-tokens\""));
