@@ -576,7 +576,7 @@ fn json_for_script(value: &Value) -> String {
 /// escapes `<`/`>`/`&` so HA data cannot terminate the script element.
 pub fn inject_runtime(fragment: &str, config: &Value, nonce: &str) -> String {
     format!(
-        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n</head>\n<body>\n{fragment}\n<script nonce=\"{nonce}\">window.__CASTELLAN_LIVE__ = {};</script>\n<script nonce=\"{nonce}\">\n{DASHBOARD_RUNTIME_JS}\n</script>\n</body>\n</html>\n",
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<style>html, body {{ margin: 0; padding: 0; }} html {{ min-height: 100%; }} body {{ min-height: 100vh; }}</style>\n</head>\n<body>\n{fragment}\n<script nonce=\"{nonce}\">window.__CASTELLAN_LIVE__ = {};</script>\n<script nonce=\"{nonce}\">\n{DASHBOARD_RUNTIME_JS}\n</script>\n</body>\n</html>\n",
         json_for_script(config)
     )
 }
@@ -970,6 +970,9 @@ mod tests {
         // Envelope structure is ours; the fragment cannot close the body early.
         assert!(out.find("window.__CASTELLAN_LIVE__").unwrap() < out.rfind("</body>").unwrap());
         assert!(out.starts_with("<!doctype html>"));
+        // Browser-default body margins must not show as a white gutter around
+        // full-bleed dashboards inside the sandboxed frame.
+        assert!(out.contains("html, body { margin: 0; padding: 0; }"));
     }
 
     #[test]

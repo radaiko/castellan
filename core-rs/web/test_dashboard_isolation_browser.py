@@ -456,6 +456,11 @@ def test_global_dashboard_ui_creates_free_for_all_with_disclosure_acknowledgemen
         viewport = page.viewport_size
         assert viewer_box is not None and viewport is not None
         assert abs(viewer_box["height"] - viewport["height"]) <= 2
+        frame = open_dashboard(page)
+        frame_margins = frame.evaluate(
+            "() => { const b = getComputedStyle(document.body); return [b.marginTop, b.marginRight, b.marginBottom, b.marginLeft, b.paddingLeft, b.paddingRight]; }"
+        )
+        assert frame_margins == ["0px", "0px", "0px", "0px", "0px", "0px"], frame_margins
         page.locator('[data-page="dashboards"]').click()
         page.locator("#dashboard-placeholder").wait_for(state="visible", timeout=10000)
         assert page.locator("#dashboard-viewer").is_hidden()
