@@ -91,8 +91,8 @@ def test_unstyled_dashboard_gets_padding_and_follows_dark_mode(stack: Stack):
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=True, args=["--no-sandbox"])
         for scheme, background, text in [
-            ("light", "rgb(244, 246, 248)", "rgb(23, 33, 43)"),
-            ("dark", "rgb(17, 22, 28)", "rgb(231, 237, 243)"),
+            ("light", "rgb(255, 255, 255)", "rgb(28, 28, 27)"),
+            ("dark", "rgb(19, 19, 19)", "rgb(232, 232, 230)"),
         ]:
             page = browser.new_page(color_scheme=scheme)
             login_page(page, stack.base_url, ADMIN_USER, ADMIN_PASSWORD)

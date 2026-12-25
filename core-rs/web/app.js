@@ -1781,6 +1781,11 @@
     }
   }
 
+  function shortDate(value) {
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleDateString(undefined, { dateStyle: "medium" });
+  }
+
   function renderPager(containerId, data, count, offsetKey, reload) {
     const container = byId(containerId);
     if (!container) {
@@ -1790,6 +1795,10 @@
     const total = data && typeof data.total === "number" ? data.total : 0;
     const limit = data && typeof data.limit === "number" ? data.limit : PAGE_SIZE;
     const offset = data && typeof data.offset === "number" ? data.offset : state.offsets[offsetKey];
+    // One page needs no pager.
+    if (offset <= 0 && total <= limit) {
+      return;
+    }
     const start = count === 0 ? 0 : offset + 1;
     const end = offset + count;
     const info = make("span", { class: "meta" }, count === 0 ? "0 of " + total : start + "-" + end + " of " + total);
@@ -1978,13 +1987,13 @@
           metaParts.push("Revision " + item.revision);
         }
         if (item.updated_at) {
-          metaParts.push("Updated: " + item.updated_at);
+          metaParts.push("Updated " + shortDate(item.updated_at));
         }
         if (metaParts.length) {
-          li.appendChild(make("p", { class: "meta" }, metaParts.join(" | ")));
+          li.appendChild(make("p", { class: "meta" }, metaParts.join(" \u00b7 ")));
         }
         const actions = make("div", { class: "actions" });
-        actions.appendChild(makeButton("View", "btn primary", function () {
+        actions.appendChild(makeButton("View", "btn", function () {
           viewDashboard(item);
         }));
         if (isAdmin()) {
@@ -2536,7 +2545,7 @@
             details.push("Error: " + site.error);
           }
           if (details.length) {
-            li.appendChild(make("p", { class: "meta" }, details.join(" | ")));
+            li.appendChild(make("p", { class: "meta" }, details.join(" \u00b7 ")));
           }
         }
         const actions = make("div", { class: "actions" });
@@ -2970,7 +2979,7 @@
           details.push("Bucket: " + device.bucket_name);
         }
         if (details.length) {
-          li.appendChild(make("p", { class: "meta" }, details.join(" | ")));
+          li.appendChild(make("p", { class: "meta" }, details.join(" \u00b7 ")));
         }
         const actions = make("div", { class: "actions" });
         if (isAdmin()) {
@@ -3195,14 +3204,14 @@
           : user.username;
         li.appendChild(make("h3", null, heading));
         const parts = [];
-        parts.push("Username: " + user.username);
+        parts.push("@" + user.username);
         parts.push(user.is_admin ? "Role: admin" : "Role: member");
         parts.push(user.is_active ? "Active" : "Inactive");
         if (user.created_at) {
-          parts.push("Created: " + user.created_at);
+          parts.push("Created " + shortDate(user.created_at));
         }
-        parts.push("Last login: " + (user.last_login_at || "never"));
-        li.appendChild(make("p", { class: "meta" }, parts.join(" | ")));
+        parts.push(user.last_login_at ? "Last login " + shortDate(user.last_login_at) : "Never signed in");
+        li.appendChild(make("p", { class: "meta" }, parts.join(" \u00b7 ")));
         const actions = make("div", { class: "actions" });
         const activeButton = makeButton(user.is_active ? "Deactivate" : "Activate", "btn", async function () {
           if (!beginBusy(activeButton, "Updating")) {
@@ -3370,9 +3379,9 @@
           parts.push(group.description);
         }
         parts.push("Members: " + (typeof group.member_count === "number" ? group.member_count : 0));
-        li.appendChild(make("p", { class: "meta" }, parts.join(" | ")));
+        li.appendChild(make("p", { class: "meta" }, parts.join(" \u00b7 ")));
         const actions = make("div", { class: "actions" });
-        actions.appendChild(makeButton("Manage members", "btn primary", function () {
+        actions.appendChild(makeButton("Manage members", "btn", function () {
           selectGroup(group);
         }));
         actions.appendChild(makeHoldButton("Hold to delete", "btn danger", function (button) {
@@ -3492,7 +3501,7 @@
         const parts = [];
         parts.push(member.is_admin ? "admin" : "member");
         parts.push(member.is_active ? "active" : "inactive");
-        li.appendChild(make("p", { class: "meta" }, parts.join(" | ")));
+        li.appendChild(make("p", { class: "meta" }, parts.join(" \u00b7 ")));
         const actions = make("div", { class: "actions" });
         actions.appendChild(makeHoldButton("Hold to remove", "btn danger", function (button) {
           return removeGroupMember(groupId, member, button);
@@ -3692,13 +3701,13 @@
         parts.push("Owner: " + usernameFor(users, token.user_id));
         parts.push("Scopes: " + (Array.isArray(token.scopes) ? token.scopes.join(", ") : ""));
         if (token.created_at) {
-          parts.push("Created: " + token.created_at);
+          parts.push("Created " + shortDate(token.created_at));
         }
-        parts.push("Last used: " + (token.last_used_at || "never"));
+        parts.push(token.last_used_at ? "Last used " + shortDate(token.last_used_at) : "Never used");
         if (token.revoked_at) {
           parts.push("Revoked: " + token.revoked_at);
         }
-        li.appendChild(make("p", { class: "meta" }, parts.join(" | ")));
+        li.appendChild(make("p", { class: "meta" }, parts.join(" \u00b7 ")));
         li.appendChild(make("p", { class: "meta" }, "Token ID: " + token.id));
         if (!token.revoked_at) {
           const actions = make("div", { class: "actions" });
@@ -4155,11 +4164,11 @@
       const li = make("li", { class: "card bucket-card bucket-depth-" + Math.min(Math.max(item.depth, 1), 8) });
       li.appendChild(make("h3", null, (bucket.name || "Unnamed bucket") + (bucket.is_system ? " (system)" : "")));
       const meta = ["Devices: " + (Number(bucket.device_count) || 0), "Child buckets: " + (Number(bucket.child_count) || 0)];
-      li.appendChild(make("p", { class: "meta" }, meta.join(" | ")));
+      li.appendChild(make("p", { class: "meta" }, meta.join(" \u00b7 ")));
 
       const roles = Array.isArray(bucket.roles) ? bucket.roles : [];
       const rolesBox = make("div", { class: "bucket-roles" });
-      rolesBox.appendChild(make("h4", null, "Direct roles (not inherited)"));
+      rolesBox.appendChild(make("h4", null, "Users"));
       if (!roles.length) {
         rolesBox.appendChild(make("p", { class: "muted" }, "No user has access to this bucket."));
       } else {
@@ -4239,7 +4248,7 @@
       }
 
       const groupRoles = Array.isArray(bucket.group_roles) ? bucket.group_roles : [];
-      rolesBox.appendChild(make("h4", null, "Group roles (not inherited)"));
+      rolesBox.appendChild(make("h4", null, "Groups"));
       if (!groupRoles.length) {
         rolesBox.appendChild(make("p", { class: "muted" }, "No group has access to this bucket."));
       } else {

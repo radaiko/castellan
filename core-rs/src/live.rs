@@ -614,7 +614,7 @@ fn json_for_script(value: &Value) -> String {
 const DASHBOARD_WIDGET_CSS: &str = include_str!("../web/dashboard-widgets.css");
 
 /// Defaults for dashboards without own styling; colors match the app theme.
-const UNSTYLED_DASHBOARD_CSS: &str = " :root { color-scheme: light dark; background: #f4f6f8; color: #17212b; } body { box-sizing: border-box; padding: 16px; font-family: system-ui, sans-serif; } @media (prefers-color-scheme: dark) { :root { background: #11161c; color: #e7edf3; } }";
+const UNSTYLED_DASHBOARD_CSS: &str = " :root { color-scheme: light dark; background: #ffffff; color: #1c1c1b; } body { box-sizing: border-box; padding: 16px; font-family: system-ui, sans-serif; } @media (prefers-color-scheme: dark) { :root { background: #131313; color: #e8e8e6; } }";
 
 /// Wrap an already-sanitized dashboard fragment in a fresh trusted document
 /// envelope that this module fully controls. The user fragment is never
