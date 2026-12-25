@@ -799,6 +799,11 @@ body.is-dashboard-view .dashboard-frame {
     display: block;
   }
 
+  /* Keep a strip for the menu button so it never covers dashboard content. */
+  body.is-dashboard-view #page-dashboards {
+    padding-top: calc(3.25rem + env(safe-area-inset-top, 0px));
+  }
+
   body.is-dashboard-view .app-shell.is-drawer-open .dashboard-menu-btn {
     display: none;
   }
@@ -1502,7 +1507,9 @@ button:focus-visible {
   }
 
   .settings-tabs {
-    position: static;
+    /* Not static: the absolute tab pill must stay inside this scroll strip. */
+    position: relative;
+    top: 0;
     flex-direction: row;
     flex-wrap: nowrap;
     overflow-x: auto;

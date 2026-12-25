@@ -568,6 +568,9 @@ fn json_for_script(value: &Value) -> String {
         .replace('\u{2029}', "\\u2029")
 }
 
+/// Defaults for dashboards without own styling; colors match the app theme.
+const UNSTYLED_DASHBOARD_CSS: &str = " :root { color-scheme: light dark; background: #f4f6f8; color: #17212b; } body { box-sizing: border-box; padding: 16px; font-family: system-ui, sans-serif; } @media (prefers-color-scheme: dark) { :root { background: #11161c; color: #e7edf3; } }";
+
 /// Wrap an already-sanitized dashboard fragment in a fresh trusted document
 /// envelope that this module fully controls. The user fragment is never
 /// searched for insertion points (no `rfind("</body")`): HTML structure comes
@@ -575,8 +578,16 @@ fn json_for_script(value: &Value) -> String {
 /// escapes any literal markup in user text. The live config JSON literal also
 /// escapes `<`/`>`/`&` so HA data cannot terminate the script element.
 pub fn inject_runtime(fragment: &str, config: &Value, nonce: &str) -> String {
+    // Dashboards that bring no styling get readable, theme-following defaults.
+    // Styled ones keep full control and stay edge-to-edge. The fragment comes
+    // from the sanitizer, which serializes tags and attributes canonically.
+    let default_style = if fragment.contains("<style") || fragment.contains(" style=\"") {
+        ""
+    } else {
+        UNSTYLED_DASHBOARD_CSS
+    };
     format!(
-        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<style>html, body {{ margin: 0; padding: 0; }} html {{ min-height: 100%; }} body {{ min-height: 100vh; }}</style>\n</head>\n<body>\n{fragment}\n<script nonce=\"{nonce}\">window.__CASTELLAN_LIVE__ = {};</script>\n<script nonce=\"{nonce}\">\n{DASHBOARD_RUNTIME_JS}\n</script>\n</body>\n</html>\n",
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<style>html, body {{ margin: 0; padding: 0; }} html {{ min-height: 100%; }} body {{ min-height: 100vh; }}{default_style}</style>\n</head>\n<body>\n{fragment}\n<script nonce=\"{nonce}\">window.__CASTELLAN_LIVE__ = {};</script>\n<script nonce=\"{nonce}\">\n{DASHBOARD_RUNTIME_JS}\n</script>\n</body>\n</html>\n",
         json_for_script(config)
     )
 }
@@ -973,6 +984,20 @@ mod tests {
         // Browser-default body margins must not show as a white gutter around
         // full-bleed dashboards inside the sandboxed frame.
         assert!(out.contains("html, body { margin: 0; padding: 0; }"));
+    }
+
+    #[test]
+    fn only_unstyled_dashboards_get_default_styling() {
+        let config = json!({"entities": {}});
+        let plain = inject_runtime("<h1>Hi</h1>", &config, "n");
+        assert!(plain.contains(UNSTYLED_DASHBOARD_CSS));
+        for styled in [
+            "<style>h1{color:red}</style><h1>Hi</h1>",
+            "<div style=\"color:red\">Hi</div>",
+        ] {
+            let out = inject_runtime(styled, &config, "n");
+            assert!(!out.contains(UNSTYLED_DASHBOARD_CSS), "{styled}");
+        }
     }
 
     #[test]

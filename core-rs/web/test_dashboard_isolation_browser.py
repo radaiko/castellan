@@ -460,7 +460,8 @@ def test_global_dashboard_ui_creates_free_for_all_with_disclosure_acknowledgemen
         frame_margins = frame.evaluate(
             "() => { const b = getComputedStyle(document.body); return [b.marginTop, b.marginRight, b.marginBottom, b.marginLeft, b.paddingLeft, b.paddingRight]; }"
         )
-        assert frame_margins == ["0px", "0px", "0px", "0px", "0px", "0px"], frame_margins
+        # Unstyled dashboard: no browser margin, only the default inner padding.
+        assert frame_margins == ["0px", "0px", "0px", "0px", "16px", "16px"], frame_margins
         page.locator('[data-page="dashboards"]').click()
         page.locator("#dashboard-placeholder").wait_for(state="visible", timeout=10000)
         assert page.locator("#dashboard-viewer").is_hidden()
@@ -477,7 +478,8 @@ def test_global_dashboard_ui_creates_free_for_all_with_disclosure_acknowledgemen
         assert not page.locator(".mobile-bar").is_visible()
         assert page.locator("#dashboard-menu-btn").is_visible()
         mobile_box = page.locator("#dashboard-viewer").bounding_box()
-        assert mobile_box is not None and abs(mobile_box["height"] - 844) <= 2
+        # The phone layout keeps a 52px strip for the navigation button.
+        assert mobile_box is not None and abs(mobile_box["height"] - (844 - 52)) <= 2
         assert page.evaluate("document.activeElement && document.activeElement.id") == "page-dashboards"
         page.locator("#dashboard-menu-btn").click()
         page.locator("#app-shell.is-drawer-open").wait_for(state="visible", timeout=10000)
