@@ -583,15 +583,15 @@ Published container images are built and pushed to GitHub Container Registry by
 `.github/workflows/release.yml` when a semantic-version tag (`vX.Y.Z`) is pushed
 on `main`. Each release publishes `linux/amd64` and `linux/arm64` images plus
 provenance/SBOM attestations, with image tags `X.Y.Z`, `X.Y`, `X` and (for stable git tags
-without `-`) `latest` under `ghcr.io/radaiko/castellan` (a git tag `v0.0.1`
-publishes image tag `0.0.1`). The release job
+without `-`) `latest` under `ghcr.io/radaiko/castellan` (a git tag `v0.0.10`
+publishes image tag `0.0.10`). The release job
 validates the tag is semver on `main`, builds a native image, runs the hardened
 container smoke test, then publishes. Example:
 
 ```bash
-git tag v0.0.1 && git push origin v0.0.1
-docker pull ghcr.io/radaiko/castellan:0.0.1
-CASTELLAN_IMAGE=ghcr.io/radaiko/castellan:0.0.1 docker compose up -d
+git tag v0.0.10 && git push origin v0.0.10
+docker pull ghcr.io/radaiko/castellan:0.0.10
+CASTELLAN_IMAGE=ghcr.io/radaiko/castellan:0.0.10 docker compose up -d
 ```
 
 Compose (Docker Compose v2.24+ or Podman Compose with the optional `env_file`
