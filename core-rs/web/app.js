@@ -50,6 +50,7 @@
     bucketGroups: [],
     dashboardLiveTimer: null,
     dashboardLiveInFlight: false,
+    dashboardLiveFailures: 0,
     dashboardLiveGeneration: 0,
     dashboardLiveSnapshot: "",
     dashboardChannel: "",
@@ -1332,6 +1333,7 @@
     state.dashboardChannel = channel;
     state.dashboardLiveSnapshot = "";
     state.dashboardLiveInFlight = false;
+    state.dashboardLiveFailures = 0;
     frame.setAttribute("src", "/api/v1/dashboards/" + encodeURIComponent(id) + "/html#castellan-channel=" + channel);
   }
 
@@ -1382,6 +1384,10 @@
       if (!data || typeof data !== "object" || !data.entities || typeof data.entities !== "object" || Array.isArray(data.entities)) {
         return;
       }
+      if (state.dashboardLiveFailures >= 2) {
+        postDashboardMessage({ type: "castellan:connection", ok: true });
+      }
+      state.dashboardLiveFailures = 0;
       var serialized;
       try {
         serialized = JSON.stringify(data.entities);
@@ -1403,7 +1409,13 @@
         return;
       }
       // Transient poll failures are retried on the next interval without
-      // toasting or resetting the iframe.
+      // toasting or resetting the iframe. Repeated ones mark values as old.
+      if (generation === state.dashboardLiveGeneration) {
+        state.dashboardLiveFailures += 1;
+        if (state.dashboardLiveFailures >= 2) {
+          postDashboardMessage({ type: "castellan:connection", ok: false });
+        }
+      }
     } finally {
       if (generation === state.dashboardLiveGeneration) {
         state.dashboardLiveInFlight = false;

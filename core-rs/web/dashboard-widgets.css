@@ -1,0 +1,15 @@
+/* Castellan dashboard widget defaults. Source-available, All Rights Reserved (see LICENSE).
+   :where() keeps specificity at zero so dashboard styles always win. */
+:where([data-castellan-widget]) { box-sizing: border-box; margin: 0 0 12px; padding: 12px; border: 1px solid color-mix(in srgb, currentColor 22%, transparent); border-radius: 10px; min-width: 0; overflow-wrap: anywhere; font-family: system-ui, sans-serif; }
+:where([data-castellan-widget="card"]) { display: grid; gap: 12px; align-content: start; grid-template-columns: repeat(auto-fit, minmax(min(140px, 100%), 1fr)); }
+:where([data-castellan-widget="card"] > *) { margin: 0; }
+:where(.castellan-title) { grid-column: 1 / -1; font-weight: 600; }
+:where(.castellan-label, .castellan-note) { display: block; font-size: 0.85em; }
+:where(.castellan-value) { display: block; font-size: 1.6em; font-weight: 600; }
+:where(.castellan-bar) { height: 8px; margin: 6px 0; border-radius: 4px; overflow: hidden; background: color-mix(in srgb, currentColor 15%, transparent); }
+:where(.castellan-fill) { display: block; height: 100%; width: 0; background: #2f7de1; }
+:where(.castellan-button) { display: block; min-height: 44px; min-width: 88px; margin: 6px 0; font: inherit; font-weight: 600; cursor: pointer; }
+:where(.castellan-button[aria-pressed="true"]) { border: 2px solid #2f7de1; border-radius: 6px; }
+:where([data-castellan-status]) { opacity: 0.6; }
+:where([data-castellan-status="unavailable"]) :where(.castellan-value) { font-size: 1em; }
+:where([data-castellan-alert]) { color: #b45309; color: light-dark(#b45309, #f5a524); border-color: #d97706; }

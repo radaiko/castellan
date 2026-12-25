@@ -568,6 +568,9 @@ fn json_for_script(value: &Value) -> String {
         .replace('\u{2029}', "\\u2029")
 }
 
+/// Widget, warning and freshness defaults; author styles override them.
+const DASHBOARD_WIDGET_CSS: &str = include_str!("../web/dashboard-widgets.css");
+
 /// Defaults for dashboards without own styling; colors match the app theme.
 const UNSTYLED_DASHBOARD_CSS: &str = " :root { color-scheme: light dark; background: #f4f6f8; color: #17212b; } body { box-sizing: border-box; padding: 16px; font-family: system-ui, sans-serif; } @media (prefers-color-scheme: dark) { :root { background: #11161c; color: #e7edf3; } }";
 
@@ -586,8 +589,13 @@ pub fn inject_runtime(fragment: &str, config: &Value, nonce: &str) -> String {
     } else {
         UNSTYLED_DASHBOARD_CSS
     };
+    let widget_style = if fragment.contains("data-castellan-") {
+        DASHBOARD_WIDGET_CSS
+    } else {
+        ""
+    };
     format!(
-        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<style>html, body {{ margin: 0; padding: 0; }} html {{ min-height: 100%; }} body {{ min-height: 100vh; }}{default_style}</style>\n</head>\n<body>\n{fragment}\n<script nonce=\"{nonce}\">window.__CASTELLAN_LIVE__ = {};</script>\n<script nonce=\"{nonce}\">\n{DASHBOARD_RUNTIME_JS}\n</script>\n</body>\n</html>\n",
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<style>html, body {{ margin: 0; padding: 0; }} html {{ min-height: 100%; }} body {{ min-height: 100vh; }}{default_style}{widget_style}</style>\n</head>\n<body>\n{fragment}\n<script nonce=\"{nonce}\">window.__CASTELLAN_LIVE__ = {};</script>\n<script nonce=\"{nonce}\">\n{DASHBOARD_RUNTIME_JS}\n</script>\n</body>\n</html>\n",
         json_for_script(config)
     )
 }

@@ -376,7 +376,7 @@ fn tools_definition() -> Value {
         },
         {
             "name": "create_dashboard",
-            "description": "Create a sandboxed HTML dashboard spanning all sites (requires write:dashboards and an admin token owner). Sharing with non-admin groups or all active users (is_public=true) requires acknowledge_data_disclosure=true from a trusted admin; dashboard HTML can contain copied privileged HA data and is NOT permission-filtered for viewers.",
+            "description": "Create a sandboxed HTML dashboard spanning all sites (requires write:dashboards and an admin token owner). Sharing with non-admin groups or all active users (is_public=true) requires acknowledge_data_disclosure=true from a trusted admin; dashboard HTML can contain copied privileged HA data and is NOT permission-filtered for viewers. Prefer widgets over custom CSS: <div data-castellan-widget=\"tile|toggle|gauge\" data-castellan-entity=\"domain.object\" data-castellan-label=\"Name\"></div>, grouped in <section data-castellan-widget=\"card\" data-castellan-label=\"Room\">. Gauges take data-castellan-min/max; warnings use data-castellan-warn-above, -warn-below or -warn-state.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

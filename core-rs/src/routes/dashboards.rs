@@ -147,6 +147,13 @@ pub fn sanitize_dashboard_html(html: &str) -> String {
         "data-castellan-field",
         "data-castellan-decimals",
         "data-castellan-message-for",
+        "data-castellan-widget",
+        "data-castellan-label",
+        "data-castellan-min",
+        "data-castellan-max",
+        "data-castellan-warn-above",
+        "data-castellan-warn-below",
+        "data-castellan-warn-state",
     ]
     .into_iter()
     .collect();
