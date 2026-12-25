@@ -1,0 +1,104 @@
+# Castellan dashboard guide
+
+This file is the reference for writing dashboards, by hand or through MCP
+(the `get_dashboard_guide` tool returns exactly this text).
+
+A dashboard is a plain HTML fragment. You describe behaviour with
+`data-castellan-*` attributes; Castellan's own runtime does the rest. Your own
+scripts, event handlers, external resources, links and `id`/`name` attributes
+are removed.
+
+## Authoring through MCP
+
+1. `list_sites`, then `list_entities` with a `site_id` (filter with `domain` or
+   `q`) to find entity IDs. Never guess an entity ID.
+2. Write the HTML using the elements below.
+3. `create_dashboard`, or `update_dashboard` with the current
+   `expected_revision`. Sharing with others needs
+   `acknowledge_data_disclosure=true` from a trusted admin: literal text in the
+   HTML is visible to everyone who can open the dashboard.
+
+## Entity references
+
+An entity is written `domain.object`, for example `sensor.kitchen_temp`. If
+several sites have the same ID, write `site_id:domain.object`. Each viewer only
+receives values their bucket roles allow. One dashboard may bind up to 64
+entities.
+
+## Widgets
+
+```html
+<section data-castellan-widget="card" data-castellan-label="Kitchen">
+  <div data-castellan-widget="tile" data-castellan-entity="sensor.kitchen_temp"
+       data-castellan-decimals="1" data-castellan-warn-above="26"></div>
+  <div data-castellan-widget="gauge" data-castellan-entity="sensor.humidity"
+       data-castellan-min="0" data-castellan-max="100"></div>
+  <div data-castellan-widget="toggle" data-castellan-entity="light.kitchen"
+       data-castellan-label="Ceiling"></div>
+</section>
+```
+
+| Widget | Shows |
+|---|---|
+| `tile` | Name, value and unit |
+| `gauge` | Value with a bar between `data-castellan-min` and `-max` (default 0 to 100) |
+| `toggle` | On/off button for `switch`, `light`, `fan` and `input_boolean` |
+| `card` | A titled group of widgets |
+
+`data-castellan-label` sets the name; without it the Home Assistant name is used.
+
+## Warnings and old values
+
+`data-castellan-warn-above`, `-warn-below` (numbers) and `-warn-state`
+(comma-separated states) highlight a widget or bound element. Values that are
+unavailable, offline or cut off from Castellan are dimmed automatically. Style
+`[data-castellan-alert]` and `[data-castellan-status]` to change the look.
+
+## Plain bindings
+
+```html
+<p>Outside: <span data-castellan-entity="sensor.outside"
+   data-castellan-decimals="1">-</span></p>
+<button data-castellan-entity="switch.pump" data-castellan-action="turn_off">Stop pump</button>
+<p data-castellan-message-for="switch.pump"></p>
+```
+
+`data-castellan-field` selects `state`, `friendly_name`, `last_updated` or
+`attributes.<key>`. Actions are `toggle`, `turn_on` and `turn_off`.
+
+## Dynamic layout
+
+### Show by value
+
+```html
+<div data-castellan-show-when="binary_sensor.window = on">Window open!</div>
+<div data-castellan-show-when="sensor.kitchen_temp > 26">Too warm.</div>
+```
+
+The form is `entity operator value`, with spaces. Operators: `=`, `!=`, `>`,
+`>=`, `<`, `<=` (the last four compare numbers). The element is hidden while the
+value is unavailable or not visible to the viewer. Hiding is layout only, never
+access control.
+
+### Show by click
+
+```html
+<button data-castellan-toggle-section="details">Details</button>
+<div data-castellan-section="details">Hidden until the button is used.</div>
+```
+
+Add `data-castellan-open` to a section to start it open.
+
+### Tabs
+
+```html
+<div data-castellan-tabs>
+  <section data-castellan-tab="Upstairs">...</section>
+  <section data-castellan-tab="Garden">...</section>
+</div>
+```
+
+### Collapsible cards
+
+Add `data-castellan-collapsible` to a card with a label. It starts closed; use
+`data-castellan-collapsible="open"` to start open.

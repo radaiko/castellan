@@ -251,29 +251,9 @@ but **static HTML in the dashboard is not filtered by device permissions**.
   the normal Settings page.
 - Enter a name, an optional slug, HTML and sharing settings. Free-for-all and
   selected-group sharing are mutually exclusive.
-- **Widgets (optional):** no CSS or layout work needed.
-
-  ```html
-  <section data-castellan-widget="card" data-castellan-label="Kitchen">
-    <div data-castellan-widget="tile" data-castellan-entity="sensor.kitchen_temp"
-         data-castellan-decimals="1" data-castellan-warn-above="26"></div>
-    <div data-castellan-widget="gauge" data-castellan-entity="sensor.humidity"
-         data-castellan-min="0" data-castellan-max="100"></div>
-    <div data-castellan-widget="toggle" data-castellan-entity="light.kitchen"
-         data-castellan-label="Ceiling"></div>
-    <div data-castellan-widget="tile" data-castellan-entity="binary_sensor.window"
-         data-castellan-warn-state="on"></div>
-  </section>
-  ```
-
-  Widgets follow the same permissions as other bindings. A toggle only controls
-  switches, lights, fans and input booleans. Warnings also work on plain bound
-  elements: `data-castellan-warn-above`, `-warn-below` (numbers) and
-  `-warn-state` (comma-separated states).
-- **Old values are marked:** a binding is dimmed when its value is unavailable,
-  the Home Assistant site cannot be read (offline), or the app cannot reach
-  Castellan. Widgets also say which. Style `[data-castellan-status]` and
-  `[data-castellan-alert]` to change the look.
+- **Widgets, warnings and dynamic layouts:** see the
+  [dashboard guide](../core-rs/docs/dashboard-guide.md). AI assistants get the
+  same text from the MCP tool `get_dashboard_guide`.
 - **Live bindings (optional):** add `data-castellan-entity="domain.object_id"`
   to an element to display that entity's state. To disambiguate the same entity
   id across sites, use `data-castellan-entity="site_id:domain.object_id"` (use

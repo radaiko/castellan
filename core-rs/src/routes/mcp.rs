@@ -175,6 +175,8 @@ fn optional_group_ids(args: &Value) -> Result<Option<Vec<String>>, String> {
     }
 }
 
+const DASHBOARD_GUIDE: &str = include_str!("../../docs/dashboard-guide.md");
+
 fn tools_definition() -> Value {
     json!([
         {
@@ -375,8 +377,13 @@ fn tools_definition() -> Value {
             }
         },
         {
+            "name": "get_dashboard_guide",
+            "description": "Read the dashboard authoring guide: widgets, warnings, conditional and clickable content. Call this before writing dashboard HTML.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        },
+        {
             "name": "create_dashboard",
-            "description": "Create a sandboxed HTML dashboard spanning all sites (requires write:dashboards and an admin token owner). Sharing with non-admin groups or all active users (is_public=true) requires acknowledge_data_disclosure=true from a trusted admin; dashboard HTML can contain copied privileged HA data and is NOT permission-filtered for viewers. Prefer widgets over custom CSS: <div data-castellan-widget=\"tile|toggle|gauge\" data-castellan-entity=\"domain.object\" data-castellan-label=\"Name\"></div>, grouped in <section data-castellan-widget=\"card\" data-castellan-label=\"Room\">. Gauges take data-castellan-min/max; warnings use data-castellan-warn-above, -warn-below or -warn-state.",
+            "description": "Create a sandboxed HTML dashboard spanning all sites (requires write:dashboards and an admin token owner). Sharing with non-admin groups or all active users (is_public=true) requires acknowledge_data_disclosure=true from a trusted admin; dashboard HTML can contain copied privileged HA data and is NOT permission-filtered for viewers. Call get_dashboard_guide first for widgets and dynamic behaviour.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -584,6 +591,10 @@ async fn call_tool(
                 "offset": offset,
                 "groups": groups,
             })))
+        }
+        "get_dashboard_guide" => {
+            // Static documentation: any valid token may read it.
+            Ok(tool_success(json!({ "markdown": DASHBOARD_GUIDE })))
         }
         "list_dashboards" => {
             require_scope(auth, SCOPE_READ_INVENTORY)?;
@@ -839,7 +850,7 @@ fn map_dashboard_write_error(err: AppError) -> CallFailure {
     }
 }
 
-const TOOL_NAMES: [&str; 16] = [
+const TOOL_NAMES: [&str; 17] = [
     "list_sites",
     "list_devices",
     "list_entities",
@@ -854,6 +865,7 @@ const TOOL_NAMES: [&str; 16] = [
     "set_bucket_group_role",
     "remove_bucket_group_role",
     "list_dashboards",
+    "get_dashboard_guide",
     "create_dashboard",
     "update_dashboard",
 ];

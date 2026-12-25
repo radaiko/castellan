@@ -10,6 +10,11 @@
 :where(.castellan-fill) { display: block; height: 100%; width: 0; background: #2f7de1; }
 :where(.castellan-button) { display: block; min-height: 44px; min-width: 88px; margin: 6px 0; font: inherit; font-weight: 600; cursor: pointer; }
 :where(.castellan-button[aria-pressed="true"]) { border: 2px solid #2f7de1; border-radius: 6px; }
+[hidden] { display: none !important; }
+:where(.castellan-tabs) { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 12px; }
+:where(.castellan-tab, button.castellan-title, [data-castellan-toggle-section]) { min-height: 44px; padding: 0 14px; font: inherit; color: inherit; background: transparent; border: 1px solid color-mix(in srgb, currentColor 30%, transparent); border-radius: 8px; cursor: pointer; }
+:where(.castellan-tab[aria-selected="true"]) { border: 2px solid #2f7de1; font-weight: 600; }
+:where(button.castellan-title) { text-align: left; }
 :where([data-castellan-status]) { opacity: 0.6; }
 :where([data-castellan-status="unavailable"]) :where(.castellan-value) { font-size: 1em; }
 :where([data-castellan-alert]) { color: #b45309; color: light-dark(#b45309, #f5a524); border-color: #d97706; }
