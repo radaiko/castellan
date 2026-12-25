@@ -522,6 +522,7 @@ pub struct DashboardActionRequest {
     pub entity_id: String,
     pub action: String,
     pub site_id: Option<String>,
+    pub value: Option<f64>,
 }
 
 pub async fn dashboard_action(
@@ -541,6 +542,7 @@ pub async fn dashboard_action(
         &current,
         &req.entity_id,
         &req.action,
+        req.value,
     )
     .await?;
     Ok(Json(result))

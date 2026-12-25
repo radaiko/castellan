@@ -45,6 +45,7 @@ entities.
 | `toggle` | On/off button for `switch`, `light`, `fan` and `input_boolean` |
 | `history` | A 24 h or 7 d chart |
 | `list` | All entities matching a filter |
+| `slider` | Brightness of a `light`, or target temperature of a `climate` entity |
 | `card` | A titled group of widgets |
 
 `data-castellan-label` sets the name; without it the Home Assistant name is used.
@@ -61,6 +62,19 @@ other states as a timeline. Ranges are `24h` (default) and `7d`; Home Assistant
 keeps about 10 days unless configured otherwise. Tiles and gauges also have a
 History button and open it on tap; add `data-castellan-history="off"` to turn
 that off. Viewers only get history for entities they may see.
+
+## Sliders
+
+```html
+<div data-castellan-widget="slider" data-castellan-entity="light.kitchen"></div>
+<div data-castellan-widget="slider" data-castellan-entity="climate.living_room"></div>
+```
+
+Sliders need the `interacter` role and send the value when released. Limits are
+enforced by the server: brightness 1 to 100 %; temperature in steps of 0.5
+within 5 to 30 °C (41 to 86 °F), narrowed by the thermostat's own range.
+Thermostats with separate low and high targets are read-only. Use a `toggle`
+to switch a light off.
 
 ## Self-filling lists
 
@@ -95,7 +109,7 @@ unavailable, offline or cut off from Castellan are dimmed automatically. Style
 ```
 
 `data-castellan-field` selects `state`, `friendly_name`, `last_updated` or
-`attributes.<key>`. Actions are `toggle`, `turn_on` and `turn_off`.
+`attributes.<key>`. Button actions are `toggle`, `turn_on` and `turn_off`.
 
 ## Dynamic layout
 

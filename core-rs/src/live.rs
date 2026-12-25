@@ -63,6 +63,11 @@ pub fn valid_entity_id(raw: &str) -> bool {
 }
 
 pub fn allowed_service(domain: &str, action: &str) -> Option<&'static str> {
+    match (domain, action) {
+        ("light", "set_brightness") => return Some("turn_on"),
+        ("climate", "set_temperature") => return Some("set_temperature"),
+        _ => {}
+    }
     let supported = matches!(domain, "switch" | "light" | "fan" | "input_boolean");
     if !supported {
         return None;
@@ -780,6 +785,7 @@ async fn authorize_action(
 /// closed if that site was deleted; new global dashboards keep global
 /// resolution. Exact live authorization and read-back are still enforced by
 /// [`perform_action`].
+#[allow(clippy::too_many_arguments)]
 pub async fn perform_dashboard_action<A: ActionPrincipal + ?Sized>(
     state: &AppState,
     dashboard_html: &str,
@@ -788,6 +794,7 @@ pub async fn perform_dashboard_action<A: ActionPrincipal + ?Sized>(
     actor: &A,
     entity_id: &str,
     action: &str,
+    value: Option<f64>,
 ) -> Result<Value, AppError> {
     if !valid_entity_id(entity_id) {
         return Err(AppError::Unprocessable("invalid entity_id".to_string()));
@@ -798,8 +805,7 @@ pub async fn perform_dashboard_action<A: ActionPrincipal + ?Sized>(
         .unwrap_or("");
     if allowed_service(parsed_domain, action).is_none() {
         return Err(AppError::Unprocessable(
-            "action must be toggle, turn_on or turn_off for switch, light, fan or input_boolean entities"
-                .to_string(),
+            "action not allowed for this entity".to_string(),
         ));
     }
     let requested_site = match site_id {
@@ -897,11 +903,88 @@ pub async fn perform_dashboard_action<A: ActionPrincipal + ?Sized>(
             }
         }
     };
-    let mut result = perform_action(state, &resolved_site, actor, entity_id, action).await?;
+    let mut result =
+        perform_value_action(state, &resolved_site, actor, entity_id, action, value).await?;
     if let Some(object) = result.as_object_mut() {
         object.insert("site_id".to_string(), json!(resolved_site));
     }
     Ok(result)
+}
+
+/// Extra service fields for slider actions; other actions take no value.
+fn service_data(
+    action: &str,
+    value: Option<f64>,
+) -> Result<Option<(&'static str, Value)>, AppError> {
+    let invalid = |message: &str| Err(AppError::Unprocessable(message.to_string()));
+    match (action, value) {
+        ("set_brightness", Some(v)) if v.fract() == 0.0 && (1.0..=100.0).contains(&v) => {
+            Ok(Some(("brightness_pct", json!(v as u8))))
+        }
+        ("set_brightness", _) => invalid("brightness must be a whole number from 1 to 100"),
+        ("set_temperature", Some(v)) if v.is_finite() && (v * 2.0).fract() == 0.0 => {
+            Ok(Some(("temperature", json!(v))))
+        }
+        ("set_temperature", _) => invalid("temperature must be a multiple of 0.5"),
+        (_, None) => Ok(None),
+        _ => invalid("this action takes no value"),
+    }
+}
+
+/// Fixed comfort limits (5 to 30 °C, 41 to 86 °F), narrowed by the device's
+/// own range. Unknown units or thermostats without a single target fail closed.
+async fn check_temperature(
+    state: &AppState,
+    url: &str,
+    token: &str,
+    entity_id: &str,
+    requested: f64,
+) -> Result<(), AppError> {
+    let unavailable = |_| AppError::Internal("could not read thermostat limits".to_string());
+    let unit = connector::fetch_temperature_unit(&state.http, url, token)
+        .await
+        .map_err(unavailable)?;
+    let (mut low, mut high) = match unit.as_str() {
+        "°C" => (5.0, 30.0),
+        "°F" => (41.0, 86.0),
+        _ => {
+            return Err(AppError::Unprocessable(
+                "unsupported temperature unit".to_string(),
+            ))
+        }
+    };
+    let current = connector::fetch_state(&state.http, url, token, entity_id)
+        .await
+        .map_err(unavailable)?;
+    let number = |key: &str| {
+        current
+            .pointer(&format!("/attributes/{key}"))
+            .and_then(Value::as_f64)
+    };
+    if number("temperature").is_none() {
+        return Err(AppError::Unprocessable(
+            "this thermostat has no single target temperature".to_string(),
+        ));
+    }
+    low = f64::max(low, number("min_temp").unwrap_or(low));
+    high = f64::min(high, number("max_temp").unwrap_or(high));
+    if requested < low || requested > high {
+        return Err(AppError::Unprocessable(format!(
+            "temperature must be between {low} and {high}"
+        )));
+    }
+    Ok(())
+}
+
+/// [`perform_value_action`] for the on/off actions, which carry no value.
+pub async fn perform_action<A: ActionPrincipal + ?Sized>(
+    state: &AppState,
+    site_id: &str,
+    actor: &A,
+    entity_id: &str,
+    action: &str,
+) -> Result<Value, AppError> {
+    perform_value_action(state, site_id, actor, entity_id, action, None).await
 }
 
 /// Execute one allowlisted action after fresh authorization at the outbound
@@ -912,12 +995,13 @@ pub async fn perform_dashboard_action<A: ActionPrincipal + ?Sized>(
 /// time. It cannot prove the call caused a transition (the state may still be
 /// the pre-action value, or another actor may have changed it). `read_back`
 /// records only that the observed state/attributes came from a successful GET.
-pub async fn perform_action<A: ActionPrincipal + ?Sized>(
+pub async fn perform_value_action<A: ActionPrincipal + ?Sized>(
     state: &AppState,
     site_id: &str,
     actor: &A,
     entity_id: &str,
     action: &str,
+    value: Option<f64>,
 ) -> Result<Value, AppError> {
     if !valid_entity_id(entity_id) {
         return Err(AppError::Unprocessable("invalid entity_id".to_string()));
@@ -928,10 +1012,10 @@ pub async fn perform_action<A: ActionPrincipal + ?Sized>(
         .unwrap_or("");
     let Some(service) = allowed_service(parsed_domain, action) else {
         return Err(AppError::Unprocessable(
-            "action must be toggle, turn_on or turn_off for switch, light, fan or input_boolean entities"
-                .to_string(),
+            "action not allowed for this entity".to_string(),
         ));
     };
+    let data = service_data(action, value)?;
     // Load connection details first so the authorization re-read below is the
     // last database step before the external write. Any failure is still
     // gated by authorization before being returned, so its availability does
@@ -952,6 +1036,17 @@ pub async fn perform_action<A: ActionPrincipal + ?Sized>(
         ));
     };
     let _action_slot = state.try_action_slot()?;
+    if action == "set_temperature" {
+        let requested = value.unwrap_or(f64::NAN);
+        check_temperature(state, &url, token.as_str(), entity_id, requested).await?;
+        // Those reads took time: authorize again right before the write.
+        let access = authorize_action(state, actor, site_id, entity_id).await?;
+        if access.level != AccessLevel::Control || !access.has_present_device {
+            return Err(AppError::Forbidden(
+                "interacter role on this device's bucket is required to control it".to_string(),
+            ));
+        }
+    }
     connector::call_service(
         &state.http,
         &url,
@@ -959,6 +1054,7 @@ pub async fn perform_action<A: ActionPrincipal + ?Sized>(
         parsed_domain,
         service,
         entity_id,
+        data,
     )
     .await
     .map_err(|_| AppError::Internal("Home Assistant service call failed".to_string()))?;

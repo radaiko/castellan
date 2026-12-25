@@ -596,6 +596,21 @@ pub async fn fetch_states(
     serde_json::from_slice(&body).map_err(|_| "invalid states JSON".to_string())
 }
 
+/// The instance's temperature unit (GET only).
+pub async fn fetch_temperature_unit(
+    client: &Client,
+    base_url: &str,
+    token: &str,
+) -> Result<String, String> {
+    let base = normalize_base_url(base_url)?;
+    let config = get_json(client, &base, "api/config", token).await?;
+    config
+        .pointer("/unit_system/temperature")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| "Home Assistant reported no temperature unit".to_string())
+}
+
 /// Call one allowlisted Home Assistant service for a single entity. The caller
 /// must validate domain/service/entity and authorization first. Redirects are
 /// disabled and the bearer token is never included in errors.
@@ -606,6 +621,7 @@ pub async fn call_service(
     domain: &str,
     service: &str,
     entity_id: &str,
+    data: Option<(&str, Value)>,
 ) -> Result<(), String> {
     let base = normalize_base_url(base_url)?;
     let url = base
@@ -614,7 +630,13 @@ pub async fn call_service(
     let response = client
         .post(url)
         .bearer_auth(token)
-        .json(&json!({ "entity_id": entity_id }))
+        .json(&{
+            let mut body = json!({ "entity_id": entity_id });
+            if let Some((key, value)) = data {
+                body[key] = value;
+            }
+            body
+        })
         .send()
         .await
         .map_err(|err| {
