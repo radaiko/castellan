@@ -154,6 +154,13 @@ pub fn sanitize_dashboard_html(html: &str) -> String {
         "data-castellan-warn-above",
         "data-castellan-warn-below",
         "data-castellan-warn-state",
+        "data-castellan-show-when",
+        "data-castellan-toggle-section",
+        "data-castellan-section",
+        "data-castellan-open",
+        "data-castellan-tabs",
+        "data-castellan-tab",
+        "data-castellan-collapsible",
     ]
     .into_iter()
     .collect();
@@ -511,6 +518,31 @@ pub async fn dashboard_action(
 #[cfg(test)]
 mod tests {
     use super::sanitize_dashboard_html;
+
+    #[test]
+    fn every_attribute_in_the_dashboard_guide_survives_sanitizing() {
+        let guide = include_str!("../../docs/dashboard-guide.md");
+        let mut checked = 0;
+        for tail in guide.split("data-castellan-").skip(1) {
+            let suffix: String = tail
+                .chars()
+                .take_while(|c| c.is_ascii_lowercase() || *c == '-')
+                .collect();
+            let suffix = suffix.trim_end_matches('-');
+            // `alert` and `status` are set by the runtime for styling only.
+            if suffix.is_empty() || suffix == "alert" || suffix == "status" {
+                continue;
+            }
+            let name = format!("data-castellan-{suffix}");
+            let out = sanitize_dashboard_html(&format!("<div {name}=\"x\">y</div>"));
+            assert!(
+                out.contains(&name),
+                "guide mentions stripped attribute {name}"
+            );
+            checked += 1;
+        }
+        assert!(checked > 10);
+    }
 
     #[test]
     fn removes_meta_refresh_bypass_and_keeps_safe_meta() {

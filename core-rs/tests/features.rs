@@ -4217,7 +4217,12 @@ async fn mcp_initialize_lifecycle_and_jsonrpc_response_messages() {
     let (status, _, bytes) = call_bearer(&w.h.app, Some(&token), &tools_list.to_string()).await;
     assert_eq!(status, StatusCode::OK);
     let list: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 16);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 17);
+
+    let guide = json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "get_dashboard_guide", "arguments": {}}});
+    let (_, _, bytes) = call_bearer(&w.h.app, Some(&token), &guide.to_string()).await;
+    let body = String::from_utf8_lossy(&bytes);
+    assert!(body.contains("data-castellan-show-when"), "{body}");
 
     // Valid JSON-RPC response messages (replies to server requests) are
     // accepted with 202 and no body, alone or in a batch.

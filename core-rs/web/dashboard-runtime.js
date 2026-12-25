@@ -189,6 +189,147 @@
     return part;
   }
 
+  var CONDITION_RE = /^\s*((?:[A-Za-z0-9_-]{1,80}:)?[a-z_][a-z0-9_]*\.[a-z0-9_]+)\s+(=|!=|>=|<=|>|<)\s+(.{1,100}?)\s*$/;
+
+  // Unknown, unavailable or invisible entities and malformed conditions hide.
+  function conditionMet(raw) {
+    var match = CONDITION_RE.exec(String(raw));
+    var info = match ? entities[match[1]] : null;
+    if (!match || statusOf(info) === "unavailable") {
+      return false;
+    }
+    var op = match[2];
+    var actual = formatValue(info.state);
+    if (op === "=" || op === "!=") {
+      return (actual === match[3]) === (op === "=");
+    }
+    var left = numericValue(actual);
+    var right = numericValue(match[3]);
+    if (left === null || right === null) {
+      return false;
+    }
+    return op === ">" ? left > right : op === "<" ? left < right : op === ">=" ? left >= right : left <= right;
+  }
+
+  // An element is visible only if neither its condition, its section nor its
+  // tab hides it.
+  function setHidden(node, reason, hide) {
+    var reasons = node.castellanHidden || (node.castellanHidden = {});
+    reasons[reason] = hide;
+    if (reasons.when || reasons.section || reasons.tab || reasons.card) {
+      node.setAttribute("hidden", "");
+    } else {
+      node.removeAttribute("hidden");
+    }
+  }
+
+  function each(selector, fn) {
+    var nodes = document.querySelectorAll(selector);
+    for (var i = 0; i < nodes.length; i += 1) {
+      fn(nodes[i], i);
+    }
+  }
+
+  function applyConditions() {
+    each("[data-castellan-show-when]", function (node) {
+      setHidden(node, "when", !conditionMet(node.getAttribute("data-castellan-show-when")));
+    });
+  }
+
+  function makeButton(className, text) {
+    var button = document.createElement("button");
+    button.setAttribute("type", "button");
+    button.className = className;
+    button.textContent = text;
+    return button;
+  }
+
+  function setExpanded(name, open) {
+    each("[data-castellan-section]", function (node) {
+      if (node.getAttribute("data-castellan-section") === name) {
+        setHidden(node, "section", !open);
+      }
+    });
+    each("[data-castellan-toggle-section]", function (node) {
+      if (node.getAttribute("data-castellan-toggle-section") === name) {
+        node.setAttribute("aria-expanded", open ? "true" : "false");
+      }
+    });
+  }
+
+  function buildSections() {
+    var open = Object.create(null);
+    each("[data-castellan-section]", function (node) {
+      var name = node.getAttribute("data-castellan-section");
+      open[name] = open[name] || node.hasAttribute("data-castellan-open");
+    });
+    Object.keys(open).forEach(function (name) {
+      setExpanded(name, open[name]);
+    });
+    each("[data-castellan-toggle-section]", function (node) {
+      var name = node.getAttribute("data-castellan-toggle-section");
+      node.addEventListener("click", function (event) {
+        event.preventDefault();
+        setExpanded(name, node.getAttribute("aria-expanded") !== "true");
+      });
+    });
+  }
+
+  function buildTabs() {
+    each("[data-castellan-tabs]", function (container) {
+      var panels = Array.prototype.filter.call(container.children, function (child) {
+        return child.hasAttribute("data-castellan-tab");
+      });
+      if (!panels.length) {
+        return;
+      }
+      var bar = document.createElement("div");
+      bar.className = "castellan-tabs";
+      bar.setAttribute("role", "tablist");
+      var buttons = panels.map(function (panel, index) {
+        var button = makeButton("castellan-tab", panel.getAttribute("data-castellan-tab"));
+        button.setAttribute("role", "tab");
+        panel.setAttribute("role", "tabpanel");
+        button.addEventListener("click", function () {
+          select(index);
+        });
+        bar.appendChild(button);
+        return button;
+      });
+      function select(active) {
+        panels.forEach(function (panel, index) {
+          setHidden(panel, "tab", index !== active);
+          buttons[index].setAttribute("aria-selected", index === active ? "true" : "false");
+        });
+      }
+      container.insertBefore(bar, container.firstChild);
+      select(0);
+    });
+  }
+
+  function buildCard(node, label) {
+    var collapsible = node.getAttribute("data-castellan-collapsible");
+    var title = collapsible === null ? document.createElement("div") : makeButton("", "");
+    title.className = "castellan-title";
+    title.textContent = label;
+    node.insertBefore(title, node.firstChild);
+    if (collapsible === null) {
+      return;
+    }
+    function set(open) {
+      title.setAttribute("aria-expanded", open ? "true" : "false");
+      Array.prototype.forEach.call(node.children, function (child) {
+        if (child !== title) {
+          setHidden(child, "card", !open);
+        }
+      });
+    }
+    title.addEventListener("click", function () {
+      set(title.getAttribute("aria-expanded") !== "true");
+    });
+    set(collapsible === "open");
+  }
+
   // Widgets are built only from text and fixed elements; author strings never
   // become markup.
   function buildWidgets() {
@@ -199,10 +340,7 @@
       var label = node.getAttribute("data-castellan-label");
       if (kind === "card") {
         if (label) {
-          var title = document.createElement("div");
-          title.className = "castellan-title";
-          title.textContent = label;
-          node.insertBefore(title, node.firstChild);
+          buildCard(node, label);
         }
         continue;
       }
@@ -272,6 +410,7 @@
   }
 
   function apply() {
+    applyConditions();
     var nodes = document.querySelectorAll("[data-castellan-entity]");
     for (var i = 0; i < nodes.length; i += 1) {
       var node = nodes[i];
@@ -480,6 +619,8 @@
 
   function start() {
     buildWidgets();
+    buildSections();
+    buildTabs();
     apply();
   }
 

@@ -109,14 +109,38 @@ fn parse_binding(raw: &str) -> Option<(Option<&str>, &str)> {
 /// grammar (optionally prefixed with `site_id:`) are bound, deduplicated and
 /// capped.
 pub fn extract_entity_ids(html: &str) -> Vec<String> {
-    const NEEDLE: &str = "data-castellan-entity";
+    let mut ids = attribute_values(html, "data-castellan-entity");
+    ids.retain(|value| parse_binding(value).is_some());
+    ids.truncate(MAX_LIVE_BINDINGS);
+    ids
+}
+
+/// Everything whose live value the dashboard needs: bound entities plus the
+/// entities named only in `data-castellan-show-when` conditions. Actions are
+/// still restricted to [`extract_entity_ids`].
+pub fn extract_live_ids(html: &str) -> Vec<String> {
+    let mut ids = extract_entity_ids(html);
+    for condition in attribute_values(html, "data-castellan-show-when") {
+        let Some(entity) = condition.split_whitespace().next() else {
+            continue;
+        };
+        if parse_binding(entity).is_some() && !ids.iter().any(|id| id == entity) {
+            ids.push(entity.to_string());
+        }
+    }
+    ids.truncate(MAX_LIVE_BINDINGS);
+    ids
+}
+
+/// Deduplicated quoted values of one attribute in sanitized markup.
+fn attribute_values(html: &str, needle: &str) -> Vec<String> {
     let bytes = html.as_bytes();
     let mut ids = Vec::new();
     let mut seen = HashSet::new();
     let mut pos = 0usize;
-    while let Some(found) = html[pos..].find(NEEDLE) {
+    while let Some(found) = html[pos..].find(needle) {
         let at = pos + found;
-        pos = at + NEEDLE.len();
+        pos = at + needle.len();
         let before_ok =
             at == 0 || matches!(bytes[at - 1], b' ' | b'\t' | b'\n' | b'\r' | b'<' | b'/');
         let after = &html[pos..];
@@ -134,12 +158,9 @@ pub fn extract_entity_ids(html: &str) -> Vec<String> {
         let Some(end) = rest.find(quote) else {
             continue;
         };
-        let candidate = &rest[..end];
-        if parse_binding(candidate).is_some() && seen.insert(candidate.to_string()) {
-            ids.push(candidate.to_string());
-            if ids.len() >= MAX_LIVE_BINDINGS {
-                break;
-            }
+        let value = &rest[..end];
+        if value.len() <= 600 && seen.insert(value.to_string()) {
+            ids.push(value.to_string());
         }
     }
     ids
@@ -435,7 +456,7 @@ pub(crate) async fn live_config_sanitized(
     user: &UserView,
     html: &str,
 ) -> Result<Value, AppError> {
-    let ids = extract_entity_ids(html);
+    let ids = extract_live_ids(html);
     if ids.is_empty() {
         return Ok(json!({ "entities": {} }));
     }
@@ -509,7 +530,7 @@ pub(crate) async fn live_config_global_sanitized(
     html: &str,
     scope: &DashboardScope,
 ) -> Result<Value, AppError> {
-    let bindings = extract_entity_ids(html);
+    let bindings = extract_live_ids(html);
     if bindings.is_empty() {
         return Ok(json!({ "entities": {} }));
     }
