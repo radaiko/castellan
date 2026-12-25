@@ -297,6 +297,9 @@ but **static HTML in the dashboard is not filtered by device permissions**.
   the network. There is no outer title, metadata, technical notice or border
   around the dashboard; use the sidebar (or the small floating navigation menu
   button on narrow screens) to switch dashboards.
+- A dashboard without any `<style>` or `style=` gets inner padding and follows
+  the light/dark theme. Once it brings its own styling it is edge-to-edge and
+  has to set its own spacing and colors.
 - **Edit** and **Delete** live in **Settings → Dashboards**. **Edit** sends only
   changed fields and includes the loaded revision. If someone else changed the
   dashboard first, Castellan shows a conflict and offers **Reload latest** so
