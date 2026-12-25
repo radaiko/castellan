@@ -36,6 +36,7 @@ def create_dashboard(stack: Stack, html: str) -> None:
 
 
 def body_style(frame) -> dict:
+    frame.wait_for_selector("h1, div")
     return frame.evaluate(
         """() => ({
             padding: getComputedStyle(document.body).paddingLeft,

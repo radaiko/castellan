@@ -30,6 +30,13 @@
   // loaded later in the same frame has a new Window and never receives that
   // port, and parent -> frame window messages are never trusted or used.
   var port = null;
+  // False while the app cannot reach Castellan, so old values are not shown as current.
+  var connected = true;
+  var TOGGLE_DOMAINS = /^(?:[A-Za-z0-9_-]{1,80}:)?(?:switch|light|fan|input_boolean)\./;
+  var NOTES = {
+    offline: "Offline \u00b7 last known value",
+    disconnected: "No connection \u00b7 last known value"
+  };
 
   function sanitizeEntities(raw) {
     var out = {};
@@ -140,6 +147,130 @@
     }
   }
 
+  function statusOf(info) {
+    if (!info || info.state === null || info.state === "unavailable" || info.state === "unknown") {
+      return "unavailable";
+    }
+    if (!connected) {
+      return "disconnected";
+    }
+    return info.live === false ? "offline" : "";
+  }
+
+  function isAlert(node, info) {
+    if (!info) {
+      return false;
+    }
+    var states = node.getAttribute("data-castellan-warn-state");
+    if (states !== null && String(states).split(",").map(function (s) { return s.trim(); }).indexOf(String(info.state)) !== -1) {
+      return true;
+    }
+    var value = numericValue(getField(info, node.getAttribute("data-castellan-field"), null));
+    if (value === null) {
+      return false;
+    }
+    var above = numericValue(node.getAttribute("data-castellan-warn-above"));
+    var below = numericValue(node.getAttribute("data-castellan-warn-below"));
+    return (above !== null && value > above) || (below !== null && value < below);
+  }
+
+  function mark(node, name, value) {
+    if (value) {
+      node.setAttribute(name, value);
+    } else {
+      node.removeAttribute(name);
+    }
+  }
+
+  function addPart(node, tag, className) {
+    var part = document.createElement(tag);
+    part.className = className;
+    node.appendChild(part);
+    return part;
+  }
+
+  // Widgets are built only from text and fixed elements; author strings never
+  // become markup.
+  function buildWidgets() {
+    var nodes = document.querySelectorAll("[data-castellan-widget]");
+    for (var i = 0; i < nodes.length; i += 1) {
+      var node = nodes[i];
+      var kind = node.getAttribute("data-castellan-widget");
+      var label = node.getAttribute("data-castellan-label");
+      if (kind === "card") {
+        if (label) {
+          var title = document.createElement("div");
+          title.className = "castellan-title";
+          title.textContent = label;
+          node.insertBefore(title, node.firstChild);
+        }
+        continue;
+      }
+      var entityId = String(node.getAttribute("data-castellan-entity") || "");
+      if ((kind !== "tile" && kind !== "toggle" && kind !== "gauge") || !ENTITY_RE.test(entityId)) {
+        continue;
+      }
+      node.textContent = "";
+      var parts = { kind: kind, label: addPart(node, "span", "castellan-label") };
+      if (kind === "toggle" && TOGGLE_DOMAINS.test(entityId)) {
+        parts.button = addPart(node, "button", "castellan-button");
+        parts.button.setAttribute("type", "button");
+        parts.button.setAttribute("data-castellan-entity", entityId);
+        parts.button.setAttribute("data-castellan-action", "toggle");
+      } else {
+        parts.value = addPart(node, "span", "castellan-value");
+      }
+      if (kind === "gauge") {
+        var bar = addPart(node, "div", "castellan-bar");
+        bar.setAttribute("aria-hidden", "true");
+        parts.fill = addPart(bar, "span", "castellan-fill");
+      }
+      parts.note = addPart(node, "span", "castellan-note");
+      if (parts.button) {
+        addPart(node, "span", "castellan-note").setAttribute("data-castellan-message-for", entityId);
+      }
+      node.castellanParts = parts;
+    }
+  }
+
+  function renderWidget(node, info, status) {
+    var parts = node.castellanParts;
+    if (!parts) {
+      return;
+    }
+    var label = node.getAttribute("data-castellan-label") ||
+      (info && info.friendly_name) || node.getAttribute("data-castellan-entity");
+    parts.label.textContent = String(label);
+    var raw = info ? getField(info, node.getAttribute("data-castellan-field"), null) : "";
+    var text = status === "unavailable"
+      ? "Unavailable"
+      : getField(info, node.getAttribute("data-castellan-field"), parseDecimals(node));
+    var unit = info && info.attributes && !node.getAttribute("data-castellan-field")
+      ? info.attributes.unit_of_measurement
+      : "";
+    if (status !== "unavailable" && typeof unit === "string" && unit) {
+      text += " " + unit;
+    }
+    if (parts.button) {
+      var on = !!info && info.state === "on";
+      parts.button.textContent = status === "unavailable" ? "Unavailable" : (on ? "On" : info.state === "off" ? "Off" : text);
+      parts.button.setAttribute("aria-pressed", on ? "true" : "false");
+      parts.button.setAttribute("aria-label", String(label) + ": " + parts.button.textContent);
+    } else {
+      parts.value.textContent = text;
+    }
+    if (parts.fill) {
+      var min = numericValue(node.getAttribute("data-castellan-min"));
+      var max = numericValue(node.getAttribute("data-castellan-max"));
+      min = min === null ? 0 : min;
+      max = max === null ? 100 : max;
+      var value = numericValue(raw);
+      var share = value === null || max <= min ? 0 : Math.min(1, Math.max(0, (value - min) / (max - min)));
+      parts.fill.style.width = Math.round(share * 1000) / 10 + "%";
+    }
+    parts.note.textContent = NOTES[status] || "";
+  }
+
   function apply() {
     var nodes = document.querySelectorAll("[data-castellan-entity]");
     for (var i = 0; i < nodes.length; i += 1) {
@@ -162,6 +293,13 @@
         } else if (node.getAttribute("title") === "Your role does not allow controlling this entity.") {
           node.removeAttribute("title");
         }
+        continue;
+      }
+      var status = statusOf(info);
+      mark(node, "data-castellan-status", status);
+      mark(node, "data-castellan-alert", status !== "unavailable" && isAlert(node, info) ? "true" : "");
+      if (node.hasAttribute("data-castellan-widget")) {
+        renderWidget(node, info, status);
         continue;
       }
       var field = String(node.getAttribute("data-castellan-field") || "state");
@@ -236,6 +374,12 @@
         return;
       }
       entities = sanitizeEntities(data.entities);
+      connected = true;
+      apply();
+      return;
+    }
+    if (data.type === "castellan:connection") {
+      connected = data.ok === true;
       apply();
       return;
     }
@@ -334,9 +478,14 @@
 
   connect();
 
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", apply);
-  } else {
+  function start() {
+    buildWidgets();
     apply();
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", start);
+  } else {
+    start();
   }
 })();
