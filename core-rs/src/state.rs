@@ -28,6 +28,7 @@ pub const MAX_CONCURRENT_LIVE_REQUESTS: usize = 8;
 pub const MAX_CONCURRENT_LIVE_FETCHES: usize = 16;
 /// Maximum concurrent outbound allowlisted dashboard actions. Bounds
 /// simultaneous HA service calls; callers over the bound get HTTP 429.
+const MAX_CONCURRENT_HISTORY: usize = 4;
 pub const MAX_CONCURRENT_ACTIONS: usize = 8;
 
 /// Deterministic synchronization gate for regression tests. Production code
@@ -105,6 +106,8 @@ pub struct AppState {
     /// Global cap on concurrent outbound HA state fetches issued by live
     /// dashboard snapshots.
     pub live_fetch_slots: Arc<Semaphore>,
+    /// Global cap on concurrent history requests (large bodies).
+    pub history_slots: Arc<Semaphore>,
     /// Global cap on concurrent outbound dashboard service calls.
     pub action_slots: Arc<Semaphore>,
     /// Per-site async mutex family: serializes syncs for the same site.
@@ -167,6 +170,7 @@ impl AppState {
             sync_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_SYNCS)),
             live_request_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_LIVE_REQUESTS)),
             live_fetch_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_LIVE_FETCHES)),
+            history_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_HISTORY)),
             action_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_ACTIONS)),
             site_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             test_hooks: TestHooks::default(),
@@ -217,6 +221,15 @@ impl AppState {
             .try_acquire_owned()
             .map_err(|_| AppError::TooManyRequests {
                 retry_after_secs: 1,
+            })
+    }
+
+    /// Fail fast when too many history requests are in flight.
+    pub fn try_history_slot(&self) -> Result<OwnedSemaphorePermit, AppError> {
+        Arc::clone(&self.history_slots)
+            .try_acquire_owned()
+            .map_err(|_| AppError::TooManyRequests {
+                retry_after_secs: 2,
             })
     }
 

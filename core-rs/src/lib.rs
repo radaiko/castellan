@@ -9,6 +9,7 @@ pub mod connector;
 pub mod dashboards;
 pub mod db;
 pub mod error;
+pub mod history;
 pub mod live;
 pub mod models;
 pub mod routes;

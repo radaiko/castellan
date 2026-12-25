@@ -521,6 +521,53 @@ pub async fn fetch_state(
         .map_err(|_| "invalid JSON from Home Assistant for entity state".to_string())
 }
 
+/// Read one entity's state changes (GET only). The body is capped; a very
+/// chatty entity over a long range fails instead of exhausting memory.
+pub async fn fetch_history(
+    client: &Client,
+    base_url: &str,
+    token: &str,
+    entity_id: &str,
+    start: i64,
+    end: i64,
+) -> Result<Value, String> {
+    let stamp = |unix: i64| {
+        time::OffsetDateTime::from_unix_timestamp(unix)
+            .ok()
+            .and_then(|at| {
+                at.format(&time::format_description::well_known::Rfc3339)
+                    .ok()
+            })
+            .ok_or_else(|| "invalid history range".to_string())
+    };
+    let base = normalize_base_url(base_url)?;
+    let mut url = base
+        .join(&format!("api/history/period/{}", stamp(start)?))
+        .map_err(|_| "invalid site URL".to_string())?;
+    url.query_pairs_mut()
+        .append_pair("filter_entity_id", entity_id)
+        .append_pair("end_time", &stamp(end)?)
+        .append_key_only("minimal_response")
+        .append_key_only("no_attributes");
+    let response = client
+        .get(url)
+        .bearer_auth(token)
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|err| {
+            format!(
+                "Home Assistant history request failed: {}",
+                safe_reqwest_error(&err)
+            )
+        })?;
+    if !response.status().is_success() {
+        return Err("Home Assistant history request was rejected".to_string());
+    }
+    let body = read_capped(response, 16 * 1024 * 1024).await?;
+    serde_json::from_slice(&body).map_err(|_| "invalid history JSON".to_string())
+}
+
 /// Call one allowlisted Home Assistant service for a single entity. The caller
 /// must validate domain/service/entity and authorization first. Redirects are
 /// disabled and the bearer token is never included in errors.

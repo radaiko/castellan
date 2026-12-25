@@ -11,6 +11,11 @@
 :where(.castellan-button) { display: block; min-height: 44px; min-width: 88px; margin: 6px 0; font: inherit; font-weight: 600; cursor: pointer; }
 :where(.castellan-button[aria-pressed="true"]) { border: 2px solid #2f7de1; border-radius: 6px; }
 [hidden] { display: none !important; }
+:where(.castellan-history) { margin-top: 8px; }
+:where(.castellan-history svg) { display: block; width: 100%; height: 80px; }
+:where(.castellan-range) { font-size: 0.85em; }
+:where([data-castellan-widget="history"]) { grid-column: 1 / -1; }
+:where(.castellan-more) { min-height: 36px; margin-top: 6px; padding: 0 10px; font: inherit; font-size: 0.85em; color: inherit; background: transparent; border: 1px solid color-mix(in srgb, currentColor 30%, transparent); border-radius: 6px; cursor: pointer; }
 :where(.castellan-tabs) { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 12px; }
 :where(.castellan-tab, button.castellan-title, [data-castellan-toggle-section]) { min-height: 44px; padding: 0 14px; font: inherit; color: inherit; background: transparent; border: 1px solid color-mix(in srgb, currentColor 30%, transparent); border-radius: 8px; cursor: pointer; }
 :where(.castellan-tab[aria-selected="true"]) { border: 2px solid #2f7de1; font-weight: 600; }
