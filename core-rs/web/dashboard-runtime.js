@@ -24,6 +24,7 @@
   var REQUEST_RE = /^[A-Za-z0-9_-]{8,80}$/;
   var pending = Object.create(null);
   var entities = sanitizeEntities(config.entities);
+  var lists = sanitizeEntries(config.lists);
   // Live updates and action requests travel only over this dedicated
   // MessagePort. The port is transferred once, in a hello message carrying the
   // per-load secret channel from the iframe fragment. An attacker document
@@ -37,6 +38,18 @@
     offline: "Offline \u00b7 last known value",
     disconnected: "No connection \u00b7 last known value"
   };
+
+  function sanitizeEntries(raw) {
+    var out = Object.create(null);
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      Object.keys(raw).forEach(function (key) {
+        if (raw[key] && Array.isArray(raw[key].items)) {
+          out[key] = raw[key];
+        }
+      });
+    }
+    return out;
+  }
 
   function sanitizeEntities(raw) {
     var out = {};
@@ -555,8 +568,45 @@
     parts.note.textContent = NOTES[status] || "";
   }
 
+  function applyLists() {
+    each('[data-castellan-widget="list"]', function (node) {
+      var label = node.getAttribute("data-castellan-label");
+      var list = lists[node.getAttribute("data-castellan-list")];
+      node.textContent = "";
+      if (label) {
+        addPart(node, "div", "castellan-title").textContent = label + (list ? " (" + list.total + ")" : "");
+      }
+      mark(node, "data-castellan-status", list && !connected ? "disconnected" : list && list.offline ? "offline" : "");
+      if (!list) {
+        addPart(node, "span", "castellan-note").textContent = "This list is not configured correctly.";
+        return;
+      }
+      var rows = addPart(node, "ul", "castellan-list");
+      list.items.forEach(function (item) {
+        var row = addPart(rows, "li", "");
+        addPart(row, "span", "").textContent = formatValue(item.name);
+        addPart(row, "strong", "").textContent = " " + formatValue(item.state) + (item.unit ? " " + formatValue(item.unit) : "");
+      });
+      var note = [];
+      if (!list.items.length) {
+        note.push("None");
+      }
+      if (list.total > list.items.length) {
+        note.push("and " + (list.total - list.items.length) + " more");
+      }
+      if (list.offline) {
+        note.push("A site is offline, so the list may be incomplete");
+      }
+      if (!connected) {
+        note.push("No connection \u00b7 last known values");
+      }
+      addPart(node, "span", "castellan-note").textContent = note.join(" \u00b7 ");
+    });
+  }
+
   function apply() {
     applyConditions();
+    applyLists();
     var nodes = document.querySelectorAll("[data-castellan-entity]");
     for (var i = 0; i < nodes.length; i += 1) {
       var node = nodes[i];
@@ -659,6 +709,7 @@
         return;
       }
       entities = sanitizeEntities(data.entities);
+      lists = sanitizeEntries(data.lists);
       connected = true;
       apply();
       return;

@@ -1392,7 +1392,7 @@
       state.dashboardLiveFailures = 0;
       var serialized;
       try {
-        serialized = JSON.stringify(data.entities);
+        serialized = JSON.stringify([data.entities, data.lists || {}]);
       } catch (err) {
         return;
       }
@@ -1401,7 +1401,7 @@
       }
       if (postDashboardMessage({
         type: "castellan:update",
-        entities: data.entities
+        entities: data.entities, lists: data.lists || {}
       })) {
         state.dashboardLiveSnapshot = serialized;
       }

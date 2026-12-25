@@ -106,6 +106,8 @@ pub struct AppState {
     /// Global cap on concurrent outbound HA state fetches issued by live
     /// dashboard snapshots.
     pub live_fetch_slots: Arc<Semaphore>,
+    /// Briefly shared per-site state lists for dashboard list widgets.
+    pub states_cache: Arc<crate::lists::StatesCache>,
     /// Global cap on concurrent history requests (large bodies).
     pub history_slots: Arc<Semaphore>,
     /// Global cap on concurrent outbound dashboard service calls.
@@ -170,6 +172,7 @@ impl AppState {
             sync_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_SYNCS)),
             live_request_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_LIVE_REQUESTS)),
             live_fetch_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_LIVE_FETCHES)),
+            states_cache: Arc::default(),
             history_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_HISTORY)),
             action_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_ACTIONS)),
             site_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),

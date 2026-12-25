@@ -163,6 +163,7 @@ pub fn sanitize_dashboard_html(html: &str) -> String {
         "data-castellan-collapsible",
         "data-castellan-range",
         "data-castellan-history",
+        "data-castellan-list",
     ]
     .into_iter()
     .collect();

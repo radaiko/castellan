@@ -568,6 +568,34 @@ pub async fn fetch_history(
     serde_json::from_slice(&body).map_err(|_| "invalid history JSON".to_string())
 }
 
+/// Read all current states (GET only), capped.
+pub async fn fetch_states(
+    client: &Client,
+    base_url: &str,
+    token: &str,
+) -> Result<Vec<Value>, String> {
+    let url = normalize_base_url(base_url)?
+        .join("api/states")
+        .map_err(|_| "invalid site URL".to_string())?;
+    let response = client
+        .get(url)
+        .bearer_auth(token)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|err| {
+            format!(
+                "Home Assistant states request failed: {}",
+                safe_reqwest_error(&err)
+            )
+        })?;
+    if !response.status().is_success() {
+        return Err("Home Assistant states request was rejected".to_string());
+    }
+    let body = read_capped(response, 16 * 1024 * 1024).await?;
+    serde_json::from_slice(&body).map_err(|_| "invalid states JSON".to_string())
+}
+
 /// Call one allowlisted Home Assistant service for a single entity. The caller
 /// must validate domain/service/entity and authorization first. Redirects are
 /// disabled and the bearer token is never included in errors.
