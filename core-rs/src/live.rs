@@ -545,7 +545,8 @@ pub(crate) async fn live_config_global_sanitized(
     scope: &DashboardScope,
 ) -> Result<Value, AppError> {
     let bindings = extract_live_ids(html);
-    if bindings.is_empty() {
+    let lists = attribute_values(html, "data-castellan-list");
+    if bindings.is_empty() && lists.is_empty() {
         return Ok(json!({ "entities": {} }));
     }
     let _admission = state.try_live_request_slot()?;
@@ -590,7 +591,8 @@ pub(crate) async fn live_config_global_sanitized(
     for ((binding, _, _, access), value) in allowed.iter().zip(results) {
         entities.insert(binding.clone(), entry_json(access, value.as_ref()));
     }
-    Ok(json!({ "entities": entities }))
+    let lists = crate::lists::dashboard_lists(state, user, &lists, scope).await?;
+    Ok(json!({ "entities": entities, "lists": lists }))
 }
 
 fn json_for_script(value: &Value) -> String {

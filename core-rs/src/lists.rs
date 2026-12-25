@@ -1,0 +1,236 @@
+//! Self-filling dashboard lists such as "lights that are on". Membership is
+//! computed per viewer from the entities they may see. Lists are read-only:
+//! their rows never make an entity controllable or give it history.
+//! Source-available, All Rights Reserved (see LICENSE).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Map, Value};
+use sqlx::Row;
+
+use crate::connector;
+use crate::dashboards::DashboardScope;
+use crate::error::AppError;
+use crate::models::UserView;
+use crate::state::AppState;
+
+const MAX_LISTS: usize = 8;
+const MAX_ITEMS: usize = 50;
+/// A site's full state list is large, so it is shared for this long.
+const STATES_TTL: Duration = Duration::from_secs(10);
+
+type CachedStates = Option<(Instant, String, Arc<HashMap<String, Value>>)>;
+pub type StatesCache = std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<CachedStates>>>>;
+
+#[derive(Debug, Default, PartialEq)]
+struct Spec<'a> {
+    domain: &'a str,
+    state: Option<&'a str>,
+    device_class: Option<&'a str>,
+    site: Option<&'a str>,
+    above: Option<f64>,
+    below: Option<f64>,
+}
+
+/// `domain=light state=on`. Unknown or malformed words reject the whole list,
+/// so a typo can never widen it.
+fn parse_spec(raw: &str) -> Option<Spec<'_>> {
+    let mut spec = Spec::default();
+    for word in raw.split_whitespace() {
+        let (key, value) = word.split_once('=')?;
+        if value.is_empty() || value.len() > 80 {
+            return None;
+        }
+        match key {
+            "domain" => spec.domain = value,
+            "state" => spec.state = Some(value),
+            "device_class" => spec.device_class = Some(value),
+            "site" => spec.site = Some(value),
+            "above" => spec.above = Some(value.parse().ok().filter(|v: &f64| v.is_finite())?),
+            "below" => spec.below = Some(value.parse().ok().filter(|v: &f64| v.is_finite())?),
+            _ => return None,
+        }
+    }
+    (!spec.domain.is_empty()).then_some(spec)
+}
+
+fn matches(spec: &Spec<'_>, live: &Value) -> bool {
+    let Some(state) = live.get("state").and_then(Value::as_str) else {
+        return false;
+    };
+    if matches!(state, "unavailable" | "unknown") || spec.state.is_some_and(|s| s != state) {
+        return false;
+    }
+    if spec.device_class.is_some_and(|class| {
+        live.pointer("/attributes/device_class")
+            .and_then(Value::as_str)
+            != Some(class)
+    }) {
+        return false;
+    }
+    if spec.above.is_none() && spec.below.is_none() {
+        return true;
+    }
+    state.parse::<f64>().is_ok_and(|value| {
+        spec.above.is_none_or(|limit| value > limit) && spec.below.is_none_or(|limit| value < limit)
+    })
+}
+
+async fn site_states(state: &AppState, site_id: &str) -> Option<Arc<HashMap<String, Value>>> {
+    let (url, token) = crate::live::load_connection(state, site_id).await.ok()??;
+    let slot = state
+        .states_cache
+        .lock()
+        .expect("states cache")
+        .entry(site_id.to_string())
+        .or_default()
+        .clone();
+    let mut cached = slot.lock().await;
+    if let Some((at, cached_url, states)) = cached.as_ref() {
+        if at.elapsed() < STATES_TTL && *cached_url == url {
+            return Some(states.clone());
+        }
+    }
+    let permit = state.acquire_live_fetch_slot().await;
+    let raw = connector::fetch_states(&state.http, &url, token.as_str()).await;
+    drop(permit);
+    let states: HashMap<String, Value> = raw
+        .ok()?
+        .into_iter()
+        .filter_map(|item| Some((item.get("entity_id")?.as_str()?.to_string(), item)))
+        .collect();
+    let states = Arc::new(states);
+    *cached = Some((Instant::now(), url, states.clone()));
+    Some(states)
+}
+
+/// `(site_id, entity_id, name)` of every entity in `domain` the user may see.
+async fn visible_entities(
+    state: &AppState,
+    user: &UserView,
+    domain: &str,
+) -> Result<Vec<(String, String, String)>, AppError> {
+    // Same rule as single bindings: admins see everything present; others need
+    // a direct or group role on the bucket of a present device.
+    let rows = sqlx::query(
+        "SELECT e.site_id AS site_id, e.entity_id AS entity_id, \
+                COALESCE(e.friendly_name, e.entity_id) AS name \
+         FROM entities e \
+         LEFT JOIN devices d ON d.site_id = e.site_id AND d.device_id = e.device_id \
+         WHERE e.domain = ?1 AND COALESCE(d.absent, 0) = 0 AND (?2 OR (d.device_id IS NOT NULL AND ( \
+             EXISTS (SELECT 1 FROM bucket_user_roles r \
+                     WHERE r.bucket_id = d.bucket_id AND r.user_id = ?3) \
+             OR EXISTS (SELECT 1 FROM bucket_group_roles g \
+                        JOIN group_members m ON m.group_id = g.group_id \
+                        WHERE g.bucket_id = d.bucket_id AND m.user_id = ?3))))",
+    )
+    .bind(domain)
+    .bind(user.is_admin)
+    .bind(&user.id)
+    .fetch_all(&state.pool)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            Ok((
+                row.try_get("site_id")?,
+                row.try_get("entity_id")?,
+                row.try_get("name")?,
+            ))
+        })
+        .collect::<Result<_, sqlx::Error>>()
+        .map_err(AppError::from)
+}
+
+/// Lists keyed by their spec text, as written in the dashboard.
+pub(crate) async fn dashboard_lists(
+    state: &AppState,
+    user: &UserView,
+    specs: &[String],
+    scope: &DashboardScope,
+) -> Result<Map<String, Value>, AppError> {
+    let mut out = Map::new();
+    for raw in specs.iter().take(MAX_LISTS) {
+        let Some(spec) = parse_spec(raw) else {
+            continue;
+        };
+        let pinned = match scope {
+            DashboardScope::LegacySite(site) => Some(site.as_str()),
+            DashboardScope::LegacySiteRemoved => continue,
+            DashboardScope::Global => None,
+        };
+        let mut sites: HashMap<String, Option<Arc<HashMap<String, Value>>>> = HashMap::new();
+        let mut items = Vec::new();
+        let mut offline = false;
+        for (site_id, entity_id, name) in visible_entities(state, user, spec.domain).await? {
+            if pinned.is_some_and(|site| site != site_id)
+                || spec.site.is_some_and(|site| site != site_id)
+            {
+                continue;
+            }
+            if !sites.contains_key(&site_id) {
+                let states = site_states(state, &site_id).await;
+                sites.insert(site_id.clone(), states);
+            }
+            let Some(states) = &sites[&site_id] else {
+                offline = true;
+                continue;
+            };
+            let Some(live) = states.get(&entity_id).filter(|live| matches(&spec, live)) else {
+                continue;
+            };
+            let text = |value: Option<&Value>| {
+                value
+                    .and_then(Value::as_str)
+                    .map(|v| v.chars().take(128).collect::<String>())
+            };
+            items.push((
+                name,
+                text(live.get("state")),
+                text(live.pointer("/attributes/unit_of_measurement")),
+            ));
+        }
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+        let total = items.len();
+        let items: Vec<Value> = items
+            .into_iter()
+            .take(MAX_ITEMS)
+            .map(|(name, state, unit)| json!({ "name": name, "state": state, "unit": unit }))
+            .collect();
+        out.insert(
+            raw.clone(),
+            json!({ "items": items, "total": total, "offline": offline }),
+        );
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_typo_rejects_the_list() {
+        assert!(parse_spec("domain=light state=on").is_some());
+        for bad in [
+            "",
+            "state=on",
+            "domain=light stat=on",
+            "domain=sensor below=x",
+            "domain",
+        ] {
+            assert!(parse_spec(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn filters_apply_together() {
+        let spec = parse_spec("domain=sensor device_class=battery below=20").unwrap();
+        let live = |state: &str, class: &str| json!({"state": state, "attributes": {"device_class": class}});
+        assert!(matches(&spec, &live("5", "battery")));
+        assert!(!matches(&spec, &live("50", "battery")));
+        assert!(!matches(&spec, &live("5", "power")));
+        assert!(!matches(&spec, &live("unavailable", "battery")));
+    }
+}

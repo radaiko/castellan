@@ -44,6 +44,7 @@ entities.
 | `gauge` | Value with a bar between `data-castellan-min` and `-max` (default 0 to 100) |
 | `toggle` | On/off button for `switch`, `light`, `fan` and `input_boolean` |
 | `history` | A 24 h or 7 d chart |
+| `list` | All entities matching a filter |
 | `card` | A titled group of widgets |
 
 `data-castellan-label` sets the name; without it the Home Assistant name is used.
@@ -60,6 +61,22 @@ other states as a timeline. Ranges are `24h` (default) and `7d`; Home Assistant
 keeps about 10 days unless configured otherwise. Tiles and gauges also have a
 History button and open it on tap; add `data-castellan-history="off"` to turn
 that off. Viewers only get history for entities they may see.
+
+## Self-filling lists
+
+```html
+<div data-castellan-widget="list" data-castellan-label="Lights on"
+     data-castellan-list="domain=light state=on"></div>
+<div data-castellan-widget="list" data-castellan-label="Low batteries"
+     data-castellan-list="domain=sensor device_class=battery below=20"></div>
+```
+
+`data-castellan-list` is space-separated `key=value` words. `domain` is
+required; `state`, `device_class`, `above`, `below` and `site` (a site ID)
+narrow it. A misspelled word disables the list. Each viewer sees only their own
+entities, sorted by name, at most 50 rows with the total in the title. A
+dashboard may have 8 different lists. Lists are read-only and refresh about
+every 10 seconds; unavailable entities are left out.
 
 ## Warnings and old values
 
