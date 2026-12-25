@@ -484,6 +484,81 @@
     });
   }
 
+  var SLIDER_ACTIONS = { light: "set_brightness", climate: "set_temperature" };
+
+  // Only the runtime's own sliders send values; author markup cannot.
+  function addSlider(node, parts, entityId) {
+    var domain = entityId.slice(entityId.indexOf(":") + 1).split(".")[0];
+    var action = SLIDER_ACTIONS[domain];
+    if (!action) {
+      return;
+    }
+    var input = document.createElement("input");
+    input.setAttribute("type", "range");
+    input.className = "castellan-slider";
+    input.disabled = true;
+    node.appendChild(input);
+    parts.slider = input;
+    parts.sliderDomain = domain;
+    var timer = null;
+    input.addEventListener("input", function () {
+      parts.editing = true;
+      parts.value.textContent = input.value + (domain === "light" ? " %" : "\u00b0");
+    });
+    input.addEventListener("change", function () {
+      // Keyboard steps fire one change each; send only where it settles.
+      clearTimeout(timer);
+      timer = setTimeout(function () {
+        parts.editing = false;
+        var info = entities[entityId];
+        if (!port || !info || !info.can_control) {
+          return;
+        }
+        var requestId = makeRequestId();
+        pending[requestId] = { node: input, entityId: entityId };
+        setMessage(entityId, "Sending action...");
+        port.postMessage({ type: "castellan:action", request_id: requestId, entity_id: entityId, action: action, value: Number(input.value) });
+      }, 400);
+    });
+  }
+
+  function renderSlider(node, parts, info, status) {
+    var attributes = (info && info.attributes) || {};
+    var light = parts.sliderDomain === "light";
+    var low = 1;
+    var high = 100;
+    var value = null;
+    if (light) {
+      var brightness = numericValue(attributes.brightness);
+      value = info && info.state === "on" && brightness !== null ? Math.max(1, Math.round(brightness / 2.55)) : null;
+    } else {
+      // Mirrors the server's limits; the server decides.
+      var fahrenheit = numericValue(attributes.min_temp) > 35 || numericValue(attributes.temperature) > 45;
+      low = Math.max(fahrenheit ? 41 : 5, numericValue(attributes.min_temp) || 0);
+      high = Math.min(fahrenheit ? 86 : 30, numericValue(attributes.max_temp) || 1000);
+      // Range inputs step from `min`, so both ends must be half degrees.
+      low = Math.ceil(low * 2) / 2;
+      high = Math.floor(high * 2) / 2;
+      value = numericValue(attributes.temperature);
+    }
+    var usable = !!(info && info.can_control) && status === "" && (light || value !== null);
+    parts.slider.disabled = !usable;
+    parts.slider.setAttribute("min", String(low));
+    parts.slider.setAttribute("max", String(high));
+    parts.slider.setAttribute("step", light ? "1" : "0.5");
+    parts.slider.setAttribute("aria-label", parts.label.textContent);
+    if (parts.editing) {
+      return;
+    }
+    parts.slider.value = String(value === null ? low : value);
+    var current = numericValue(attributes.current_temperature);
+    parts.value.textContent = status === "unavailable"
+      ? "Unavailable"
+      : light
+        ? (value === null ? "Off" : value + " %")
+        : (value === null ? "No target" : value + "\u00b0") + (current === null ? "" : " (now " + current + "\u00b0)");
+  }
+
   // Widgets are built only from text and fixed elements; author strings never
   // become markup.
   function buildWidgets() {
@@ -499,7 +574,7 @@
         continue;
       }
       var entityId = String(node.getAttribute("data-castellan-entity") || "");
-      if ((kind !== "tile" && kind !== "toggle" && kind !== "gauge" && kind !== "history") || !ENTITY_RE.test(entityId)) {
+      if ((kind !== "tile" && kind !== "toggle" && kind !== "gauge" && kind !== "history" && kind !== "slider") || !ENTITY_RE.test(entityId)) {
         continue;
       }
       node.textContent = "";
@@ -517,13 +592,16 @@
         bar.setAttribute("aria-hidden", "true");
         parts.fill = addPart(bar, "span", "castellan-fill");
       }
+      if (kind === "slider") {
+        addSlider(node, parts, entityId);
+      }
       parts.note = addPart(node, "span", "castellan-note");
-      if (parts.button) {
+      if (parts.button || parts.slider) {
         addPart(node, "span", "castellan-note").setAttribute("data-castellan-message-for", entityId);
       }
       if (kind === "history") {
         buildHistoryPanel(node, entityId);
-      } else if (kind !== "toggle" && node.getAttribute("data-castellan-history") !== "off") {
+      } else if (kind !== "toggle" && kind !== "slider" && node.getAttribute("data-castellan-history") !== "off") {
         addHistoryToggle(node, entityId);
       }
       node.castellanParts = parts;
@@ -564,6 +642,9 @@
       var value = numericValue(raw);
       var share = value === null || max <= min ? 0 : Math.min(1, Math.max(0, (value - min) / (max - min)));
       parts.fill.style.width = Math.round(share * 1000) / 10 + "%";
+    }
+    if (parts.slider) {
+      renderSlider(node, parts, info, status);
     }
     parts.note.textContent = NOTES[status] || "";
   }
@@ -754,6 +835,7 @@
         var message = typeof data.message === "string" && data.message
           ? data.message
           : "Action failed.";
+        apply();
         setMessage(entityId, message);
       }
     }
@@ -789,6 +871,11 @@
   document.addEventListener("click", function (event) {
     var target = event.target;
     while (target && target.nodeType === 1 && !target.hasAttribute("data-castellan-action")) {
+      // Using a tab, slider or History button must not fire an enclosing action.
+      if (target.hasAttribute("data-castellan-toggle-section") ||
+          /(^| )castellan-(tab|title|more|history|slider)( |$)/.test(target.getAttribute("class") || "")) {
+        return;
+      }
       target = target.parentNode;
     }
     if (!target || target.nodeType !== 1 || !target.hasAttribute("data-castellan-action")) {

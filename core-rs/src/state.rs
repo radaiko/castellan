@@ -29,6 +29,7 @@ pub const MAX_CONCURRENT_LIVE_FETCHES: usize = 16;
 /// Maximum concurrent outbound allowlisted dashboard actions. Bounds
 /// simultaneous HA service calls; callers over the bound get HTTP 429.
 const MAX_CONCURRENT_HISTORY: usize = 4;
+const MAX_HISTORY_PER_USER: usize = 2;
 pub const MAX_CONCURRENT_ACTIONS: usize = 8;
 
 /// Deterministic synchronization gate for regression tests. Production code
@@ -82,6 +83,25 @@ pub struct TestHooks {
     pub after_create_site_commit: Option<Arc<TestGate>>,
 }
 
+/// One in-flight history request; released on drop.
+pub struct HistorySlot {
+    users: Arc<std::sync::Mutex<HashMap<String, usize>>>,
+    user_id: String,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Drop for HistorySlot {
+    fn drop(&mut self) {
+        let mut users = self.users.lock().expect("history users");
+        if let Some(count) = users.get_mut(&self.user_id) {
+            *count -= 1;
+            if *count == 0 {
+                users.remove(&self.user_id);
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub pool: SqlitePool,
@@ -110,6 +130,8 @@ pub struct AppState {
     pub states_cache: Arc<crate::lists::StatesCache>,
     /// Global cap on concurrent history requests (large bodies).
     pub history_slots: Arc<Semaphore>,
+    /// In-flight history requests per user id.
+    history_users: Arc<std::sync::Mutex<HashMap<String, usize>>>,
     /// Global cap on concurrent outbound dashboard service calls.
     pub action_slots: Arc<Semaphore>,
     /// Per-site async mutex family: serializes syncs for the same site.
@@ -174,6 +196,7 @@ impl AppState {
             live_fetch_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_LIVE_FETCHES)),
             states_cache: Arc::default(),
             history_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_HISTORY)),
+            history_users: Arc::default(),
             action_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_ACTIONS)),
             site_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             test_hooks: TestHooks::default(),
@@ -227,13 +250,26 @@ impl AppState {
             })
     }
 
-    /// Fail fast when too many history requests are in flight.
-    pub fn try_history_slot(&self) -> Result<OwnedSemaphorePermit, AppError> {
-        Arc::clone(&self.history_slots)
+    /// Fail fast when too many history requests are in flight, overall or for
+    /// this user.
+    pub fn try_history_slot(&self, user_id: &str) -> Result<HistorySlot, AppError> {
+        let busy = || AppError::TooManyRequests {
+            retry_after_secs: 2,
+        };
+        let permit = Arc::clone(&self.history_slots)
             .try_acquire_owned()
-            .map_err(|_| AppError::TooManyRequests {
-                retry_after_secs: 2,
-            })
+            .map_err(|_| busy())?;
+        let mut users = self.history_users.lock().expect("history users");
+        let count = users.entry(user_id.to_string()).or_default();
+        if *count >= MAX_HISTORY_PER_USER {
+            return Err(busy());
+        }
+        *count += 1;
+        Ok(HistorySlot {
+            users: Arc::clone(&self.history_users),
+            user_id: user_id.to_string(),
+            _permit: permit,
+        })
     }
 
     /// Reserve an outbound dashboard action slot without queueing.
@@ -259,6 +295,20 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn one_user_cannot_hold_every_history_slot() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .connect_lazy("sqlite::memory:")
+            .unwrap();
+        let state = AppState::new(pool, Config::for_tests("unused.db"));
+        let first = state.try_history_slot("a").unwrap();
+        let _second = state.try_history_slot("a").unwrap();
+        assert!(state.try_history_slot("a").is_err());
+        let _other = state.try_history_slot("b").unwrap();
+        drop(first);
+        assert!(state.try_history_slot("a").is_ok());
+    }
 
     #[tokio::test]
     async fn action_slots_fail_fast_and_release_on_drop() {

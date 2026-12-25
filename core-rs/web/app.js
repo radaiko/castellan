@@ -2094,7 +2094,7 @@
     return { siteId: match[1] || "", entityId: match[2] };
   }
 
-  async function performDashboardAction(dashboardId, entityId, action, requestId, channel) {
+  async function performDashboardAction(dashboardId, entityId, action, requestId, channel, value) {
     if (state.dashboardActionBusy) {
       postDashboardActionResult(dashboardId, channel, {
         type: "castellan:action-result",
@@ -2111,9 +2111,12 @@
       return;
     }
     state.dashboardActionBusy = true;
-    const label = action === "toggle" ? "toggled" : (action === "turn_on" ? "turned on" : "turned off");
+    const label = { toggle: "toggled", turn_on: "turned on", turn_off: "turned off" }[action] || "set to " + value;
     try {
       const requestBody = { entity_id: binding.entityId, action: action };
+      if (typeof value === "number") {
+        requestBody.value = value;
+      }
       if (binding.siteId) {
         requestBody.site_id = binding.siteId;
       }
@@ -2210,10 +2213,11 @@
       return;
     }
     const action = typeof data.action === "string" ? data.action : "";
-    if (!parseDashboardBinding(entityId) || ["toggle", "turn_on", "turn_off"].indexOf(action) === -1) {
+    if (!parseDashboardBinding(entityId) || ["toggle", "turn_on", "turn_off", "set_brightness", "set_temperature"].indexOf(action) === -1) {
       return;
     }
-    performDashboardAction(dashboardId, entityId, action, requestId, state.dashboardChannel);
+    const value = action.indexOf("set_") === 0 && Number.isFinite(data.value) ? data.value : undefined;
+    performDashboardAction(dashboardId, entityId, action, requestId, state.dashboardChannel, value);
   }
 
   function resetDashboardPort() {

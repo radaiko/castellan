@@ -261,7 +261,8 @@ The core is a Rust service (axum + sqlx/SQLite).
     binding before calling REST, sending the plain `entity_id` plus optional
     `site_id`. `entity_id` must be a valid entity id whose domain maps to an
     allowlisted entity type (`switch`, `light`, `fan`, `input_boolean`) and
-    `action` must be `toggle`, `turn_on` or `turn_off` (otherwise 422 before any
+    `action` must be `toggle`, `turn_on` or `turn_off`, or `set_brightness`
+    (`light`) / `set_temperature` (`climate`) with a bounded `value` (otherwise 422 before any
     HA call). Without `site_id`, the entity id must be unambiguous among the
     caller's visible sites; an unqualified HTML binding that matches multiple
     sites returns 422 and the author must qualify the HTML binding as

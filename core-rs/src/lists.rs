@@ -21,7 +21,10 @@ const MAX_ITEMS: usize = 50;
 /// A site's full state list is large, so it is shared for this long.
 const STATES_TTL: Duration = Duration::from_secs(10);
 
-type CachedStates = Option<(Instant, String, Arc<HashMap<String, Value>>)>;
+/// Longest a request waits for another request's fetch of the same site.
+const SHARED_WAIT: Duration = Duration::from_secs(2);
+/// Last result per site; `None` records a failed fetch.
+type CachedStates = Option<(Instant, String, Option<Arc<HashMap<String, Value>>>)>;
 pub type StatesCache = std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<CachedStates>>>>;
 
 #[derive(Debug, Default, PartialEq)]
@@ -87,23 +90,25 @@ async fn site_states(state: &AppState, site_id: &str) -> Option<Arc<HashMap<Stri
         .entry(site_id.to_string())
         .or_default()
         .clone();
-    let mut cached = slot.lock().await;
+    // A slow site must not line requests up while they hold admission slots.
+    let mut cached = tokio::time::timeout(SHARED_WAIT, slot.lock()).await.ok()?;
     if let Some((at, cached_url, states)) = cached.as_ref() {
         if at.elapsed() < STATES_TTL && *cached_url == url {
-            return Some(states.clone());
+            return states.clone();
         }
     }
     let permit = state.acquire_live_fetch_slot().await;
     let raw = connector::fetch_states(&state.http, &url, token.as_str()).await;
     drop(permit);
-    let states: HashMap<String, Value> = raw
-        .ok()?
-        .into_iter()
-        .filter_map(|item| Some((item.get("entity_id")?.as_str()?.to_string(), item)))
-        .collect();
-    let states = Arc::new(states);
+    let states = raw.ok().map(|items| {
+        let states: HashMap<String, Value> = items
+            .into_iter()
+            .filter_map(|item| Some((item.get("entity_id")?.as_str()?.to_string(), item)))
+            .collect();
+        Arc::new(states)
+    });
     *cached = Some((Instant::now(), url, states.clone()));
-    Some(states)
+    states
 }
 
 /// `(site_id, entity_id, name)` of every entity in `domain` the user may see.

@@ -25,7 +25,8 @@ groups, live-bound dashboards, API tokens and the MCP endpoint.
   tokens. Normal sync reads HA state and registries and does **not** call
   services that change state. Live dashboard actions can call a narrow
   allowlist of HA services (`toggle`, `turn_on`, `turn_off` on `switch`,
-  `light`, `fan` or `input_boolean` entities) for admins or users with an
+  `light`, `fan` or `input_boolean` entities, plus bounded light brightness and
+  thermostat target temperature) for admins or users with an
   explicit `interacter` role on the entity's bucket; see section 5.
 - For production: a TLS-terminating reverse proxy in front of Castellan on a
   private network. The Compose service binds to `127.0.0.1:8080` only.
