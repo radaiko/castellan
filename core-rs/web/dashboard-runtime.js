@@ -533,9 +533,12 @@
       value = info && info.state === "on" && brightness !== null ? Math.max(1, Math.round(brightness / 2.55)) : null;
     } else {
       // Mirrors the server's limits; the server decides.
-      var fahrenheit = numericValue(attributes.max_temp) > 45;
+      var fahrenheit = numericValue(attributes.min_temp) > 35 || numericValue(attributes.temperature) > 45;
       low = Math.max(fahrenheit ? 41 : 5, numericValue(attributes.min_temp) || 0);
       high = Math.min(fahrenheit ? 86 : 30, numericValue(attributes.max_temp) || 1000);
+      // Range inputs step from `min`, so both ends must be half degrees.
+      low = Math.ceil(low * 2) / 2;
+      high = Math.floor(high * 2) / 2;
       value = numericValue(attributes.temperature);
     }
     var usable = !!(info && info.can_control) && status === "" && (light || value !== null);
@@ -832,6 +835,7 @@
         var message = typeof data.message === "string" && data.message
           ? data.message
           : "Action failed.";
+        apply();
         setMessage(entityId, message);
       }
     }
@@ -867,6 +871,11 @@
   document.addEventListener("click", function (event) {
     var target = event.target;
     while (target && target.nodeType === 1 && !target.hasAttribute("data-castellan-action")) {
+      // Using a tab, slider or History button must not fire an enclosing action.
+      if (target.hasAttribute("data-castellan-toggle-section") ||
+          /(^| )castellan-(tab|title|more|history|slider)( |$)/.test(target.getAttribute("class") || "")) {
+        return;
+      }
       target = target.parentNode;
     }
     if (!target || target.nodeType !== 1 || !target.hasAttribute("data-castellan-action")) {

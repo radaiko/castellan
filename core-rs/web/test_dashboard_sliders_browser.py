@@ -25,7 +25,10 @@ from test_dashboard_isolation_browser import (
 
 HTML = """
 <div data-castellan-widget="slider" data-castellan-entity="light.hallway"></div>
+<div data-castellan-entity="light.hallway" data-castellan-action="turn_off">
 <div data-castellan-widget="slider" data-castellan-entity="climate.room"></div>
+<div data-castellan-tabs><section data-castellan-tab="Tab">t</section></div>
+</div>
 """
 
 original_factory = iso.mock_ha_factory
@@ -42,7 +45,7 @@ def climate_mock(requests, lock, token):
             payload = {
                 "entity_id": "climate.room",
                 "state": "heat",
-                "attributes": {"temperature": 20, "min_temp": 7, "max_temp": 35},
+                "attributes": {"temperature": 21, "min_temp": 7.2, "max_temp": 60},
             }
         if payload is None:
             return inner(method, path, headers)
@@ -76,9 +79,10 @@ def test_sliders_send_values(tmp_path, monkeypatch):
             light, climate = [
                 frame.locator('[data-castellan-widget="slider"]').nth(i) for i in (0, 1)
             ]
-            # The device allows 7..35; the widget stays inside 7..30.
+            # The device allows 7.2..60; the widget stays on valid half steps in 7.5..30.
+            expect(climate.locator("input")).to_have_attribute("min", "7.5")
             expect(climate.locator("input")).to_have_attribute("max", "30")
-            expect(climate.locator(".castellan-value")).to_contain_text("20")
+            expect(climate.locator(".castellan-value")).to_contain_text("21")
             for widget, value, action in [
                 (light, "60", "set_brightness"),
                 (climate, "22.5", "set_temperature"),
@@ -92,6 +96,16 @@ def test_sliders_send_values(tmp_path, monkeypatch):
                 "/api/services/light/turn_on",
                 "/api/services/climate/set_temperature",
             ]
+            # Using a runtime control never fires an enclosing action.
+            posts = len([m for m, _ in stack.ha_requests if m == "POST"])
+            frame.get_by_role("tab", name="Tab").click()
+            page.wait_for_timeout(1000)
+            assert len([m for m, _ in stack.ha_requests if m == "POST"]) == posts
+
+            # A refused change snaps back to the reported value.
+            page.route("**/actions", lambda route: route.fulfill(status=500, body="{}"))
+            climate.locator("input").fill("25")
+            expect(climate.locator("input")).to_have_value("21", timeout=4000)
             browser.close()
     finally:
         stack.close()

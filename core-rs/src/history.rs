@@ -49,7 +49,7 @@ pub async fn dashboard_history(
             "entity_id is not bound in this dashboard".into(),
         ));
     }
-    let _slot = state.try_history_slot()?;
+    let _slot = state.try_history_slot(&user.id)?;
     let (site_id, entity_id) = crate::live::visible_binding(state, user, binding, scope)
         .await?
         .ok_or_else(forbidden)?;
