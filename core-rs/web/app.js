@@ -51,6 +51,8 @@
     dashboardLiveTimer: null,
     dashboardLiveInFlight: false,
     dashboardLiveFailures: 0,
+    dashboardHistoryQueue: [],
+    dashboardHistoryBusy: false,
     dashboardLiveGeneration: 0,
     dashboardLiveSnapshot: "",
     dashboardChannel: "",
@@ -2156,8 +2158,35 @@
     }
   }
 
+  // History requests run one at a time so a large dashboard stays within the
+  // server's concurrency limit.
+  async function pumpDashboardHistory() {
+    if (state.dashboardHistoryBusy) {
+      return;
+    }
+    state.dashboardHistoryBusy = true;
+    try {
+      while (state.dashboardHistoryQueue.length) {
+        const job = state.dashboardHistoryQueue.shift();
+        if (job.channel !== state.dashboardChannel) {
+          continue;
+        }
+        const reply = { type: "castellan:history-result", request_id: job.requestId, ok: false };
+        try {
+          reply.data = await api("/api/v1/dashboards/" + encodeURIComponent(job.dashboardId) + "/history?entity=" + encodeURIComponent(job.entityId) + "&range=" + job.range);
+          reply.ok = true;
+        } catch (err) {
+          // The widget shows that history is unavailable.
+        }
+        postDashboardActionResult(job.dashboardId, job.channel, reply);
+      }
+    } finally {
+      state.dashboardHistoryBusy = false;
+    }
+  }
+
   function onDashboardPortMessage(data) {
-    if (!data || typeof data !== "object" || data.type !== "castellan:action") {
+    if (!data || typeof data !== "object" || (data.type !== "castellan:action" && data.type !== "castellan:history")) {
       return;
     }
     const dashboardId = state.selectedDashboardId;
@@ -2173,6 +2202,13 @@
       return;
     }
     const entityId = typeof data.entity_id === "string" ? data.entity_id : "";
+    if (data.type === "castellan:history") {
+      if (parseDashboardBinding(entityId) && (data.range === "24h" || data.range === "7d")) {
+        state.dashboardHistoryQueue.push({ dashboardId: dashboardId, channel: state.dashboardChannel, requestId: requestId, entityId: entityId, range: data.range });
+        pumpDashboardHistory();
+      }
+      return;
+    }
     const action = typeof data.action === "string" ? data.action : "";
     if (!parseDashboardBinding(entityId) || ["toggle", "turn_on", "turn_off"].indexOf(action) === -1) {
       return;

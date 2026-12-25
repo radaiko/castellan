@@ -43,9 +43,23 @@ entities.
 | `tile` | Name, value and unit |
 | `gauge` | Value with a bar between `data-castellan-min` and `-max` (default 0 to 100) |
 | `toggle` | On/off button for `switch`, `light`, `fan` and `input_boolean` |
+| `history` | A 24 h or 7 d chart |
 | `card` | A titled group of widgets |
 
 `data-castellan-label` sets the name; without it the Home Assistant name is used.
+
+## History
+
+```html
+<div data-castellan-widget="history" data-castellan-entity="sensor.kitchen_temp"
+     data-castellan-range="7d"></div>
+```
+
+Numbers are drawn as a line (time-weighted averages, gaps while unavailable),
+other states as a timeline. Ranges are `24h` (default) and `7d`; Home Assistant
+keeps about 10 days unless configured otherwise. Tiles and gauges also have a
+History button and open it on tap; add `data-castellan-history="off"` to turn
+that off. Viewers only get history for entities they may see.
 
 ## Warnings and old values
 

@@ -233,6 +233,10 @@ pub fn router(state: AppState) -> Router {
             get(dashboards::get_dashboard_live),
         )
         .route(
+            "/api/v1/dashboards/{id}/history",
+            get(dashboards::get_dashboard_history),
+        )
+        .route(
             "/api/v1/dashboards/{id}/source",
             get(dashboards::get_dashboard_source),
         )

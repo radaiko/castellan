@@ -161,6 +161,8 @@ pub fn sanitize_dashboard_html(html: &str) -> String {
         "data-castellan-tabs",
         "data-castellan-tab",
         "data-castellan-collapsible",
+        "data-castellan-range",
+        "data-castellan-history",
     ]
     .into_iter()
     .collect();
@@ -466,6 +468,34 @@ pub async fn get_dashboard_live(
         crate::live::live_config_global_sanitized(&state, &current.user, &sanitized, &stored.scope)
             .await?;
     Ok(Json(live_config))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DashboardHistoryQuery {
+    pub entity: String,
+    pub range: String,
+}
+
+pub async fn get_dashboard_history(
+    State(state): State<AppState>,
+    current: CurrentUser,
+    Path(id): Path<String>,
+    Query(query): Query<DashboardHistoryQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let stored = dashboards::get_dashboard_content(&state, &id, &current.user)
+        .await?
+        .ok_or_else(|| AppError::NotFound("dashboard not found".to_string()))?;
+    crate::history::dashboard_history(
+        &state,
+        &stored.html,
+        &stored.scope,
+        &current.user,
+        &query.entity,
+        &query.range,
+    )
+    .await
+    .map(Json)
 }
 
 /// Raw stored dashboard HTML for admin editing. Served as JSON so the source

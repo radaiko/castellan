@@ -330,6 +330,147 @@
     set(collapsible === "open");
   }
 
+  var SVG = "http://www.w3.org/2000/svg";
+  var RANGES = { "24h": "24 h", "7d": "7 d" };
+  var historyPending = Object.create(null);
+
+  function svgNode(parent, tag, attributes) {
+    var node = document.createElementNS(SVG, tag);
+    Object.keys(attributes).forEach(function (key) {
+      node.setAttribute(key, attributes[key]);
+    });
+    parent.appendChild(node);
+    return node;
+  }
+
+  function shortNumber(value) {
+    return String(Math.round(value * 100) / 100);
+  }
+
+  function when(seconds, range) {
+    var date = new Date(seconds * 1000);
+    return range === "7d" ? date.toLocaleDateString() : date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  }
+
+  function drawChart(panel, data) {
+    var chart = panel.chart;
+    chart.textContent = "";
+    var span = data.end - data.start;
+    var svg = svgNode(chart, "svg", { viewBox: "0 0 320 80", preserveAspectRatio: "none", role: "img" });
+    var summary = "";
+    if (data.kind === "number") {
+      var low = data.min;
+      var height = data.max - data.min || 1;
+      var run = [];
+      var flush = function () {
+        if (run.length) {
+          svgNode(svg, "polyline", { points: run.join(" "), fill: "none", stroke: "#2f7de1", "stroke-width": "2", "vector-effect": "non-scaling-stroke" });
+        }
+        run = [];
+      };
+      data.values.forEach(function (value, index) {
+        if (typeof value !== "number") {
+          flush();
+          return;
+        }
+        run.push((index * 320 / (data.values.length - 1)) + "," + (76 - (value - low) / height * 72));
+      });
+      flush();
+      summary = "Min " + shortNumber(data.min) + " \u00b7 max " + shortNumber(data.max);
+    } else if (data.segments.length) {
+      var colors = Object.create(null);
+      var palette = ["#d97706", "#059669", "#9333ea", "#dc2626"];
+      var next = 0;
+      colors.on = "#2f7de1";
+      colors.off = "#8b949e";
+      data.segments.forEach(function (segment) {
+        var value = String(segment[2]);
+        if (!colors[value]) {
+          colors[value] = palette[next % palette.length];
+          next += 1;
+        }
+        var rect = svgNode(svg, "rect", { x: (segment[0] - data.start) / span * 320, y: 24, height: 32, width: Math.max(0.5, (segment[1] - segment[0]) / span * 320), fill: colors[value] });
+        svgNode(rect, "title", {}).textContent = value + " from " + when(segment[0], panel.range);
+      });
+      summary = Object.keys(colors).filter(function (value) {
+        return data.segments.some(function (segment) { return String(segment[2]) === value; });
+      }).join(" \u00b7 ");
+    } else {
+      chart.textContent = "No history.";
+      return;
+    }
+    svg.setAttribute("aria-label", summary);
+    var line = addPart(chart, "div", "castellan-range");
+    line.textContent = when(data.start, panel.range) + " \u2192 now \u00b7 " + summary;
+  }
+
+  function requestHistory(panel) {
+    if (!port) {
+      panel.chart.textContent = "History needs the Castellan app.";
+      return;
+    }
+    var requestId = makeRequestId();
+    panel.requestId = requestId;
+    historyPending[requestId] = panel;
+    port.postMessage({ type: "castellan:history", request_id: requestId, entity_id: panel.entityId, range: panel.range });
+  }
+
+  function buildHistoryPanel(node, entityId) {
+    var box = addPart(node, "div", "castellan-history");
+    var panel = { entityId: entityId, range: node.getAttribute("data-castellan-range") === "7d" ? "7d" : "24h" };
+    var bar = addPart(box, "div", "castellan-tabs");
+    var buttons = Object.keys(RANGES).map(function (range) {
+      var button = makeButton("castellan-tab", RANGES[range]);
+      button.setAttribute("aria-selected", range === panel.range ? "true" : "false");
+      button.addEventListener("click", function () {
+        panel.range = range;
+        buttons.forEach(function (other) {
+          other.setAttribute("aria-selected", other === button ? "true" : "false");
+        });
+        panel.chart.textContent = "Loading\u2026";
+        requestHistory(panel);
+      });
+      bar.appendChild(button);
+      return button;
+    });
+    panel.chart = addPart(box, "div", "castellan-chart");
+    panel.chart.textContent = "Loading\u2026";
+    panel.box = box;
+    requestHistory(panel);
+    setInterval(function () {
+      if (box.offsetParent !== null) {
+        requestHistory(panel);
+      }
+    }, 300000);
+    return panel;
+  }
+
+  // Tiles and gauges open their history on demand.
+  function addHistoryToggle(node, entityId) {
+    var panel = null;
+    var button = makeButton("castellan-more", "History");
+    button.setAttribute("aria-expanded", "false");
+    node.appendChild(button);
+    function toggle() {
+      var open = button.getAttribute("aria-expanded") !== "true";
+      button.setAttribute("aria-expanded", open ? "true" : "false");
+      if (!panel) {
+        panel = buildHistoryPanel(node, entityId);
+      } else {
+        setHidden(panel.box, "section", !open);
+        if (open) {
+          requestHistory(panel);
+        }
+      }
+    }
+    node.addEventListener("click", function (event) {
+      var target = event.target;
+      if (target === button || !(target.closest && target.closest("button, .castellan-history"))) {
+        toggle();
+      }
+    });
+  }
+
   // Widgets are built only from text and fixed elements; author strings never
   // become markup.
   function buildWidgets() {
@@ -345,7 +486,7 @@
         continue;
       }
       var entityId = String(node.getAttribute("data-castellan-entity") || "");
-      if ((kind !== "tile" && kind !== "toggle" && kind !== "gauge") || !ENTITY_RE.test(entityId)) {
+      if ((kind !== "tile" && kind !== "toggle" && kind !== "gauge" && kind !== "history") || !ENTITY_RE.test(entityId)) {
         continue;
       }
       node.textContent = "";
@@ -366,6 +507,11 @@
       parts.note = addPart(node, "span", "castellan-note");
       if (parts.button) {
         addPart(node, "span", "castellan-note").setAttribute("data-castellan-message-for", entityId);
+      }
+      if (kind === "history") {
+        buildHistoryPanel(node, entityId);
+      } else if (kind !== "toggle" && node.getAttribute("data-castellan-history") !== "off") {
+        addHistoryToggle(node, entityId);
       }
       node.castellanParts = parts;
     }
@@ -520,6 +666,20 @@
     if (data.type === "castellan:connection") {
       connected = data.ok === true;
       apply();
+      return;
+    }
+    if (data.type === "castellan:history-result") {
+      var panel = historyPending[data.request_id];
+      delete historyPending[data.request_id];
+      if (!panel || panel.requestId !== data.request_id) {
+        return;
+      }
+      var history = data.data;
+      if (data.ok === true && history && (Array.isArray(history.values) || Array.isArray(history.segments))) {
+        drawChart(panel, history);
+      } else {
+        panel.chart.textContent = "History is not available.";
+      }
       return;
     }
     if (data.type === "castellan:action-result") {

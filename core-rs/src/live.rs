@@ -384,7 +384,21 @@ async fn resolve_binding(
     }
 }
 
-async fn load_connection(
+/// `(site_id, entity_id)` behind a binding if `user` may currently see it.
+pub(crate) async fn visible_binding(
+    state: &AppState,
+    user: &UserView,
+    binding: &str,
+    scope: &DashboardScope,
+) -> Result<Option<(String, String)>, AppError> {
+    let mut conn = state.pool.acquire().await?;
+    let resolved = resolve_binding(&mut conn, user, binding, scope).await?;
+    Ok(resolved.and_then(|(site_id, _)| {
+        parse_binding(binding).map(|(_, entity)| (site_id, entity.to_string()))
+    }))
+}
+
+pub(crate) async fn load_connection(
     state: &AppState,
     site_id: &str,
 ) -> Result<Option<(String, Zeroizing<String>)>, AppError> {

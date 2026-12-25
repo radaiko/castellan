@@ -1,0 +1,211 @@
+//! Read-only history for bound dashboard entities: the same per-viewer
+//! visibility rules as live values, one capped GET to Home Assistant and
+//! server-side downsampling. Only timestamps and states leave the server.
+//! Source-available, All Rights Reserved (see LICENSE).
+
+use serde_json::{json, Value};
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
+
+use crate::connector;
+use crate::dashboards::DashboardScope;
+use crate::error::AppError;
+use crate::models::UserView;
+use crate::state::AppState;
+
+const BUCKETS: usize = 160;
+const MAX_SEGMENTS: usize = 200;
+
+fn forbidden() -> AppError {
+    AppError::Forbidden("entity not visible".to_string())
+}
+
+fn range_seconds(range: &str) -> Option<i64> {
+    match range {
+        "24h" => Some(24 * 3600),
+        "7d" => Some(7 * 24 * 3600),
+        _ => None,
+    }
+}
+
+/// History of one entity bound in this dashboard, for a viewer who may see it.
+pub async fn dashboard_history(
+    state: &AppState,
+    dashboard_html: &str,
+    scope: &DashboardScope,
+    user: &UserView,
+    binding: &str,
+    range: &str,
+) -> Result<Value, AppError> {
+    let Some(seconds) = range_seconds(range) else {
+        return Err(AppError::Unprocessable("range must be 24h or 7d".into()));
+    };
+    let sanitized = crate::routes::dashboards::sanitize_dashboard_html(dashboard_html);
+    if !crate::live::extract_entity_ids(&sanitized)
+        .iter()
+        .any(|id| id == binding)
+    {
+        return Err(AppError::Unprocessable(
+            "entity_id is not bound in this dashboard".into(),
+        ));
+    }
+    let _slot = state.try_history_slot()?;
+    let (site_id, entity_id) = crate::live::visible_binding(state, user, binding, scope)
+        .await?
+        .ok_or_else(forbidden)?;
+    let Some((url, token)) = crate::live::load_connection(state, &site_id).await? else {
+        return Err(AppError::Internal(
+            "Home Assistant connection for this site is not configured".into(),
+        ));
+    };
+    let end = OffsetDateTime::now_utc().unix_timestamp();
+    let start = end - seconds;
+    let raw = connector::fetch_history(&state.http, &url, token.as_str(), &entity_id, start, end)
+        .await
+        .map_err(|_| AppError::Internal("Home Assistant history request failed".into()))?;
+    // Access may have been revoked while Home Assistant was answering.
+    if crate::live::visible_binding(state, user, binding, scope).await?
+        != Some((site_id, entity_id))
+    {
+        return Err(forbidden());
+    }
+    Ok(summarize(&parse_points(&raw), start, end))
+}
+
+/// `(unix seconds, state)` in time order.
+fn parse_points(raw: &Value) -> Vec<(i64, String)> {
+    let mut points: Vec<(i64, String)> = raw
+        .get(0)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let state = item.get("state")?.as_str()?;
+            let at = item
+                .get("last_changed")
+                .or_else(|| item.get("last_updated"))?
+                .as_str()?;
+            let at = OffsetDateTime::parse(at, &Rfc3339).ok()?.unix_timestamp();
+            Some((at, state.chars().take(64).collect()))
+        })
+        .collect();
+    points.sort_by_key(|point| point.0);
+    points
+}
+
+fn missing(state: &str) -> bool {
+    matches!(state, "unavailable" | "unknown" | "")
+}
+
+/// Numbers become time-weighted averages per bucket (`null` for gaps), other
+/// states become a timeline of `[from, to, state]` segments.
+fn summarize(points: &[(i64, String)], start: i64, end: i64) -> Value {
+    // Each state holds until the next change.
+    let spans: Vec<(i64, i64, &str)> = points
+        .iter()
+        .enumerate()
+        .filter_map(|(index, (at, state))| {
+            let from = (*at).max(start);
+            let to = points.get(index + 1).map_or(end, |next| next.0).min(end);
+            (to > from).then_some((from, to, state.as_str()))
+        })
+        .collect();
+    let number = |state: &str| state.parse::<f64>().ok().filter(|v| v.is_finite());
+    let numeric = spans.iter().any(|span| !missing(span.2))
+        && spans
+            .iter()
+            .all(|span| missing(span.2) || number(span.2).is_some());
+    if !numeric {
+        let mut segments: Vec<(i64, i64, &str)> = Vec::new();
+        for span in spans {
+            match segments.last_mut() {
+                Some(last) if last.2 == span.2 => last.1 = span.1,
+                _ => segments.push(span),
+            }
+        }
+        let truncated = segments.len() > MAX_SEGMENTS;
+        let skip = segments.len().saturating_sub(MAX_SEGMENTS);
+        let segments: Vec<Value> = segments
+            .into_iter()
+            .skip(skip)
+            .map(|(from, to, state)| json!([from, to, state]))
+            .collect();
+        return json!({ "kind": "state", "start": start, "end": end,
+                       "segments": segments, "truncated": truncated });
+    }
+
+    let width = (end - start) as f64 / BUCKETS as f64;
+    let mut sums = [0f64; BUCKETS];
+    let mut weights = [0f64; BUCKETS];
+    let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
+    for (from, to, state) in spans {
+        let Some(value) = number(state) else { continue };
+        min = min.min(value);
+        max = max.max(value);
+        let first = (((from - start) as f64 / width) as usize).min(BUCKETS - 1);
+        for index in first..BUCKETS {
+            let low = start as f64 + index as f64 * width;
+            let overlap = (to as f64).min(low + width) - (from as f64).max(low);
+            if overlap <= 0.0 {
+                if low >= to as f64 {
+                    break;
+                }
+                continue;
+            }
+            sums[index] += value * overlap;
+            weights[index] += overlap;
+        }
+    }
+    let values: Vec<Value> = (0..BUCKETS)
+        .map(|i| match weights[i] > 0.0 {
+            true => json!(sums[i] / weights[i]),
+            false => Value::Null,
+        })
+        .collect();
+    json!({ "kind": "number", "start": start, "end": end,
+            "min": min, "max": max, "values": values })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn points(items: &[(i64, &str)]) -> Vec<(i64, String)> {
+        items.iter().map(|(t, s)| (*t, s.to_string())).collect()
+    }
+
+    #[test]
+    fn numbers_are_time_weighted_with_gaps() {
+        let out = summarize(
+            &points(&[(0, "10"), (400, "20"), (800, "unavailable")]),
+            0,
+            1600,
+        );
+        assert_eq!(out["kind"], "number");
+        assert_eq!(out["min"], 10.0);
+        assert_eq!(out["max"], 20.0);
+        assert_eq!(out["values"].as_array().unwrap().len(), BUCKETS);
+        assert_eq!(out["values"][0], 10.0);
+        assert_eq!(out["values"][45], 20.0);
+        assert!(out["values"][120].is_null());
+    }
+
+    #[test]
+    fn states_become_merged_bounded_segments() {
+        let out = summarize(&points(&[(-50, "off"), (10, "off"), (20, "on")]), 0, 100);
+        assert_eq!(out["segments"], json!([[0, 20, "off"], [20, 100, "on"]]));
+        let many: Vec<(i64, String)> = (0..500)
+            .map(|i| (i, if i % 2 == 0 { "on" } else { "off" }.to_string()))
+            .collect();
+        let out = summarize(&many, 0, 500);
+        assert_eq!(out["segments"].as_array().unwrap().len(), MAX_SEGMENTS);
+        assert_eq!(out["truncated"], true);
+    }
+
+    #[test]
+    fn only_timestamps_and_states_are_read() {
+        let raw = json!([[{"state": "1", "last_changed": "1970-01-01T00:01:00+00:00",
+                           "attributes": {"secret": "x"}}, {"state": 5}]]);
+        assert_eq!(parse_points(&raw), points(&[(60, "1")]));
+    }
+}
