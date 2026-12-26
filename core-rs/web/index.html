@@ -15,7 +15,6 @@
   <main id="login-view" class="login-view">
     <section class="login-card" aria-labelledby="login-heading">
       <h1 id="login-heading">Castellan</h1>
-      <p class="subtitle">Sign in to the Castellan administration console.</p>
       <form id="login-form">
         <div class="field">
           <label for="login-username">Username</label>
@@ -30,24 +29,23 @@
           <button id="login-submit" type="submit" class="btn primary">Sign in</button>
         </div>
       </form>
-      <p class="muted">Accounts are created by an administrator. Sessions use a secure server-side cookie.</p>
     </section>
   </main>
 
   <main id="setup-view" class="login-view" hidden>
     <section class="login-card" aria-labelledby="setup-heading">
       <h1 id="setup-heading">Set up Castellan</h1>
-      <p class="subtitle">Create the first administrator account to finish onboarding.</p>
+      <p class="subtitle">Create the administrator account.</p>
       <form id="setup-form">
         <div class="field">
           <label for="setup-username">Username</label>
           <input id="setup-username" name="username" type="text" minlength="3" maxlength="32" pattern="[a-z0-9][a-z0-9._-]{2,31}" autocomplete="username" required>
-          <p class="hint">3-32 characters: lowercase letters, digits, underscore, hyphen or dot; starts with a letter or digit.</p>
+          <p class="hint">3-32 characters: a-z, 0-9, dot, hyphen, underscore.</p>
         </div>
         <div class="field">
           <label for="setup-password">Password</label>
           <input id="setup-password" name="password" type="password" minlength="10" maxlength="256" autocomplete="new-password" required>
-          <p class="hint">10-256 characters. Never logged or displayed after submission.</p>
+          <p class="hint">10-256 characters.</p>
         </div>
         <div class="field">
           <label for="setup-confirm">Confirm password</label>
@@ -58,7 +56,6 @@
           <button id="setup-submit" type="submit" class="btn primary">Create administrator</button>
         </div>
       </form>
-      <p class="muted">This setup is available only while Castellan has no user accounts. After the first administrator is created, onboarding closes permanently.</p>
     </section>
   </main>
 
@@ -153,7 +150,6 @@
 
         <section id="page-settings" class="app-page" aria-labelledby="settings-heading" tabindex="0" hidden>
           <h1 id="settings-heading" class="page-heading">Settings</h1>
-          <p class="muted">Manage sites and devices, buckets, users and groups, API tokens and your account.</p>
 
           <div class="settings-layout">
             <div class="tabs settings-tabs" role="tablist" aria-label="Settings sections" aria-orientation="vertical">
@@ -169,17 +165,15 @@
             <div class="settings-panels">
               <section id="section-sites" class="panel settings-panel" role="tabpanel" aria-labelledby="sites-heading" tabindex="0">
                 <h2 id="sites-heading">Sites &amp; Devices</h2>
-                <p class="muted">Visible sites and the devices you are allowed to see. Non-admin users see only devices whose bucket grants them an effective viewer or interacter role (direct user role or via a group role); bucket roles never inherit.</p>
 
                 <div id="sites-list" class="list-container"></div>
                 <div id="sites-pager" class="pager"></div>
 
                 <div id="site-admin" class="panel-block admin-only" hidden>
                   <div class="section-head">
-                    <h3>Add site</h3>
+                    <h3 class="sr-only">Add site</h3>
                     <button id="site-toggle" type="button" class="btn primary disclosure-toggle" aria-expanded="false" aria-controls="site-form-body" data-closed-label="Add site" data-open-label="Close form">Add site</button>
                   </div>
-                  <p class="hint">Creating a site immediately starts a read-only sync. The Home Assistant long-lived token is encrypted in the database (AES-256-GCM) and never shown again.</p>
                   <div id="site-form-body" class="disclosure">
                     <div class="disclosure-inner">
                       <form id="site-form">
@@ -195,7 +189,7 @@
                       <div class="field">
                         <label for="site-token">Home Assistant long-lived token</label>
                         <input id="site-token" type="password" autocomplete="new-password" aria-describedby="site-token-hint" required>
-                        <p id="site-token-hint" class="hint">Paste the token from Home Assistant (profile, Security, Long-lived access tokens). It is encrypted before storage and never returned by the API.</p>
+                        <p id="site-token-hint" class="hint">Home Assistant: profile, Security, Long-lived access tokens. Stored encrypted.</p>
                       </div>
                     </div>
                     <p id="site-error" class="form-error" role="alert" hidden></p>
@@ -208,7 +202,6 @@
                 </div>
 
                 <h3 id="devices-title">Devices</h3>
-                <p class="hint">Select a site above to list its visible devices. Search by name, device ID, manufacturer, model, area, floor or entity name, then narrow with the filters. Administrators can move a device to a bucket and read the assignment back.</p>
                 <div id="device-filter-bar" class="filter-bar" hidden>
                   <div class="field filter-search">
                     <label for="device-search">Search devices</label>
@@ -237,7 +230,6 @@
 
               <section id="section-dashboards" class="panel settings-panel admin-only" role="tabpanel" aria-labelledby="dashboards-settings-heading" tabindex="0" hidden>
                 <h2 id="dashboards-settings-heading">Dashboards</h2>
-                <p class="muted">Create, edit and delete dashboards here. The sidebar shows visible dashboards under Dashboards; clicking one opens it edge-to-edge without the Castellan header or technical notices.</p>
 
                 <div id="dashboards-list" class="list-container"></div>
                 <div id="dashboards-pager" class="pager"></div>
@@ -259,14 +251,13 @@
                       <div class="field">
                         <label for="dashboard-slug">Slug (optional)</label>
                         <input id="dashboard-slug" type="text" maxlength="80" pattern="[a-z0-9-]+" aria-describedby="dashboard-slug-hint">
-                        <p id="dashboard-slug-hint" class="hint">Lowercase letters, digits and hyphens only; 1-80 characters. Generated automatically if left blank on create. An existing slug cannot be cleared; enter a new slug to change it.</p>
+                        <p id="dashboard-slug-hint" class="hint">a-z, 0-9 and hyphens. Blank generates one. An existing slug cannot be cleared.</p>
                       </div>
                     </div>
                     <div class="field">
                       <label for="dashboard-html">Dashboard HTML (live bindings supported; custom scripts are blocked)</label>
                       <textarea id="dashboard-html" rows="12" spellcheck="false" required></textarea>
-                      <p class="hint">Ready-made widgets: &lt;div data-castellan-widget="tile" data-castellan-entity="sensor.example"&gt;&lt;/div&gt; (also toggle and gauge), grouped in &lt;section data-castellan-widget="card" data-castellan-label="Kitchen"&gt;. Gauges take data-castellan-min and -max; warnings use data-castellan-warn-above, -warn-below or -warn-state.</p>
-                      <p class="hint">Bind live text with data-castellan-entity="sensor.example" or, to disambiguate the same entity id across sites, data-castellan-entity="site_id:sensor.example" (optional data-castellan-field="attributes.brightness" or "state"). Add data-castellan-decimals="1" to a bound element to round numeric values to that many decimals while non-numeric text stays unchanged. Bind controls with data-castellan-entity="switch.example" data-castellan-action="toggle" (also turn_on / turn_off for switch, light, fan, input_boolean), optionally site-qualified as site_id:switch.example. Unqualified bindings resolve only when the entity id is unambiguous among the viewer's visible sites; qualified bindings always target the specified site. Readers see values; only role holders with interacter can control. Dashboard HTML is parsed and strictly allowlist-sanitized when served (scripts, event handlers, links with URLs, meta refreshes, frames, objects, forms and external resources are dropped); the editor keeps your original source. Live updates and actions use a dedicated channel-authenticated MessagePort, not opaque-origin window messages.</p>
+                      <p class="hint">Widgets: data-castellan-widget="tile", toggle, gauge, history, slider, list or card, with data-castellan-entity="sensor.example". Several sites: site_id:sensor.example. Round with data-castellan-decimals="1". Scripts are removed. Full guide: docs/dashboard-guide.md or the MCP tool get_dashboard_guide.</p>
                     </div>
                     <fieldset class="group-picker">
                       <legend>Sharing</legend>
@@ -274,10 +265,9 @@
                         <input id="dashboard-public" type="checkbox">
                         Free-for-all: share with all active signed-in users
                       </label>
-                      <p class="hint">Free-for-all access and selected-group sharing are mutually exclusive. Free-for-all dashboards are visible to every active authenticated account.</p>
                       <p class="hint">Or share with selected groups:</p>
                       <div id="dashboard-groups" class="checkbox-list"></div>
-                      <p id="dashboard-disclosure" class="warning">Warning: dashboard HTML is admin-authored content and can embed literal copied privileged Home Assistant data. Live bindings are permission-filtered per user, but literal text in the HTML is shared with every member of the selected groups and, for free-for-all dashboards, every active signed-in user, independent of device permissions. Sharing must be deliberate and is never automatic.</p>
+                      <p id="dashboard-disclosure" class="warning">Text typed into the HTML is visible to everyone you share with, whatever their device permissions. Sharing is never automatic.</p>
                       <label class="checkbox-label" for="dashboard-ack">
                         <input id="dashboard-ack" type="checkbox">
                         I acknowledge that sharing this dashboard HTML may disclose copied privileged data to the selected groups and/or all active signed-in users
@@ -297,11 +287,11 @@
 
               <section id="section-buckets" class="panel settings-panel admin-only" role="tabpanel" aria-labelledby="buckets-heading" tabindex="0" hidden>
                 <h2 id="buckets-heading">Buckets</h2>
-                <p class="muted">Every device belongs to exactly one bucket. Assign viewer or interacter roles to users or groups directly on each bucket; effective access is the highest of direct and group roles (interacter beats viewer). Roles never inherit from parent buckets and users with no effective role cannot see that bucket's devices. Administrators see all present devices and entities; control still requires a present device (entity links without a device are read-only).</p>
+                <p class="muted">Each device is in one bucket. Roles are set per bucket and are not inherited.</p>
 
                 <div class="panel-block">
                   <div class="section-head">
-                    <h3>Create bucket</h3>
+                    <h3 class="sr-only">Create bucket</h3>
                     <button id="bucket-toggle" type="button" class="btn primary disclosure-toggle" aria-expanded="false" aria-controls="bucket-form-body" data-closed-label="New bucket" data-open-label="Close form">New bucket</button>
                   </div>
                   <div id="bucket-form-body" class="disclosure">
@@ -327,7 +317,6 @@
                 </div>
 
                 <h3>Device buckets</h3>
-                <p class="hint">Buckets are shown as a tree. The built-in Unassigned bucket receives new and returning devices until an administrator assigns them explicitly.</p>
                 <div id="buckets-list" class="list-container"></div>
               </section>
 
@@ -340,7 +329,7 @@
 
                 <div class="panel-block">
                   <div class="section-head">
-                    <h4>Create user</h4>
+                    <h4 class="sr-only">Create user</h4>
                     <button id="user-toggle" type="button" class="btn primary disclosure-toggle" aria-expanded="false" aria-controls="user-form-body" data-closed-label="New user" data-open-label="Close form">New user</button>
                   </div>
                   <div id="user-form-body" class="disclosure">
@@ -350,7 +339,7 @@
                       <div class="field">
                         <label for="user-username">Username</label>
                         <input id="user-username" type="text" minlength="3" maxlength="32" pattern="[a-z0-9][a-z0-9._-]{2,31}" autocomplete="off" required>
-                        <p class="hint">3-32 characters: lowercase letters, digits, underscore, hyphen or dot; starts with a letter or digit.</p>
+                        <p class="hint">3-32 characters: a-z, 0-9, dot, hyphen, underscore.</p>
                       </div>
                       <div class="field">
                         <label for="user-display-name">Display name (optional)</label>
@@ -359,7 +348,7 @@
                       <div class="field">
                         <label for="user-password">Password</label>
                         <input id="user-password" type="password" minlength="10" maxlength="256" autocomplete="new-password" required>
-                        <p class="hint">10-256 characters. Never logged or displayed after submission.</p>
+                        <p class="hint">10-256 characters.</p>
                       </div>
                     </div>
                     <label class="checkbox-label" for="user-is-admin">
@@ -381,7 +370,7 @@
 
                 <div class="panel-block">
                   <div class="section-head">
-                    <h4>Create group</h4>
+                    <h4 class="sr-only">Create group</h4>
                     <button id="group-toggle" type="button" class="btn primary disclosure-toggle" aria-expanded="false" aria-controls="group-form-body" data-closed-label="New group" data-open-label="Close form">New group</button>
                   </div>
                   <div id="group-form-body" class="disclosure">
@@ -415,7 +404,7 @@
                       <label for="add-member-user">Add user to group</label>
                       <select id="add-member-user" required></select>
                     </div>
-                    <p class="warning">Warning: adding a member grants that user every bucket role assigned to the group (device visibility, and control where the group has an interacter role), as well as device access from any direct role they already hold. Adding a member to a group that has shared dashboards also exposes the entire dashboard HTML (which may contain copied privileged data) to that member, independent of device permissions. Adding members is deliberate and is never automatic.</p>
+                    <p class="warning">A new member gets the group's bucket roles and sees its shared dashboards, including any data typed into them. Adding is never automatic.</p>
                     <label class="checkbox-label" for="add-member-ack">
                       <input id="add-member-ack" type="checkbox">
                       I acknowledge that adding this member grants the group's bucket roles and may disclose shared dashboard HTML content
@@ -431,11 +420,11 @@
 
               <section id="section-tokens" class="panel settings-panel" role="tabpanel" aria-labelledby="tokens-heading" tabindex="0" hidden>
                 <h2 id="tokens-heading">API Tokens</h2>
-                <p class="muted">Scoped tokens for the REST API and MCP endpoint. Only metadata is listed; a token's plaintext is returned once at creation and never stored or shown again.</p>
+                <p class="muted">For the REST API and MCP.</p>
 
                 <div id="token-reveal" class="token-reveal" role="region" aria-labelledby="token-reveal-heading" hidden>
                   <h3 id="token-reveal-heading">New API token</h3>
-                  <p class="warning">This token is shown only once and will not be displayed again. Copy it now and store it securely. This page does not save it and clears it when you navigate, sign out or reload.</p>
+                  <p class="warning">Copy it now. It is shown only once.</p>
                   <label for="new-token-field">API token (plaintext, shown once)</label>
                   <div class="token-row">
                     <input id="new-token-field" type="text" readonly autocomplete="off" spellcheck="false">
@@ -447,7 +436,7 @@
 
                 <div class="panel-block">
                   <div class="section-head">
-                    <h3>Create token</h3>
+                    <h3 class="sr-only">Create token</h3>
                     <button id="token-toggle" type="button" class="btn primary disclosure-toggle" aria-expanded="false" aria-controls="token-form-body" data-closed-label="New token" data-open-label="Close form">New token</button>
                   </div>
                   <div id="token-form-body" class="disclosure">
@@ -497,7 +486,7 @@
                 <p class="signed-in">Signed in as <span id="account-user"></span>.</p>
                 <div class="panel-block">
                   <h3>Change password</h3>
-                  <p class="hint">Changing your password revokes all other sessions and all of your API tokens. Your current session stays signed in.</p>
+                  <p class="hint">This signs out your other sessions and revokes your API tokens.</p>
                   <form id="password-form">
                     <div class="field">
                       <label for="password-current">Current password</label>

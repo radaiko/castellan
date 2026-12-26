@@ -377,7 +377,7 @@
       var run = [];
       var flush = function () {
         if (run.length) {
-          svgNode(svg, "polyline", { points: run.join(" "), fill: "none", stroke: "#2f7de1", "stroke-width": "2", "vector-effect": "non-scaling-stroke" });
+          svgNode(svg, "polyline", { points: run.join(" "), fill: "none", stroke: "currentColor", "stroke-width": "2", "vector-effect": "non-scaling-stroke" });
         }
         run = [];
       };
@@ -394,7 +394,7 @@
       var colors = Object.create(null);
       var palette = ["#d97706", "#059669", "#9333ea", "#dc2626"];
       var next = 0;
-      colors.on = "#2f7de1";
+      colors.on = "currentColor";
       colors.off = "#8b949e";
       data.segments.forEach(function (segment) {
         var value = String(segment[2]);
