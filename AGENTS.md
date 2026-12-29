@@ -69,7 +69,7 @@ The lead plans and checks, but does not write the code. Docs and agent config it
 6. **Fix** findings through the coder (after two rounds, the lead fixes them itself). Every new
    commit, including an update from `main`, needs a new Codex review.
 7. **Merge** without asking the owner, when Codex approved the current head SHA, CI passes on it,
-   all review threads are resolved and the PR is mergeable. Squash and pin the head
+   all review threads are resolved, the branch is up to date with `main` and the PR is mergeable. Squash and pin the head
    (`gh pr merge <n> --squash --match-head-commit <sha>`). Never use `--admin` to get past branch
    protection.
 
@@ -77,9 +77,11 @@ If Pi or Codex is unavailable, stop and say so. Do not swap in another model, an
 without the Codex approval. Outside T3 Code, use `pi -p --model litellm/deepseek-cheap --thinking
 high` and `codex exec -m gpt-6.3-astra -c model_reasoning_effort=high` with the same briefs.
 
-Merging is not releasing. A `v*` tag publishes a container image: push one only when the owner asks.
+Merging is not releasing. A semantic version tag (`vX.Y.Z`) on a commit on `main` publishes a container
+image: push one only when the owner asks.
 
 ### Checks
 
 The dev checks above, plus `cargo audit` in `core-rs`. For changes under `core-rs/web/`, also run the
-browser tests; for container changes, also `scripts/container-smoke.sh`.
+browser tests; for container changes, also build the image and smoke test it from the repo root:
+`docker build -t castellan-core:dev . && scripts/container-smoke.sh castellan-core:dev`.
