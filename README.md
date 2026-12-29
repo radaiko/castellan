@@ -6,10 +6,8 @@
 > No licence is granted to use, copy, modify, fork, distribute or create
 > derivative works. See [LICENSE](LICENSE).
 
-Castellan is a planned source-available federation and control plane in front of
-multiple unmodified Home Assistant instances: user/group permissions,
-permission-aware entity mirroring, custom dashboards/widgets, and fleet
-management (updates, backups, health).
+Castellan is a source-available front door to a shared home's Home Assistant
+instances: each person sees and controls only the devices they are allowed to.
 
 - User guide (installation, first admin, sites, buckets and device visibility, users/groups, dashboards, API tokens and MCP): [docs/USER_GUIDE.md](docs/USER_GUIDE.md)
 - Requirements and roadmap: [PLAN.md](PLAN.md)
