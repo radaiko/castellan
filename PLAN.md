@@ -14,12 +14,12 @@ everything else is a proposal until confirmed.
 
 ## Purpose (owner decision)
 
-Four families live in one home. Not everyone may see everything or control
+Several households share one home. Not everyone may see everything or control
 everything. Castellan gives each person safe, limited access to the home's
 devices.
 
-The home currently runs two Home Assistant instances ("Wohnung" and "Haus").
-Users see one Castellan, not two instances.
+The home may run more than one Home Assistant instance. Users see one
+Castellan, not separate instances.
 
 ## Users
 
@@ -29,8 +29,8 @@ Users see one Castellan, not two instances.
   allow.
 - **Guest**: limited access, to be defined.
 
-Restricted users exist only in Castellan and have no Home Assistant account
-(owner decision).
+A user who exists only in Castellan has no Home Assistant permission (owner
+decision).
 
 ## The main job (owner decision)
 
@@ -49,14 +49,16 @@ another feature, this wins. The main problem today is UI/UX.
 | R6 | **Current state** | A change made at a wall switch shows on an open screen within 2 seconds. | Polled |
 | R7 | **Plain UI** | No URLs, token variable names or raw timestamps on everyday screens. A family member needs no instructions to switch a light. | Not met |
 
-Every permission rule is enforced by the server and has a test that shows the
-denied case.
+Every permission rule is enforced by the server, fails closed and has a test
+that shows the denied case. The audit log (R5) is append-only and also records
+denied attempts with the reason.
 
 ## Permission model
 
-Keep buckets: each device is in at most one bucket, and a user or group is
-`viewer` or `interacter` of a bucket. The highest role wins; no role means no
-access. A group per family plus buckets for private and shared areas covers the
+Keep buckets: every device is in exactly one bucket (`Unassigned` until moved),
+and a user or group is `viewer` or `interacter` of a bucket. The highest role
+wins. For non-admins, no role means no access. Administrators see and control
+without bucket roles. Roles are not inherited from parent buckets. A group per household plus buckets for private and shared areas covers the
 purpose above.
 
 Not planned for version 1: deny rules, schedules, custom roles, per-entity
@@ -65,9 +67,11 @@ grants. Add one only when a real case cannot be expressed with buckets.
 ## Security precondition
 
 Castellan's limits hold only if restricted users cannot reach Home Assistant
-directly. Having no Home Assistant account is required. Any Home Assistant login
-that needs no password (for example trusted networks) must also be off for their
-devices. Home Assistant remains the execution engine and keeps working without
+directly. Proposed: they have no Home Assistant account, any login that needs no
+password (for example trusted networks) is off for their devices, and where
+possible the network blocks their devices from Home Assistant. These limits
+protect privacy within a household setting; they are not hard isolation between
+tenants, which needs separate Home Assistant instances and networks. Home Assistant remains the execution engine and keeps working without
 Castellan.
 
 ## Not in version 1
@@ -93,8 +97,10 @@ that makes the result simpler.
 
 ## Constraints
 
-- Rust (axum + sqlx, SQLite) in `core-rs/`; agentless read-only sync; site
-  tokens referenced by `token_env`.
+- Rust (axum + sqlx, SQLite) in `core-rs/`; agentless read-only sync.
+- Site tokens entered in the UI are stored encrypted in the database, with the
+  key outside it; `token_env` references are legacy support. `AGENTS.md` still
+  says tokens are never stored in the database; see open question 7.
 - State changes only through the allowlisted action path (`AGENTS.md`).
 - Source-available, All Rights Reserved (`LICENSE`); not open source.
 
@@ -109,3 +115,4 @@ that makes the result simpler.
 4. What may a guest do, and for how long?
 5. Phones only, or also shared wall tablets?
 6. Is access from outside the home needed?
+7. Confirm encrypted token storage as the rule, so `AGENTS.md` can be updated.
