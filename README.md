@@ -6,13 +6,12 @@
 > No licence is granted to use, copy, modify, fork, distribute or create
 > derivative works. See [LICENSE](LICENSE).
 
-Castellan is a planned source-available federation and control plane in front of
-multiple unmodified Home Assistant instances: user/group permissions,
-permission-aware entity mirroring, custom dashboards/widgets, and fleet
-management (updates, backups, health).
+Castellan is a source-available front door to a shared home's Home Assistant
+instances. The goal is that each person sees and controls only the devices they
+are allowed to; static dashboard HTML is not yet filtered by device permissions.
 
 - User guide (installation, first admin, sites, buckets and device visibility, users/groups, dashboards, API tokens and MCP): [docs/USER_GUIDE.md](docs/USER_GUIDE.md)
-- Planning document: [PLAN.md](PLAN.md)
+- Requirements and roadmap: [PLAN.md](PLAN.md)
 - Licence: [LICENSE](LICENSE) (All Rights Reserved, review-only notice)
 - Contributing (prior permission and copyright assignment required for outside patches): [CONTRIBUTING.md](CONTRIBUTING.md)
 - CI: `.github/workflows/ci.yml` — fmt, clippy, tests, `cargo audit`, container build + hardened smoke test
@@ -28,8 +27,7 @@ live-dashboard action endpoint, which re-checks permissions and HA read-back).
 It also serves a minimal built-in admin/dashboard web UI from `/` (see
 **Built-in web UI** below).
 
-Not implemented yet (see `PLAN.md`): fine-grained allow/deny RBAC policy engine,
-mirroring, fleet updates, Mode B proxy, mobile shells.
+Version 1 requirements and what is postponed are in [PLAN.md](PLAN.md).
 
 ## Quick start (dev)
 
@@ -790,8 +788,8 @@ Tokens and Account subtabs):
   field notes that an existing slug cannot be cleared. Backend errors are
   displayed.
 - **Sites & Devices** — list visible sites (reduced `{id,name,ok}` for
-  non-admins), admin create-site form (name, URL, `token_env` name — never a
-  token), admin sync button, and selecting a site lists its visible devices.
+  non-admins), admin create-site form (name, URL, access token, stored
+  encrypted), admin sync button, and selecting a site lists its visible devices.
   Admins can move a device to a bucket (`GET/PUT
   /api/v1/sites/{id}/devices/{device_id}/bucket`) and the stored assignment is
   read back after saving. Non-admins get a read-only filtered view based on
@@ -840,8 +838,8 @@ call `POST /mcp` with `Authorization: Bearer <token>` and
 `Content-Type: application/json` (stateless streamable HTTP, JSON-RPC 2.0;
 `initialize`, `ping`, `tools/list`, `tools/call`). Revoke the token from the
 same tab when no longer needed; never commit tokens or place them in env files
-for Castellan (site HA tokens are referenced only by allowlisted `token_env`
-names).
+for Castellan (site HA tokens are entered in the UI and stored encrypted;
+allowlisted `token_env` names are legacy support).
 
 ## API
 
@@ -852,7 +850,7 @@ names).
 | GET | `/app.js` | built-in admin UI script |
 | GET | `/healthz` | readiness: reads SQLite schema tables (no write probe, no version disclosure) |
 | GET | `/api/v1/sites` | paginated visible sites (`limit`/`offset`); non-admins get reduced `{id,name,ok}` |
-| POST | `/api/v1/sites` | add site `{name,url,token_env}` and sync it (admin) |
+| POST | `/api/v1/sites` | add site `{name,url,token}` (or legacy `token_env`) and sync it (admin) |
 | GET | `/api/v1/sites/{id}` | site + status (404 if not visible; admin sees all; non-admins reduced) |
 | POST | `/api/v1/sites/{id}/sync` | re-sync one site (admin) |
 | GET | `/api/v1/sites/{id}/devices` | paginated visible present devices with area/floor names (admins see bucket_id/bucket_name); optional `q`, `area_id`, `floor_id`, `bucket_id` filters |
