@@ -12,7 +12,7 @@ permission-aware entity mirroring, custom dashboards/widgets, and fleet
 management (updates, backups, health).
 
 - User guide (installation, first admin, sites, buckets and device visibility, users/groups, dashboards, API tokens and MCP): [docs/USER_GUIDE.md](docs/USER_GUIDE.md)
-- Planning document: [PLAN.md](PLAN.md)
+- Requirements and roadmap: [PLAN.md](PLAN.md)
 - Licence: [LICENSE](LICENSE) (All Rights Reserved, review-only notice)
 - Contributing (prior permission and copyright assignment required for outside patches): [CONTRIBUTING.md](CONTRIBUTING.md)
 - CI: `.github/workflows/ci.yml` — fmt, clippy, tests, `cargo audit`, container build + hardened smoke test
@@ -28,8 +28,7 @@ live-dashboard action endpoint, which re-checks permissions and HA read-back).
 It also serves a minimal built-in admin/dashboard web UI from `/` (see
 **Built-in web UI** below).
 
-Not implemented yet (see `PLAN.md`): fine-grained allow/deny RBAC policy engine,
-mirroring, fleet updates, Mode B proxy, mobile shells.
+Version 1 requirements and what is postponed are in [PLAN.md](PLAN.md).
 
 ## Quick start (dev)
 
