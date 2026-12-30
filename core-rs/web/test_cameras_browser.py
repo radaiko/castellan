@@ -608,6 +608,24 @@ def test_visibility_and_pageshow_clear_camera_content_on_account_switch(camera_s
         card.wait_for(timeout=10000)
         assert CAMERA_NAME in admin_page.locator("#cameras-settings-list").inner_text()
 
+        # Restoring the tab as the same admin must keep only the selected
+        # Camera settings section visible after session revalidation.
+        set_document_hidden(admin_page, True)
+        set_document_hidden(admin_page, False)
+        admin_page.locator(
+            "#cameras-settings-list .camera-settings-card", has_text=CAMERA_NAME
+        ).wait_for(timeout=10000)
+        assert admin_page.locator("#section-cameras").is_visible()
+        for section_id in (
+            "section-sites",
+            "section-dashboards",
+            "section-buckets",
+            "section-users",
+            "section-tokens",
+            "section-account",
+        ):
+            assert admin_page.locator("#" + section_id).is_hidden(), section_id
+
         switch_context_account(admin_context, stack.base_url, CHILD_USER, CHILD_PASSWORD)
         set_document_hidden(admin_page, True)
         set_document_hidden(admin_page, False)
@@ -828,6 +846,170 @@ def test_persistent_snapshot_404_backs_off_across_tile_recreation(camera_stack: 
         assert len(snapshot_requests) == 2, snapshot_requests
         page.wait_for_timeout(1200)
         assert len(snapshot_requests) == 2, snapshot_requests
+        browser.close()
+
+    assert not page_errors, f"unexpected page errors: {page_errors}"
+
+
+def test_failed_save_verification_never_restores_previous_saved_message(camera_stack: Stack):
+    stack = camera_stack
+    create_user(stack, ADULT_USER, ADULT_PASSWORD, ADULT_NAME, "adult")
+    page_errors: list[str] = []
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True, args=["--no-sandbox"])
+        page = browser.new_page()
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+        login_app(page, stack.base_url, ADMIN_USER, ADMIN_PASSWORD)
+        page.locator('.side-nav-item[data-page="settings"]').click()
+        page.locator("#tab-cameras").click()
+        card = page.locator("#cameras-settings-list .camera-settings-card", has_text=CAMERA_NAME)
+        card.wait_for(timeout=10000)
+        adult_chip = card.locator(".chip-toggle", has_text=ADULT_NAME)
+        status = card.locator(".camera-save-status")
+
+        adult_chip.click()
+        card.locator("button.camera-save-btn").click()
+        status.filter(has_text="Saved. Server shows: Indoor; 1 can see it.").wait_for(timeout=10000)
+
+        fail_reads = {"fail": True}
+
+        def failing_cameras(route):
+            if route.request.method == "GET" and fail_reads["fail"]:
+                route.fulfill(
+                    status=500,
+                    content_type="application/json",
+                    body=json.dumps({"error": "internal", "message": "read-back unavailable"}),
+                )
+            else:
+                route.continue_()
+
+        page.route("**/api/v1/cameras", failing_cameras)
+        adult_chip.click()
+        assert card.locator(".camera-summary").inner_text() == "Nobody can see it yet"
+        card.locator("button.camera-save-btn").click()
+        error = card.locator(".camera-save-error")
+        error.wait_for(state="visible", timeout=10000)
+        assert "Could not verify saved camera settings" in error.inner_text()
+        assert status.inner_text() == "Not verified"
+
+        # Toggling back to the old server state without saving must not bring
+        # back the previous "Saved" confirmation while server state is unknown.
+        adult_chip.click()
+        page.wait_for_timeout(150)
+        assert "Saved" not in status.inner_text()
+        assert status.inner_text() == "Not verified"
+
+        fail_reads["fail"] = False
+        card.locator("button.camera-save-btn").click()
+        status.filter(has_text="Saved. Server shows: Indoor; 1 can see it.").wait_for(timeout=10000)
+        assert card.locator(".camera-save-error").is_hidden()
+        page.unroute("**/api/v1/cameras")
+        browser.close()
+
+    assert not page_errors, f"unexpected page errors: {page_errors}"
+
+
+def test_403_camera_errors_clear_content_and_revalidate_session(camera_stack: Stack):
+    stack = camera_stack
+    create_user(stack, ADULT_USER, ADULT_PASSWORD, ADULT_NAME, "adult")
+    page_errors: list[str] = []
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True, args=["--no-sandbox"])
+        page = browser.new_page()
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+        auth_me_calls: list[str] = []
+        page.on("request", lambda req: auth_me_calls.append(req.url) if req.url.endswith("/api/v1/auth/me") else None)
+        login_app(page, stack.base_url, ADMIN_USER, ADMIN_PASSWORD)
+
+        def open_camera_settings():
+            page.locator('.side-nav-item[data-page="settings"]').click()
+            page.locator("#tab-cameras").click()
+            card = page.locator("#cameras-settings-list .camera-settings-card", has_text=CAMERA_NAME)
+            card.wait_for(timeout=10000)
+            return card
+
+        def wait_for_auth_recheck(before_count: int):
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                if len(auth_me_calls) > before_count:
+                    return
+                page.wait_for_timeout(50)
+            raise AssertionError("session was not revalidated after camera 403")
+
+        card = open_camera_settings()
+
+        # 403 on save verification clears the cards and revalidates the session.
+        def forbidden_cameras(route):
+            if route.request.method == "GET":
+                route.fulfill(
+                    status=403,
+                    content_type="application/json",
+                    body=json.dumps({"error": "forbidden", "message": "admin required"}),
+                )
+            else:
+                route.continue_()
+
+        page.route("**/api/v1/cameras", forbidden_cameras)
+        before = len(auth_me_calls)
+        card.locator("button.camera-save-btn").click()
+        page.wait_for_function(
+            "() => document.querySelector('#cameras-settings-list').children.length === 0",
+            timeout=10000,
+        )
+        wait_for_auth_recheck(before)
+        assert CAMERA_NAME not in page.locator("body").inner_text()
+        page.unroute("**/api/v1/cameras")
+
+        # 403 on the save request itself clears content and revalidates too.
+        page.reload()
+        page.locator("#app-shell:not([hidden])").wait_for(timeout=10000)
+        card = open_camera_settings()
+
+        def forbidden_put(route):
+            if route.request.method == "PUT":
+                route.fulfill(
+                    status=403,
+                    content_type="application/json",
+                    body=json.dumps({"error": "forbidden", "message": "admin required"}),
+                )
+            else:
+                route.continue_()
+
+        page.route("**/api/v1/sites/*/cameras/*", forbidden_put)
+        before = len(auth_me_calls)
+        card.locator("button.camera-save-btn").click()
+        page.wait_for_function(
+            "() => document.querySelector('#cameras-settings-list').children.length === 0",
+            timeout=10000,
+        )
+        wait_for_auth_recheck(before)
+        assert CAMERA_NAME not in page.locator("body").inner_text()
+        page.unroute("**/api/v1/sites/*/cameras/*")
+
+        # 403 on the permitted refresh after a save clears all camera content.
+        page.reload()
+        page.locator("#app-shell:not([hidden])").wait_for(timeout=10000)
+        card = open_camera_settings()
+
+        def forbidden_permitted(route):
+            route.fulfill(
+                status=403,
+                content_type="application/json",
+                body=json.dumps({"error": "forbidden", "message": "admin required"}),
+            )
+
+        page.route("**/api/v1/cameras/permitted", forbidden_permitted)
+        before = len(auth_me_calls)
+        card.locator("button.camera-save-btn").click()
+        page.wait_for_function(
+            "() => document.querySelector('#cameras-settings-list').children.length === 0",
+            timeout=10000,
+        )
+        wait_for_auth_recheck(before)
+        assert CAMERA_NAME not in page.locator("body").inner_text()
+        page.unroute("**/api/v1/cameras/permitted")
         browser.close()
 
     assert not page_errors, f"unexpected page errors: {page_errors}"

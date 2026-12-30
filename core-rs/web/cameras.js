@@ -134,6 +134,16 @@
     }
   }
 
+  function handleCameraAuthError(err) {
+    if (!err || (err.status !== 401 && err.status !== 403)) {
+      return false;
+    }
+    recheckSeq += 1;
+    clearCameraContent();
+    reportActionError(err);
+    return true;
+  }
+
   function hideCamerasNav() {
     const nav = byId("nav-cameras");
     if (nav) {
@@ -492,8 +502,7 @@
       if (gen !== sessionGen || requestId !== permitted.requestId) {
         return;
       }
-      if (err && err.status === 401) {
-        reportActionError(err);
+      if (handleCameraAuthError(err)) {
         return;
       }
       permitted.cameras = [];
@@ -688,12 +697,16 @@
   }
 
   function markCardEdited(card) {
+    if (!card.serverStateKnown && card.inFlight === 0) {
+      setCardStatus(card, "Not verified");
+      return;
+    }
     setCardError(card, "");
     if (card.inFlight > 0) {
       setCardStatus(card, "Unsaved changes");
       return;
     }
-    if (sameState(card.serverState, card.draftOutdoor, card.draftSelected)) {
+    if (card.serverStateKnown && sameState(card.serverState, card.draftOutdoor, card.draftSelected)) {
       setCardStatus(card, card.confirmedMessage || "");
     } else {
       setCardStatus(card, "Unsaved changes");
@@ -707,7 +720,8 @@
     card.latestSaveSeq += 1;
     const seq = card.latestSaveSeq;
     const body = buildRequestBody(card);
-    const outcome = { ok: false, body: body, error: "" };
+    card.confirmedMessage = "";
+    const outcome = { ok: false, body: body, error: "", status: 0 };
     card.outcomes[seq] = outcome;
     card.inFlight += 1;
     card.reconcileToken += 1;
@@ -720,9 +734,16 @@
     }).catch(function (err) {
       outcome.ok = false;
       outcome.error = errorMessage(err);
+      outcome.status = err && err.status ? err.status : 0;
+      if (outcome.status === 401 || outcome.status === 403) {
+        handleCameraAuthError(err);
+      }
     }).then(function () {
       card.inFlight -= 1;
       if (card.removed || card.generation !== settings.generation) {
+        return;
+      }
+      if (outcome.status === 401 || outcome.status === 403) {
         return;
       }
       if (card.inFlight > 0) {
@@ -745,15 +766,15 @@
       if (card.removed || card.generation !== settings.generation || token !== card.reconcileToken || card.inFlight > 0) {
         return;
       }
-      if (err && err.status === 401) {
-        reportActionError(err);
+      if (handleCameraAuthError(err)) {
         return;
       }
+      card.serverStateKnown = false;
+      card.confirmedMessage = "";
+      setCardStatus(card, "Not verified");
       if (latestOutcome && !latestOutcome.ok) {
-        setCardStatus(card, "Not saved");
         setCardError(card, "Save failed: " + latestOutcome.error);
       } else {
-        setCardStatus(card, "Not saved");
         setCardError(card, "Could not verify saved camera settings: " + errorMessage(err));
       }
       return;
@@ -762,7 +783,9 @@
       return;
     }
     if (!data || !Array.isArray(data.cameras)) {
-      setCardStatus(card, "Not saved");
+      card.serverStateKnown = false;
+      card.confirmedMessage = "";
+      setCardStatus(card, "Not verified");
       setCardError(card, "Could not verify saved camera settings: unexpected response from server.");
       return;
     }
@@ -773,10 +796,13 @@
       }
     });
     if (!row) {
-      setCardStatus(card, "Not saved");
-      setCardError(card, "Camera is no longer in the server inventory.");
+      card.serverStateKnown = false;
+      card.confirmedMessage = "";
+      setCardStatus(card, "Not verified");
+      setCardError(card, "Could not verify saved camera settings: camera is no longer in the server inventory.");
       return;
     }
+    card.serverStateKnown = true;
     const raw = rawStateFromCamera(row);
     card.serverState = effectiveStateFromCamera(row, card.usersById);
     const currentBody = buildRequestBody(card);
@@ -847,6 +873,7 @@
         outdoor: serverState.outdoor,
         selected: new Set(serverState.selected)
       },
+      serverStateKnown: true,
       latestSaveSeq: 0,
       outcomes: {},
       inFlight: 0,
@@ -1086,11 +1113,11 @@
       if (gen !== settings.generation) {
         return;
       }
+      if (handleCameraAuthError(err)) {
+        return;
+      }
       clearNode(container);
       container.appendChild(el("p", { class: "status is-error" }, "Could not load cameras: " + errorMessage(err)));
-      if (err && (err.status === 401 || err.status === 403)) {
-        reportActionError(err);
-      }
     }
   }
 

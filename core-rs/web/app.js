@@ -1173,6 +1173,11 @@
         }
       }
     }
+    const activeTabButton = updateSettingsTabs();
+    if (state.activePage === "settings") {
+      scrollTabIntoView(activeTabButton);
+    }
+    scheduleTabPill();
     return { wasAdmin: wasAdmin, changed: wasAdmin !== nowAdmin };
   }
 
