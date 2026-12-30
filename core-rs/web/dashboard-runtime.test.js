@@ -12,12 +12,35 @@ const runtimeSource = fs.readFileSync(path.join(__dirname, "dashboard-runtime.js
 
 function makeElement(tag, attrs, text) {
   const attributes = Object.assign({}, attrs || {});
-  return {
+  const node = {
     nodeType: 1,
     tagName: tag.toUpperCase(),
-    textContent: text || "",
+    _textContent: text || "",
     disabled: false,
     parentNode: null,
+    children: [],
+    style: {},
+    get textContent() {
+      return this._textContent;
+    },
+    set textContent(value) {
+      this._textContent = value;
+      if (value === "") this.children = [];
+    },
+    appendChild(child) {
+      child.parentNode = this;
+      this.children.push(child);
+      return child;
+    },
+    addEventListener(type, fn) {
+      if (!this.listeners) this.listeners = {};
+      (this.listeners[type] = this.listeners[type] || []).push(fn);
+    },
+    click() {
+      for (const fn of (this.listeners && this.listeners.click) || []) {
+        fn({ target: this, preventDefault() {} });
+      }
+    },
     hasAttribute(name) {
       return Object.prototype.hasOwnProperty.call(attributes, name);
     },
@@ -31,6 +54,7 @@ function makeElement(tag, attrs, text) {
       delete attributes[name];
     }
   };
+  return node;
 }
 
 function makePort(peer) {
@@ -53,7 +77,7 @@ function makePort(peer) {
   };
 }
 
-function createRuntime(entities, extraNodes) {
+function createRuntime(entities, extraNodes, lists) {
   const extra = extraNodes || [];
   const textNode = makeElement("span", {
     "data-castellan-entity": "sensor.temp",
@@ -90,6 +114,12 @@ function createRuntime(entities, extraNodes) {
   const document = {
     readyState: "complete",
     hidden: false,
+    createElement(tag) {
+      return makeElement(tag, {}, "");
+    },
+    createElementNS(_namespace, tag) {
+      return makeElement(tag, {}, "");
+    },
     addEventListener(type, fn) {
       if (!docListeners[type]) docListeners[type] = [];
       docListeners[type].push(fn);
@@ -97,12 +127,14 @@ function createRuntime(entities, extraNodes) {
     querySelectorAll(selector) {
       if (selector === "[data-castellan-entity]") return [textNode, buttonNode, siteButtonNode, viewerButton].concat(extra);
       if (selector === "[data-castellan-message-for]") return [messageNode];
+      if (selector === "[data-castellan-widget]") return extra.filter((node) => node.hasAttribute("data-castellan-widget"));
+      if (selector === '[data-castellan-widget="list"]') return extra.filter((node) => node.getAttribute("data-castellan-widget") === "list");
       return [];
     }
   };
 
   const window = {
-    __CASTELLAN_LIVE__: { entities: entities || {} },
+    __CASTELLAN_LIVE__: { entities: entities || {}, lists: lists || {} },
     location: { hash: "#castellan-channel=" + CHANNEL },
     parent,
     crypto: {
@@ -131,7 +163,7 @@ function createRuntime(entities, extraNodes) {
     }
   }
 
-  const context = vm.createContext({ window, document, Uint8Array, MessageChannel });
+  const context = vm.createContext({ window, document, Uint8Array, MessageChannel, setInterval() { return 0; } });
   vm.runInContext(runtimeSource, context);
 
   const hello = sent.find((item) => item.data && item.data.type === "castellan:hello");
@@ -433,4 +465,92 @@ test("site-qualified bindings render, control and send the full binding key", ()
     verified: false
   });
   assert.equal(env.siteButtonNode.hasAttribute("aria-busy"), false);
+});
+
+test("tile, gauge and list rows show energy values in readable units", () => {
+  const tile = (id, attrs) => makeElement("div", Object.assign({
+    "data-castellan-widget": "tile",
+    "data-castellan-entity": id,
+    "data-castellan-history": "off"
+  }, attrs || {}));
+  const mwhTile = tile("sensor.mwh");
+  const kwhTile = tile("sensor.kwh");
+  const kwhDecimals = tile("sensor.kwh_dec", { "data-castellan-decimals": "1" });
+  const gauge = makeElement("div", {
+    "data-castellan-widget": "gauge",
+    "data-castellan-entity": "sensor.gauge",
+    "data-castellan-history": "off"
+  });
+  const unchanged = tile("sensor.unchanged", { "data-castellan-decimals": "0" });
+  const negative = tile("sensor.negative");
+  const field = tile("sensor.field", { "data-castellan-field": "state" });
+  const power = tile("sensor.power");
+  const unavailable = tile("sensor.gone");
+  const listNode = makeElement("div", {
+    "data-castellan-widget": "list",
+    "data-castellan-list": "domain=sensor"
+  });
+  const entities = {
+    "sensor.mwh": { state: "1256186", attributes: { unit_of_measurement: "Wh" } },
+    "sensor.kwh": { state: "292330", attributes: { unit_of_measurement: "Wh" } },
+    "sensor.kwh_dec": { state: "4513.3", attributes: { unit_of_measurement: "kWh" } },
+    "sensor.gauge": { state: "24551", attributes: { unit_of_measurement: "Wh", min: 0, max: 100 } },
+    "sensor.unchanged": { state: "989.4", attributes: { unit_of_measurement: "kWh" } },
+    "sensor.negative": { state: -1500, attributes: { unit_of_measurement: "Wh" } },
+    "sensor.field": { state: "1256186", attributes: { unit_of_measurement: "Wh" } },
+    "sensor.power": { state: "1500", attributes: { unit_of_measurement: "W" } },
+    "sensor.gone": { state: "unavailable", attributes: { unit_of_measurement: "Wh" } }
+  };
+  const lists = {
+    "domain=sensor": {
+      items: [
+        { name: "Big", state: "1256186", unit: "Wh" },
+        { name: "Power", state: "1500", unit: "W" },
+        { name: "Small", state: "989.4", unit: "kWh" }
+      ],
+      total: 3,
+      offline: false
+    }
+  };
+  const nodes = [mwhTile, kwhTile, kwhDecimals, gauge, unchanged, negative, field, power, unavailable, listNode];
+  const env = createRuntime(entities, nodes, lists);
+  assert.equal(env.hello.data.channel, CHANNEL);
+  assert.equal(mwhTile.castellanParts.value.textContent, "1.26 MWh");
+  assert.equal(kwhTile.castellanParts.value.textContent, "292.3 kWh");
+  assert.equal(kwhDecimals.castellanParts.value.textContent, "4.51 MWh");
+  assert.equal(gauge.castellanParts.value.textContent, "24.6 kWh");
+  assert.equal(unchanged.castellanParts.value.textContent, "989 kWh");
+  assert.equal(negative.castellanParts.value.textContent, "-1.5 kWh");
+  assert.equal(field.castellanParts.value.textContent, "1256186");
+  assert.equal(power.castellanParts.value.textContent, "1500 W");
+  assert.equal(unavailable.castellanParts.value.textContent, "Unavailable");
+  const rows = listNode.children[0].children;
+  assert.equal(rows[0].children[1].textContent, " 1.26 MWh");
+  assert.equal(rows[1].children[1].textContent, " 1500 W");
+  assert.equal(rows[2].children[1].textContent, " 989.4 kWh");
+});
+
+test("history stays in raw energy units and names the unit in its summary", () => {
+  const history = makeElement("div", {
+    "data-castellan-widget": "history",
+    "data-castellan-entity": "sensor.energy"
+  });
+  const env = createRuntime({
+    "sensor.energy": { state: "2500", attributes: { unit_of_measurement: "Wh" } }
+  }, [history]);
+  assert.equal(history.castellanParts.value.textContent, "2500 Wh");
+  const box = history.children.find((child) => child.className === "castellan-history");
+  const tabs = box.children.find((child) => child.className === "castellan-tabs");
+  tabs.children[0].click();
+  const request = env.actions.find((item) => item.type === "castellan:history");
+  assert.ok(request, "history widget requests its data");
+  env.sendResult({
+    type: "castellan:history-result",
+    request_id: request.request_id,
+    ok: true,
+    data: { kind: "number", start: 0, end: 3600, min: 100, max: 2500, values: [100, 2500] }
+  });
+  const chart = box.children.find((child) => child.className === "castellan-chart");
+  const summary = chart.children.find((child) => child.className === "castellan-range");
+  assert.match(summary.textContent, /Min 100 \u00b7 max 2500 Wh$/);
 });
