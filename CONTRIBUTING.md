@@ -17,9 +17,10 @@ External contributors must obtain the copyright holder's written permission befo
 3. Open a pull request. CI must be green and the change must pass review.
 4. `main` is squash-merged only: one PR becomes one commit, so `main` history
    stays linear and readable. Feature branches are deleted after merge.
-5. Never commit secrets. Site tokens are referenced by environment-variable
-   name (`token_env`); credentials, generated passwords and `.env`/secret files
-   never belong in git, logs, errors or fixtures.
+5. Never commit secrets. Site tokens entered in the UI are stored only
+   encrypted (`token_env` references are legacy support); credentials, generated
+   passwords and `.env`/secret files never belong in git, logs, errors or
+   fixtures.
 
 ## Outside contributions
 
