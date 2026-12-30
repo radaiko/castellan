@@ -931,7 +931,7 @@ curl -s -c cookies.txt -X POST localhost:8080/api/v1/auth/login \
   -d '{"username":"owner","password":"'"$ADMIN_PASSWORD"'"}'
 curl -s -b cookies.txt -X POST localhost:8080/api/v1/sites \
   -H 'content-type: application/json' \
-  -d '{"name":"Home","url":"http://10.0.0.12:8123","token_env":"HA_HOME_TOKEN"}'
+  -d '{"name":"Home","url":"http://10.0.0.11:8123","token_env":"HA_HOME_TOKEN"}'
 
 # Create a bucket, grant a user viewer role and a group interacter role, move
 # one device into it, then read the assignment and inventory back.
