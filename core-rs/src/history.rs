@@ -10,7 +10,6 @@ use time::OffsetDateTime;
 use crate::connector;
 use crate::dashboards::DashboardScope;
 use crate::error::AppError;
-use crate::models::UserView;
 use crate::state::AppState;
 
 const BUCKETS: usize = 160;
@@ -29,11 +28,13 @@ fn range_seconds(range: &str) -> Option<i64> {
 }
 
 /// History of one entity bound in this dashboard, for a viewer who may see it.
-pub async fn dashboard_history(
+/// All outbound reads complete before the principal is revalidated and the
+/// binding is checked again against current permissions.
+pub async fn dashboard_history<A: crate::live::ActionPrincipal + ?Sized>(
     state: &AppState,
     dashboard_html: &str,
     scope: &DashboardScope,
-    user: &UserView,
+    actor: &A,
     binding: &str,
     range: &str,
 ) -> Result<Value, AppError> {
@@ -49,8 +50,8 @@ pub async fn dashboard_history(
             "entity_id is not bound in this dashboard".into(),
         ));
     }
-    let _slot = state.try_history_slot(&user.id)?;
-    let (site_id, entity_id) = crate::live::visible_binding(state, user, binding, scope)
+    let _slot = state.try_history_slot(&actor.user().id)?;
+    let (site_id, entity_id) = crate::live::visible_binding(state, actor.user(), binding, scope)
         .await?
         .ok_or_else(forbidden)?;
     let Some((url, token)) = crate::live::load_connection(state, &site_id).await? else {
@@ -63,8 +64,10 @@ pub async fn dashboard_history(
     let raw = connector::fetch_history(&state.http, &url, token.as_str(), &entity_id, start, end)
         .await
         .map_err(|_| AppError::Internal("Home Assistant history request failed".into()))?;
-    // Access may have been revoked while Home Assistant was answering.
-    if crate::live::visible_binding(state, user, binding, scope).await?
+    // Revalidate the exact session/account after Home Assistant answered, then
+    // check current visibility (role, selection, kind) before returning data.
+    let fresh_user = crate::live::revalidate_principal(state, actor).await?;
+    if crate::live::visible_binding(state, &fresh_user, binding, scope).await?
         != Some((site_id, entity_id))
     {
         return Err(forbidden());

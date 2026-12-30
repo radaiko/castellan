@@ -193,7 +193,7 @@ async fn fixture() -> (Fixture, StoredSession) {
     .await
     .unwrap();
     sqlx::query(
-        "INSERT INTO devices (site_id, device_id, name, bucket_id) VALUES (?, 'dev1', 'Hall Lamp', ?)",
+        "INSERT INTO devices (site_id, device_id, name, bucket_id, carries_camera) VALUES (?, 'dev1', 'Hall Lamp', ?, 0)",
     )
     .bind(SITE_ID)
     .bind(BUCKET_ID)

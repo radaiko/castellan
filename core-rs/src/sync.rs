@@ -247,6 +247,51 @@ async fn insert_areas(
     Ok(())
 }
 
+/// Clear camera settings when a device was absent or missing before this sync
+/// and is returning in the incoming registry. This runs before `insert_devices`
+/// flips `absent` back to 0, so stale selections/outdoor flags cannot survive
+/// the absent-to-present transition.
+async fn clear_camera_settings_for_returning_devices(
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    site_id: &str,
+    devices: &[connector::Device],
+) -> Result<(), sqlx::Error> {
+    if devices.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<&str> = devices.iter().map(|d| d.device_id.as_str()).collect();
+    let ids_json = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_string());
+    sqlx::query(
+        "DELETE FROM camera_selected_users \
+         WHERE site_id = ? AND EXISTS ( \
+           SELECT 1 FROM cameras c \
+           WHERE c.site_id = camera_selected_users.site_id \
+             AND c.entity_id = camera_selected_users.entity_id \
+             AND c.device_id IS NOT NULL \
+             AND c.device_id IN (SELECT value FROM json_each(?)) \
+             AND NOT EXISTS (SELECT 1 FROM devices d \
+                 WHERE d.site_id = c.site_id AND d.device_id = c.device_id \
+                   AND d.absent = 0))",
+    )
+    .bind(site_id)
+    .bind(&ids_json)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "UPDATE cameras SET outdoor = 0 \
+         WHERE site_id = ? AND device_id IS NOT NULL \
+           AND device_id IN (SELECT value FROM json_each(?)) \
+           AND NOT EXISTS (SELECT 1 FROM devices d \
+               WHERE d.site_id = cameras.site_id AND d.device_id = cameras.device_id \
+                 AND d.absent = 0)",
+    )
+    .bind(site_id)
+    .bind(&ids_json)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 async fn reset_returning_devices_to_unassigned(
     tx: &mut sqlx::Transaction<'_, Sqlite>,
     site_id: &str,
@@ -479,6 +524,7 @@ async fn replace_inventory(
     insert_floors(&mut tx, site_id, &inventory.floors).await?;
     insert_areas(&mut tx, site_id, &inventory.areas).await?;
     reset_returning_devices_to_unassigned(&mut tx, site_id, &inventory.devices).await?;
+    clear_camera_settings_for_returning_devices(&mut tx, site_id, &inventory.devices).await?;
     insert_devices(&mut tx, site_id, &inventory.devices).await?;
     mark_missing_devices_absent(&mut tx, site_id, &inventory.devices).await?;
     insert_entities(&mut tx, site_id, &inventory.entities).await?;

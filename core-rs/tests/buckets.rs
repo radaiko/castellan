@@ -328,6 +328,16 @@ async fn populated_pre_0006_upgrade_assigns_every_device_to_unassigned_and_drops
         ],
         "all devices must be moved to Unassigned without losing absent flags"
     );
+    let carries: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT site_id, device_id, carries_camera FROM devices ORDER BY site_id, device_id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(
+        carries.iter().all(|(_, _, flag)| *flag == 1),
+        "migration 0011 must treat pre-existing devices as unverified/camera-carrying: {carries:?}"
+    );
 
     // Old group device grants are deleted, not translated into bucket roles.
     let legacy_table: Option<String> = sqlx::query_scalar(
@@ -521,6 +531,20 @@ async fn pre_0006_upgrade_leaves_users_without_access_until_bucket_roles_are_ass
             .unwrap(),
         None
     );
+    // Migration 0011 leaves pre-existing devices unverified (carrying a
+    // camera) so non-admins stay hidden until a successful registry refresh.
+    assert_eq!(
+        device_access(&mut conn, &alice, "s1", "dev1")
+            .await
+            .unwrap(),
+        Some(AccessLevel::Hidden)
+    );
+    // Simulate the first successful registry refresh after the migration so
+    // the bucket-role behaviour below can be tested.
+    sqlx::query("UPDATE devices SET carries_camera = 0")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
 
     // A role on Unassigned exposes every present device placed there, across
     // sites. It does not affect other users, and an explicit role change is
@@ -633,8 +657,8 @@ async fn effective_access_helper_is_hidden_view_control_without_inheritance() {
         .unwrap();
     }
     sqlx::query(
-        "INSERT INTO devices (site_id, device_id, name, bucket_id) \
-         VALUES ('s1', 'dev1', 'Camera', 'b-child')",
+        "INSERT INTO devices (site_id, device_id, name, bucket_id, carries_camera) \
+         VALUES ('s1', 'dev1', 'Camera', 'b-child', 0)",
     )
     .execute(&pool)
     .await
@@ -853,8 +877,8 @@ async fn bucket_group_roles_migration_preserves_direct_roles_and_cascades() {
     .await
     .unwrap();
     sqlx::query(
-        "INSERT INTO devices (site_id, device_id, name, bucket_id) \
-         VALUES ('s1', 'dev1', 'Camera', 'b-child')",
+        "INSERT INTO devices (site_id, device_id, name, bucket_id, carries_camera) \
+         VALUES ('s1', 'dev1', 'Camera', 'b-child', 0)",
     )
     .execute(&pool)
     .await

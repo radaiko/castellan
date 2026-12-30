@@ -151,6 +151,25 @@ pub async fn update_camera(
         return Err(camera_not_found());
     };
     let device_id: Option<String> = camera.try_get("device_id")?;
+    if !selected_user_ids.is_empty() {
+        if let Some(device_id) = device_id.as_deref() {
+            let present: Option<i64> = sqlx::query_scalar(
+                "SELECT 1 FROM devices \
+                 WHERE site_id = ? AND device_id = ? AND absent = 0",
+            )
+            .bind(&site_id)
+            .bind(device_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if present.is_none() {
+                tx.rollback().await?;
+                return Err(AppError::Unprocessable(
+                    "camera device is absent or missing; wait for a sync to confirm it before selecting users"
+                        .to_string(),
+                ));
+            }
+        }
+    }
 
     for user_id in &selected_user_ids {
         let row = sqlx::query("SELECT kind FROM users WHERE id = ?")

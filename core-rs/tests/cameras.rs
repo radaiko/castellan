@@ -48,6 +48,7 @@ struct MockHa {
     camera_gate: Option<Arc<CameraGate>>,
     state_gate: Option<Arc<CameraGate>>,
     states_gate: Option<Arc<CameraGate>>,
+    history_gate: Option<Arc<CameraGate>>,
     camera_hits: usize,
     state_hits: Vec<String>,
     history_hits: usize,
@@ -104,6 +105,7 @@ impl MockHa {
             camera_gate: None,
             state_gate: None,
             states_gate: None,
+            history_gate: None,
             camera_hits: 0,
             state_hits: Vec::new(),
             history_hits: 0,
@@ -117,6 +119,13 @@ impl MockHa {
 
     fn remove_device(&mut self, device_id: &str) {
         self.device_registry.retain(|d| d["id"] != device_id);
+    }
+
+    fn restore_device(&mut self, device_id: &str, name: &str) {
+        if !self.device_registry.iter().any(|d| d["id"] == device_id) {
+            self.device_registry
+                .push(json!({ "id": device_id, "name": name }));
+        }
     }
 
     fn remove_camera(&mut self) {
@@ -307,17 +316,21 @@ async fn state_handler(
 }
 
 async fn history_handler(State(mock): State<Arc<Mutex<MockHa>>>, headers: HeaderMap) -> Response {
-    let ok = {
+    let (ok, gate) = {
         let mut m = mock.lock().unwrap();
         if authorized(&headers, &m.token) {
             m.history_hits += 1;
-            true
+            (true, m.history_gate.clone())
         } else {
-            false
+            (false, None)
         }
     };
     if !ok {
         return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if let Some(gate) = gate {
+        gate.arrived.notify_one();
+        gate.release.notified().await;
     }
     axum::Json(json!([[
         { "state": "on", "last_changed": "2000-01-01T00:00:00+00:00" }
@@ -428,6 +441,7 @@ async fn start_mock() -> MockServer {
 struct Harness {
     app: Router,
     pool: SqlitePool,
+    state: AppState,
     _dir: TempDir,
 }
 
@@ -435,10 +449,12 @@ async fn harness() -> Harness {
     let dir = tempfile::tempdir().expect("tempdir");
     let config = Config::for_tests(dir.path().join("castellan-cameras.db"));
     let pool = db::connect(&config.db_path).await.expect("db connect");
-    let app = routes::router(AppState::new(pool.clone(), config));
+    let state = AppState::new(pool.clone(), config);
+    let app = routes::router(state.clone());
     Harness {
         app,
         pool,
+        state,
         _dir: dir,
     }
 }
@@ -1826,7 +1842,8 @@ async fn migration_0010_preserves_existing_database_fail_closed() {
     .unwrap();
     sqlx::query(
         "INSERT INTO devices (site_id, device_id, name, bucket_id) \
-         VALUES ('s1', 'dev1', 'Cam', '00000000-0000-0000-0000-000000000001')",
+         VALUES ('s1', 'dev1', 'Cam', '00000000-0000-0000-0000-000000000001'), \
+                ('s1', 'dev2', 'Lamp', '00000000-0000-0000-0000-000000000001')",
     )
     .execute(&pool)
     .await
@@ -1840,7 +1857,8 @@ async fn migration_0010_preserves_existing_database_fail_closed() {
     .unwrap();
     sqlx::query(
         "INSERT INTO entities (site_id, entity_id, domain, device_id) \
-         VALUES ('s1', 'light.hall', 'light', 'dev1')",
+         VALUES ('s1', 'light.hall', 'light', 'dev1'), \
+                ('s1', 'light.lamp', 'light', 'dev2')",
     )
     .execute(&pool)
     .await
@@ -1869,13 +1887,17 @@ async fn migration_0010_preserves_existing_database_fail_closed() {
         .await
         .unwrap();
     assert_eq!(selected, 0);
-    let carries_camera: i64 = sqlx::query_scalar(
-        "SELECT carries_camera FROM devices WHERE site_id = 's1' AND device_id = 'dev1'",
+    let carries: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT device_id, carries_camera FROM devices WHERE site_id = 's1' ORDER BY device_id",
     )
-    .fetch_one(&upgraded)
+    .fetch_all(&upgraded)
     .await
     .unwrap();
-    assert_eq!(carries_camera, 1);
+    assert_eq!(
+        carries,
+        vec![("dev1".to_string(), 1), ("dev2".to_string(), 1)],
+        "all pre-existing devices must start unverified/camera-carrying until sync"
+    );
 }
 
 #[tokio::test]
@@ -2296,11 +2318,20 @@ async fn live_snapshot_rechecks_visibility_after_ha_fetch() {
         }
         gate.release.notify_one();
         let (status, _, live) = handle.await.expect("live task");
-        assert_eq!(status, StatusCode::OK, "{live}");
-        assert!(
-            live["entities"].as_object().unwrap().is_empty(),
-            "in-flight permission change must remove the entry: {live}"
-        );
+        match change {
+            Change::Kind => {
+                // Kind change bumps the account security version, so the exact
+                // session revalidation rejects the stale in-flight request.
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "{live}");
+            }
+            Change::Role => {
+                assert_eq!(status, StatusCode::OK, "{live}");
+                assert!(
+                    live["entities"].as_object().unwrap().is_empty(),
+                    "in-flight permission change must remove the entry: {live}"
+                );
+            }
+        }
     }
 }
 
@@ -2321,13 +2352,15 @@ async fn lists_recheck_visibility_after_ha_fetch() {
     let handle =
         tokio::spawn(async move { call(&app, Method::GET, &path, Some(&cookie), None).await });
     gate.arrived.notified().await;
-    // While the slow /api/states fetch is in flight, alice becomes an indoor
-    // child (camera denied even with a selection row) and loses her bucket role.
-    let (status, body) = patch_user(
+    // While the slow /api/states fetch is in flight, revoke alice's camera
+    // selection and bucket role (neither bumps the security version).
+    let (status, body) = put_camera(
         &w.h,
         &w.admin_cookie,
-        &w.alice_id,
-        json!({ "kind": "child" }),
+        &w.site_id,
+        "camera.front",
+        false,
+        &[],
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -2345,4 +2378,466 @@ async fn lists_recheck_visibility_after_ha_fetch() {
     assert_eq!(status, StatusCode::OK, "{live}");
     assert_eq!(live["lists"]["domain=camera"]["total"], 0, "{live}");
     assert_eq!(live["lists"]["domain=light"]["total"], 0, "{live}");
+}
+
+#[tokio::test]
+async fn camera_grants_rejected_when_device_absent_or_missing_and_cleared_on_return() {
+    let w = setup_world().await;
+    let selected = std::slice::from_ref(&w.alice_id);
+    let (status, body) = put_camera(
+        &w.h,
+        &w.admin_cookie,
+        &w.site_id,
+        "camera.front",
+        true,
+        selected,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Device marked absent by sync: PUT granting access is rejected, and
+    // existing settings were cleared.
+    w.mock.mock.lock().unwrap().remove_device("dev1");
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::POST,
+        &format!("/api/v1/sites/{}/sync", w.site_id),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    let (status, body) = put_camera(
+        &w.h,
+        &w.admin_cookie,
+        &w.site_id,
+        "camera.front",
+        true,
+        selected,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    // Stale settings written while absent must be cleared when the device
+    // returns, before presence is restored for this sync.
+    let now = auth::now_iso();
+    sqlx::query(
+        "INSERT INTO camera_selected_users (site_id, entity_id, user_id, added_at) \
+         VALUES (?, 'camera.front', ?, ?)",
+    )
+    .bind(&w.site_id)
+    .bind(&w.alice_id)
+    .bind(&now)
+    .execute(&w.h.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE cameras SET outdoor = 1 WHERE site_id = ? AND entity_id = 'camera.front'")
+        .bind(&w.site_id)
+        .execute(&w.h.pool)
+        .await
+        .unwrap();
+    w.mock
+        .mock
+        .lock()
+        .unwrap()
+        .restore_device("dev1", "Front Camera Device");
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::POST,
+        &format!("/api/v1/sites/{}/sync", w.site_id),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    let (outdoor, present): (i64, i64) = sqlx::query_as(
+        "SELECT c.outdoor, d.absent FROM cameras c \
+         JOIN devices d ON d.site_id = c.site_id AND d.device_id = c.device_id \
+         WHERE c.site_id = ? AND c.entity_id = 'camera.front'",
+    )
+    .bind(&w.site_id)
+    .fetch_one(&w.h.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (outdoor, present),
+        (0, 0),
+        "returning device clears settings"
+    );
+    let selected_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM camera_selected_users WHERE site_id = ? AND entity_id = 'camera.front'",
+    )
+    .bind(&w.site_id)
+    .fetch_one(&w.h.pool)
+    .await
+    .unwrap();
+    assert_eq!(selected_count, 0);
+
+    // Camera whose associated device row is missing is also rejected; on its
+    // return as a new row stale settings are cleared too.
+    let (status, body) = put_camera(
+        &w.h,
+        &w.admin_cookie,
+        &w.site_id,
+        "camera.front",
+        true,
+        selected,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    sqlx::query("DELETE FROM devices WHERE site_id = ? AND device_id = 'dev1'")
+        .bind(&w.site_id)
+        .execute(&w.h.pool)
+        .await
+        .unwrap();
+    let (status, body) = put_camera(
+        &w.h,
+        &w.admin_cookie,
+        &w.site_id,
+        "camera.front",
+        true,
+        selected,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::POST,
+        &format!("/api/v1/sites/{}/sync", w.site_id),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (outdoor, present): (i64, i64) = sqlx::query_as(
+        "SELECT c.outdoor, d.absent FROM cameras c \
+         JOIN devices d ON d.site_id = c.site_id AND d.device_id = c.device_id \
+         WHERE c.site_id = ? AND c.entity_id = 'camera.front'",
+    )
+    .bind(&w.site_id)
+    .fetch_one(&w.h.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (outdoor, present),
+        (0, 0),
+        "stale settings cleared when missing device returns"
+    );
+    let selected_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM camera_selected_users WHERE site_id = ? AND entity_id = 'camera.front'",
+    )
+    .bind(&w.site_id)
+    .fetch_one(&w.h.pool)
+    .await
+    .unwrap();
+    assert_eq!(selected_count, 0);
+}
+
+#[tokio::test]
+async fn entity_listings_redact_unselected_admin_camera_state() {
+    let w = setup_world().await;
+    let path = format!("/api/v1/sites/{}/entities?domain=camera", w.site_id);
+
+    // REST listing: unselected admin sees the camera name but no state or
+    // last_updated; a selected adult sees full state metadata.
+    let (status, _, admin_entities) =
+        call(&w.h.app, Method::GET, &path, Some(&w.admin_cookie), None).await;
+    assert_eq!(status, StatusCode::OK, "{admin_entities}");
+    assert_eq!(admin_entities["total"], 1, "{admin_entities}");
+    let admin_camera = &admin_entities["entities"][0];
+    assert_eq!(admin_camera["entity_id"], "camera.front");
+    assert_eq!(admin_camera["friendly_name"], "Front Door Cam");
+    assert!(admin_camera["state"].is_null(), "{admin_entities}");
+    assert!(admin_camera["last_updated"].is_null(), "{admin_entities}");
+
+    let (status, _, alice_entities) =
+        call(&w.h.app, Method::GET, &path, Some(&w.alice_cookie), None).await;
+    assert_eq!(status, StatusCode::OK, "{alice_entities}");
+    assert_eq!(alice_entities["entities"][0]["state"], "idle");
+    assert!(alice_entities["entities"][0]["last_updated"].is_string());
+
+    // MCP list_entities uses the same redaction.
+    let token = create_token(&w.h, &w.admin_cookie, &w.admin_id, &["read:inventory"]).await;
+    let mcp = mcp_tool(
+        &w.h.app,
+        &token,
+        "list_entities",
+        json!({ "site_id": w.site_id, "domain": "camera" }),
+    )
+    .await;
+    assert_eq!(mcp["total"], 1, "{mcp}");
+    let mcp_camera = &mcp["entities"][0];
+    assert_eq!(mcp_camera["friendly_name"], "Front Door Cam");
+    assert!(mcp_camera["state"].is_null(), "{mcp}");
+    assert!(mcp_camera["last_updated"].is_null(), "{mcp}");
+}
+
+async fn create_second_admin(w: &World) -> (String, String) {
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::POST,
+        "/api/v1/users",
+        Some(&w.admin_cookie),
+        Some(json!({
+            "username": "secondadmin",
+            "password": USER_PASSWORD,
+            "is_admin": true,
+            "kind": "adult"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["id"].as_str().unwrap().to_string();
+    let cookie = login(&w.h.app, "secondadmin", USER_PASSWORD).await;
+    (id, cookie)
+}
+
+#[tokio::test]
+async fn mixed_dashboard_reads_revalidate_session_after_all_outbound_reads() {
+    let dashboard_html = |site: &str| {
+        format!(
+            r#"<span data-castellan-entity="{site}:light.hall"></span>
+            <div data-castellan-widget="list" data-castellan-list="domain=light"></div>"#
+        )
+    };
+
+    // Global /live: logout while the binding fetch is in flight; the list
+    // fetch still completes before revalidation rejects the whole response.
+    {
+        let w = setup_world().await;
+        let html = dashboard_html(&w.site_id);
+        let dash_id = create_public_dashboard(&w.h, &w.admin_cookie, "Mixed logout", &html).await;
+        let state_gate = Arc::new(CameraGate {
+            arrived: Notify::new(),
+            release: Notify::new(),
+        });
+        let states_gate = Arc::new(CameraGate {
+            arrived: Notify::new(),
+            release: Notify::new(),
+        });
+        {
+            let mut m = w.mock.mock.lock().unwrap();
+            m.state_gate = Some(state_gate.clone());
+            m.states_gate = Some(states_gate.clone());
+        }
+        let app = w.h.app.clone();
+        let cookie = w.alice_cookie.clone();
+        let path = format!("/api/v1/dashboards/{dash_id}/live");
+        let handle =
+            tokio::spawn(async move { call(&app, Method::GET, &path, Some(&cookie), None).await });
+        state_gate.arrived.notified().await;
+        let (status, _, _) = call(
+            &w.h.app,
+            Method::POST,
+            "/api/v1/auth/logout",
+            Some(&w.alice_cookie),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        state_gate.release.notify_one();
+        states_gate.arrived.notified().await;
+        states_gate.release.notify_one();
+        let (status, _, body) = handle.await.expect("live task");
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert!(!body.to_string().contains("Kitchen Light"));
+    }
+
+    // Embedded /html: password reset bumps the security version while reads
+    // are in flight; both binding and list fetches complete before 401.
+    {
+        let w = setup_world().await;
+        let html = dashboard_html(&w.site_id);
+        let dash_id = create_public_dashboard(&w.h, &w.admin_cookie, "Mixed password", &html).await;
+        let state_gate = Arc::new(CameraGate {
+            arrived: Notify::new(),
+            release: Notify::new(),
+        });
+        let states_gate = Arc::new(CameraGate {
+            arrived: Notify::new(),
+            release: Notify::new(),
+        });
+        {
+            let mut m = w.mock.mock.lock().unwrap();
+            m.state_gate = Some(state_gate.clone());
+            m.states_gate = Some(states_gate.clone());
+        }
+        let app = w.h.app.clone();
+        let cookie = w.alice_cookie.clone();
+        let path = format!("/api/v1/dashboards/{dash_id}/html");
+        let handle =
+            tokio::spawn(
+                async move { call_bytes(&app, Method::GET, &path, Some(&cookie), None).await },
+            );
+        state_gate.arrived.notified().await;
+        let (status, _, body) = call(
+            &w.h.app,
+            Method::POST,
+            "/api/v1/auth/password",
+            Some(&w.alice_cookie),
+            Some(json!({
+                "current_password": USER_PASSWORD,
+                "new_password": "another long password 99"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        state_gate.release.notify_one();
+        states_gate.arrived.notified().await;
+        states_gate.release.notify_one();
+        let (status, _, bytes) = handle.await.expect("html task");
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(!String::from_utf8_lossy(&bytes).contains("Kitchen Light"));
+    }
+
+    // Global /live: admin demoted while reads are in flight.
+    {
+        let w = setup_world().await;
+        let (admin2_id, admin2_cookie) = create_second_admin(&w).await;
+        let html = dashboard_html(&w.site_id);
+        let dash_id = create_public_dashboard(&w.h, &w.admin_cookie, "Mixed demote", &html).await;
+        let state_gate = Arc::new(CameraGate {
+            arrived: Notify::new(),
+            release: Notify::new(),
+        });
+        let states_gate = Arc::new(CameraGate {
+            arrived: Notify::new(),
+            release: Notify::new(),
+        });
+        {
+            let mut m = w.mock.mock.lock().unwrap();
+            m.state_gate = Some(state_gate.clone());
+            m.states_gate = Some(states_gate.clone());
+        }
+        let app = w.h.app.clone();
+        let cookie = admin2_cookie.clone();
+        let path = format!("/api/v1/dashboards/{dash_id}/live");
+        let handle =
+            tokio::spawn(async move { call(&app, Method::GET, &path, Some(&cookie), None).await });
+        state_gate.arrived.notified().await;
+        let (status, body) = patch_user(
+            &w.h,
+            &w.admin_cookie,
+            &admin2_id,
+            json!({ "is_admin": false }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        state_gate.release.notify_one();
+        states_gate.arrived.notified().await;
+        states_gate.release.notify_one();
+        let (status, _, body) = handle.await.expect("demote task");
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn legacy_live_reloads_non_session_principal_after_fetch() {
+    let w = setup_world().await;
+    let (admin2_id, _admin2_cookie) = create_second_admin(&w).await;
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {} FROM users WHERE id = ?",
+        castellan_core::models::USER_COLUMNS
+    )))
+    .bind(&admin2_id)
+    .fetch_one(&w.h.pool)
+    .await
+    .unwrap();
+    let stale_admin = castellan_core::models::UserView::from_row(&row).expect("user view");
+    assert!(stale_admin.is_admin);
+
+    // Legacy live_config resolves bindings against the explicit site_id, so
+    // the legacy HTML uses the unqualified entity id.
+    let html = r#"<span data-castellan-entity="light.hall"></span>"#.to_string();
+    let gate = Arc::new(CameraGate {
+        arrived: Notify::new(),
+        release: Notify::new(),
+    });
+    w.mock.mock.lock().unwrap().state_gate = Some(gate.clone());
+    let state = w.h.state.clone();
+    let site = w.site_id.clone();
+    let user = stale_admin.clone();
+    let html_for_task = html.clone();
+    let handle = tokio::spawn(async move {
+        castellan_core::live::live_config(&state, &site, &user, &html_for_task).await
+    });
+    gate.arrived.notified().await;
+    let (status, body) = patch_user(
+        &w.h,
+        &w.admin_cookie,
+        &admin2_id,
+        json!({ "is_admin": false }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    gate.release.notify_one();
+    let config = handle
+        .await
+        .expect("legacy live task")
+        .expect("live config");
+    assert!(
+        config["entities"].as_object().unwrap().is_empty(),
+        "non-session principal must be reloaded and filtered after fetch: {config}"
+    );
+}
+
+#[tokio::test]
+async fn history_revalidates_session_and_permission_after_ha_fetch() {
+    enum Change {
+        Selection,
+        Logout,
+    }
+    for change in [Change::Selection, Change::Logout] {
+        let w = setup_world().await;
+        let site_prefix = format!("{}:", w.site_id);
+        let html = format!(r#"<span data-castellan-entity="{site_prefix}camera.front"></span>"#);
+        let dash_id = create_public_dashboard(&w.h, &w.admin_cookie, "History gate", &html).await;
+        let gate = Arc::new(CameraGate {
+            arrived: Notify::new(),
+            release: Notify::new(),
+        });
+        w.mock.mock.lock().unwrap().history_gate = Some(gate.clone());
+        let app = w.h.app.clone();
+        let cookie = w.alice_cookie.clone();
+        let path = format!(
+            "/api/v1/dashboards/{dash_id}/history?entity={}&range=24h",
+            format!("{site_prefix}camera.front").replace(':', "%3A")
+        );
+        let handle =
+            tokio::spawn(async move { call(&app, Method::GET, &path, Some(&cookie), None).await });
+        gate.arrived.notified().await;
+        match change {
+            Change::Selection => {
+                let (status, body) = put_camera(
+                    &w.h,
+                    &w.admin_cookie,
+                    &w.site_id,
+                    "camera.front",
+                    false,
+                    &[],
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+            }
+            Change::Logout => {
+                let (status, _, _) = call(
+                    &w.h.app,
+                    Method::POST,
+                    "/api/v1/auth/logout",
+                    Some(&w.alice_cookie),
+                    None,
+                )
+                .await;
+                assert_eq!(status, StatusCode::NO_CONTENT);
+            }
+        }
+        gate.release.notify_one();
+        let (status, _, body) = handle.await.expect("history task");
+        match change {
+            Change::Selection => assert_eq!(status, StatusCode::FORBIDDEN, "{body}"),
+            Change::Logout => assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}"),
+        }
+    }
 }

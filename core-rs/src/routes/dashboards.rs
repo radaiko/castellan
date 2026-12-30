@@ -431,7 +431,7 @@ pub async fn get_dashboard_html(
         .ok_or_else(|| AppError::NotFound("dashboard not found".to_string()))?;
     let sanitized = sanitize_dashboard_html(&stored.html);
     let live_config =
-        crate::live::live_config_global_sanitized(&state, &current.user, &sanitized, &stored.scope)
+        crate::live::live_config_global_sanitized(&state, &current, &sanitized, &stored.scope)
             .await?;
     let nonce = new_nonce();
     let html = crate::live::inject_runtime(&sanitized, &live_config, &nonce);
@@ -466,7 +466,7 @@ pub async fn get_dashboard_live(
         .ok_or_else(|| AppError::NotFound("dashboard not found".to_string()))?;
     let sanitized = sanitize_dashboard_html(&stored.html);
     let live_config =
-        crate::live::live_config_global_sanitized(&state, &current.user, &sanitized, &stored.scope)
+        crate::live::live_config_global_sanitized(&state, &current, &sanitized, &stored.scope)
             .await?;
     Ok(Json(live_config))
 }
@@ -491,7 +491,7 @@ pub async fn get_dashboard_history(
         &state,
         &stored.html,
         &stored.scope,
-        &current.user,
+        &current,
         &query.entity,
         &query.range,
     )

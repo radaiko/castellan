@@ -143,9 +143,52 @@ async fn visible_entities(
         .map_err(AppError::from)
 }
 
-/// Lists keyed by their spec text, as written in the dashboard.
-pub(crate) async fn dashboard_lists(
+/// Fetched states for every site needed by the requested list specs. Building
+/// this performs all outbound Home Assistant reads before permissions are
+/// revalidated and results are finalized.
+pub(crate) struct ListPrefetch {
+    sites: HashMap<String, Option<Arc<HashMap<String, Value>>>>,
+}
+
+/// Complete all outbound HA state fetches needed by `specs` for the initial
+/// viewer. No response items are produced here.
+pub(crate) async fn prefetch_dashboard_lists(
     state: &AppState,
+    user: &UserView,
+    specs: &[String],
+    scope: &DashboardScope,
+) -> Result<ListPrefetch, AppError> {
+    let mut sites: HashMap<String, Option<Arc<HashMap<String, Value>>>> = HashMap::new();
+    for raw in specs.iter().take(MAX_LISTS) {
+        let Some(spec) = parse_spec(raw) else {
+            continue;
+        };
+        let pinned = match scope {
+            DashboardScope::LegacySite(site) => Some(site.as_str()),
+            DashboardScope::LegacySiteRemoved => continue,
+            DashboardScope::Global => None,
+        };
+        let candidates = visible_entities(state, user, spec.domain).await?;
+        for (site_id, _, _) in &candidates {
+            if pinned.is_some_and(|site| site != site_id)
+                || spec.site.is_some_and(|site| site != site_id)
+            {
+                continue;
+            }
+            if !sites.contains_key(site_id) {
+                let states = site_states(state, site_id).await;
+                sites.insert(site_id.clone(), states);
+            }
+        }
+    }
+    Ok(ListPrefetch { sites })
+}
+
+/// Filter the prefetched list states against the freshly revalidated viewer
+/// and current database permissions. Performs no outbound Home Assistant reads.
+pub(crate) async fn finalize_dashboard_lists(
+    state: &AppState,
+    prefetch: &ListPrefetch,
     user: &UserView,
     specs: &[String],
     scope: &DashboardScope,
@@ -160,22 +203,6 @@ pub(crate) async fn dashboard_lists(
             DashboardScope::LegacySiteRemoved => continue,
             DashboardScope::Global => None,
         };
-        // Compute candidates first, load the slow HA states they need, then
-        // re-check visibility from the database before emitting anything:
-        // selection, kind or bucket/group roles may change while HA answers.
-        let candidates = visible_entities(state, user, spec.domain).await?;
-        let mut sites: HashMap<String, Option<Arc<HashMap<String, Value>>>> = HashMap::new();
-        for (site_id, _, _) in &candidates {
-            if pinned.is_some_and(|site| site != site_id)
-                || spec.site.is_some_and(|site| site != site_id)
-            {
-                continue;
-            }
-            if !sites.contains_key(site_id) {
-                let states = site_states(state, site_id).await;
-                sites.insert(site_id.clone(), states);
-            }
-        }
         let fresh = visible_entities(state, user, spec.domain).await?;
         let mut items = Vec::new();
         let mut offline = false;
@@ -185,7 +212,7 @@ pub(crate) async fn dashboard_lists(
             {
                 continue;
             }
-            let Some(states_opt) = sites.get(&site_id) else {
+            let Some(states_opt) = prefetch.sites.get(&site_id) else {
                 // A site became visible during the fetch; its states were not
                 // loaded, so fail closed until the next poll.
                 offline = true;

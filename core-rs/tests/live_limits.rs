@@ -273,7 +273,7 @@ async fn fixture(extras: &[String]) -> Fixture {
     .await
     .expect("insert site");
     sqlx::query(
-        "INSERT INTO devices (site_id, device_id, name, bucket_id) VALUES (?, 'dev1', 'Limit lamp', ?)",
+        "INSERT INTO devices (site_id, device_id, name, bucket_id, carries_camera) VALUES (?, 'dev1', 'Limit lamp', ?, 0)",
     )
     .bind(SITE_ID)
     .bind(BUCKET_ID)

@@ -225,7 +225,13 @@ rules:
   deleting a site or user cascades. Re-select accounts after a camera returns or
   is reassigned. The device-carries-camera flag is persisted from the HA entity
   registry (migration 0011), so a camera temporarily missing from HA states
-  keeps its device hidden from non-admins.
+  keeps its device hidden from non-admins. On upgrade, existing devices are
+  **unverified** and treated as carrying a camera (hidden from non-admins,
+  including dashboard actions) until a successful sync refreshes the flag from
+  the entity registry; run a sync after upgrading before regular users can see
+  devices. Selecting users for a camera whose associated device is absent or
+  missing is rejected (422), and a returning device clears stale camera
+  selections and outdoor flags.
 - Admins see camera names and settings for management, but get no picture or
   permitted-camera list entry unless selected themselves.
 - Endpoints (cookie sessions only; API tokens and MCP cannot fetch pictures or

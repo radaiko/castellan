@@ -488,24 +488,26 @@ fn entry_json(access: &EntityAccess, live: Option<&Value>) -> Value {
 }
 
 /// Build the embedded live config for one dashboard HTML response. Only
-/// entities visible to `user` are fetched/included. The input is sanitized
-/// first so bindings are discovered only from markup the browser will render,
-/// never from stripped comments, scripts or dangerous elements.
-pub async fn live_config(
+/// entities visible to the caller are fetched/included, and visibility is
+/// revalidated against the live session/account after all outbound fetches.
+/// The input is sanitized first so bindings are discovered only from markup
+/// the browser will render, never from stripped comments, scripts or dangerous
+/// elements.
+pub async fn live_config<A: ActionPrincipal + ?Sized>(
     state: &AppState,
     site_id: &str,
-    user: &UserView,
+    actor: &A,
     html: &str,
 ) -> Result<Value, AppError> {
     let sanitized = crate::routes::dashboards::sanitize_dashboard_html(html);
-    live_config_sanitized(state, site_id, user, &sanitized).await
+    live_config_sanitized(state, site_id, actor, &sanitized).await
 }
 
 /// Same as [`live_config`], for callers that already sanitized the fragment.
-pub(crate) async fn live_config_sanitized(
+pub(crate) async fn live_config_sanitized<A: ActionPrincipal + ?Sized>(
     state: &AppState,
     site_id: &str,
-    user: &UserView,
+    actor: &A,
     html: &str,
 ) -> Result<Value, AppError> {
     let ids = extract_live_ids(html);
@@ -516,10 +518,11 @@ pub(crate) async fn live_config_sanitized(
     // already in flight, before touching the database or Home Assistant. The
     // permit is released on return or if the request future is cancelled.
     let _admission = state.try_live_request_slot()?;
+    let initial_user = actor.user();
     let mut conn = state.pool.acquire().await?;
     let mut allowed = Vec::new();
     for id in ids {
-        if let Some(access) = entity_access(&mut conn, user, site_id, &id).await? {
+        if let Some(access) = entity_access(&mut conn, initial_user, site_id, &id).await? {
             allowed.push((id, access));
         }
     }
@@ -552,13 +555,14 @@ pub(crate) async fn live_config_sanitized(
     } else {
         vec![None; allowed.len()]
     };
-    // Re-check visibility after the slow HA fetches before emitting anything:
-    // selection, account kind and bucket/group roles may have changed while
-    // the requests were in flight. Use the freshly read access level too.
+    // All outbound reads are complete. Revalidate the exact session/account
+    // (or reload a non-session principal) and filter the whole response
+    // against current permissions, selection, kind and roles.
+    let fresh_user = revalidate_principal(state, actor).await?;
     let mut check_conn = state.pool.acquire().await?;
     let mut entities = Map::new();
     for ((id, _), value) in allowed.iter().zip(results) {
-        if let Some(fresh) = entity_access(&mut check_conn, user, site_id, id).await? {
+        if let Some(fresh) = entity_access(&mut check_conn, &fresh_user, site_id, id).await? {
             entities.insert(id.clone(), entry_json(&fresh, value.as_ref()));
         }
     }
@@ -571,21 +575,21 @@ pub(crate) async fn live_config_sanitized(
 /// `site_id:domain.object` (explicit site). Each bound entity is fetched
 /// through its own site's Home Assistant connection and remains
 /// permission-filtered per viewer.
-pub async fn live_config_global(
+pub async fn live_config_global<A: ActionPrincipal + ?Sized>(
     state: &AppState,
-    user: &UserView,
+    actor: &A,
     html: &str,
     scope: &DashboardScope,
 ) -> Result<Value, AppError> {
     let sanitized = crate::routes::dashboards::sanitize_dashboard_html(html);
-    live_config_global_sanitized(state, user, &sanitized, scope).await
+    live_config_global_sanitized(state, actor, &sanitized, scope).await
 }
 
 /// Same as [`live_config_global`], for callers that already sanitized the
 /// fragment.
-pub(crate) async fn live_config_global_sanitized(
+pub(crate) async fn live_config_global_sanitized<A: ActionPrincipal + ?Sized>(
     state: &AppState,
-    user: &UserView,
+    actor: &A,
     html: &str,
     scope: &DashboardScope,
 ) -> Result<Value, AppError> {
@@ -595,10 +599,13 @@ pub(crate) async fn live_config_global_sanitized(
         return Ok(json!({ "entities": {} }));
     }
     let _admission = state.try_live_request_slot()?;
+    let initial_user = actor.user();
     let mut conn = state.pool.acquire().await?;
     let mut allowed = Vec::new();
     for binding in bindings {
-        if let Some((site_id, access)) = resolve_binding(&mut conn, user, &binding, scope).await? {
+        if let Some((site_id, access)) =
+            resolve_binding(&mut conn, initial_user, &binding, scope).await?
+        {
             let entity_id = parse_binding(&binding)
                 .map(|(_, entity)| entity.to_string())
                 .unwrap_or_default();
@@ -636,15 +643,18 @@ pub(crate) async fn live_config_global_sanitized(
         }
     });
     let results = join_all(fetches).await;
-    // Re-resolve every binding after the slow HA fetches: selection, kind,
-    // roles, entity removal or site removal that happened in flight must not
-    // emit previously authorized values. A binding must also still resolve to
-    // the same site whose connection produced the fetched value.
+    // Complete all outbound list reads too before revalidating permissions.
+    let list_prefetch =
+        crate::lists::prefetch_dashboard_lists(state, initial_user, &lists, scope).await?;
+
+    // All outbound reads are complete. Revalidate the exact session/account
+    // and filter both bindings and lists against current permissions.
+    let fresh_user = revalidate_principal(state, actor).await?;
     let mut check_conn = state.pool.acquire().await?;
     let mut entities = Map::new();
     for ((binding, site_id, _, _), value) in allowed.iter().zip(results) {
         if let Some((fresh_site, fresh_access)) =
-            resolve_binding(&mut check_conn, user, binding, scope).await?
+            resolve_binding(&mut check_conn, &fresh_user, binding, scope).await?
         {
             if fresh_site == *site_id {
                 entities.insert(binding.clone(), entry_json(&fresh_access, value.as_ref()));
@@ -652,7 +662,9 @@ pub(crate) async fn live_config_global_sanitized(
         }
     }
     drop(check_conn);
-    let lists = crate::lists::dashboard_lists(state, user, &lists, scope).await?;
+    let lists =
+        crate::lists::finalize_dashboard_lists(state, &list_prefetch, &fresh_user, &lists, scope)
+            .await?;
     Ok(json!({ "entities": entities, "lists": lists }))
 }
 
@@ -726,6 +738,57 @@ impl ActionPrincipal for auth::CurrentUser {
 
     fn session_binding(&self) -> Option<(&str, i64)> {
         Some((&self.token_hash, self.security_version))
+    }
+}
+
+/// Revalidate an in-flight read's principal after all outbound Home Assistant
+/// reads complete. A session-bound caller must still have that exact session,
+/// active account and unchanged security version; a non-session principal is
+/// reloaded from the database and must still be active.
+pub(crate) async fn revalidate_principal<A: ActionPrincipal + ?Sized>(
+    state: &AppState,
+    actor: &A,
+) -> Result<UserView, AppError> {
+    let actor_user = actor.user();
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    let outcome: Result<UserView, AppError> = if let Some((token_hash, expected_version)) =
+        actor.session_binding()
+    {
+        auth::revalidate_session_in_tx(&mut tx, token_hash, &actor_user.id, expected_version, false)
+            .await
+    } else {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {} FROM users WHERE id = ?",
+            crate::models::USER_COLUMNS
+        )))
+        .bind(&actor_user.id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        match row {
+            Some(row) => {
+                let user = UserView::from_row(&row)?;
+                if user.is_active {
+                    Ok(user)
+                } else {
+                    Err(AppError::Unauthorized(
+                        "authentication required".to_string(),
+                    ))
+                }
+            }
+            None => Err(AppError::Unauthorized(
+                "authentication required".to_string(),
+            )),
+        }
+    };
+    match outcome {
+        Ok(user) => {
+            tx.rollback().await?;
+            Ok(user)
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            Err(err)
+        }
     }
 }
 

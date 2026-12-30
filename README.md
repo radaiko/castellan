@@ -187,7 +187,13 @@ The core is a Rust service (axum + sqlx/SQLite).
   `device_id` changes, and a site URL/token change clears camera settings; site
   and user deletion cascade. Migration 0011 persists whether a device carries a
   camera from the HA entity registry, so a camera temporarily missing from
-  `/api/states` keeps its device hidden from non-admins. Camera snapshots are
+  `/api/states` keeps its device hidden from non-admins. Existing databases are
+  fail-closed: all pre-existing devices start unverified (`carries_camera = 1`,
+  hidden from non-admins including actions) until a successful sync refreshes
+  the flag from the entity registry, so run a sync after upgrading before
+  regular users see devices. Granting camera selections to a camera whose
+  associated device is absent or missing is rejected (422); returning devices
+  clear stale camera selections and outdoor flags. Camera snapshots are
   cookie-session only (API
   tokens and MCP cannot fetch pictures or change access); static dashboard HTML
   is still not permission-filtered. Endpoints:

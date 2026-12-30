@@ -702,9 +702,10 @@ pub async fn list_visible_entities(
         "SELECT e.entity_id AS entity_id, e.domain AS domain, \
          e.friendly_name AS friendly_name, e.state AS state, e.device_id AS device_id, \
          e.area_id AS area_id, e.area_name AS area_name, e.floor_id AS floor_id, \
-         e.floor_name AS floor_name, e.last_updated AS last_updated FROM entities e \
-         WHERE e.site_id = ",
+         e.floor_name AS floor_name, e.last_updated AS last_updated, (",
     );
+    push_camera_entity_access(&mut rows_qb, &user.id);
+    rows_qb.push(") AS camera_permitted FROM entities e WHERE e.site_id = ");
     rows_qb.push_bind(site_id).push(" AND ");
     push_entity_visible(&mut rows_qb, user.is_admin, &user.id);
     push_entity_filters(&mut rows_qb, filters);
@@ -718,17 +719,28 @@ pub async fn list_visible_entities(
     let entities = rows
         .iter()
         .map(|row| {
+            let domain: String = row.try_get("domain")?;
+            let camera_permitted: i64 = row.try_get("camera_permitted")?;
+            let redact_camera = domain == "camera" && camera_permitted == 0;
             Ok(EntityView {
                 entity_id: row.try_get("entity_id")?,
-                domain: row.try_get("domain")?,
+                domain,
                 friendly_name: row.try_get("friendly_name")?,
-                state: row.try_get("state")?,
+                state: if redact_camera {
+                    None
+                } else {
+                    row.try_get("state")?
+                },
                 device_id: row.try_get("device_id")?,
                 area_id: row.try_get("area_id")?,
                 area_name: row.try_get("area_name")?,
                 floor_id: row.try_get("floor_id")?,
                 floor_name: row.try_get("floor_name")?,
-                last_updated: row.try_get("last_updated")?,
+                last_updated: if redact_camera {
+                    None
+                } else {
+                    row.try_get("last_updated")?
+                },
             })
         })
         .collect::<Result<Vec<_>, sqlx::Error>>()?;

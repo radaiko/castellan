@@ -46,7 +46,7 @@ async fn fixture() -> Fixture {
          VALUES ('u', 'viewer', 'x', 0, 1, ?1, ?1)",
         "INSERT INTO buckets (id, name, is_system, created_at, updated_at) VALUES ('b', 'B', 0, ?1, ?1)",
         "INSERT INTO sites (id, name, url, token_env, created_at, updated_at) VALUES ('s', 'S', ?2, ?3, ?1, ?1)",
-        "INSERT INTO devices (site_id, device_id, name, bucket_id) VALUES ('s', 'd', 'D', 'b')",
+        "INSERT INTO devices (site_id, device_id, name, bucket_id, carries_camera) VALUES ('s', 'd', 'D', 'b', 0)",
         "INSERT INTO entities (site_id, entity_id, domain, device_id) VALUES ('s', 'sensor.temp', 'sensor', 'd')",
     ] {
         sqlx::query(sql)
