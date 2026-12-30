@@ -189,7 +189,7 @@ fn ws_url(base: &Url) -> Result<String, String> {
     Ok(url.to_string())
 }
 
-async fn ws_connect(base: &Url, token: &str) -> Result<WsStream, String> {
+async fn ws_connect(base: &Url) -> Result<WsStream, String> {
     let url = ws_url(base)?;
     let request = url
         .into_client_request()
@@ -199,27 +199,24 @@ async fn ws_connect(base: &Url, token: &str) -> Result<WsStream, String> {
         .max_frame_size(Some(MAX_BODY_BYTES));
     let connect =
         tokio_tungstenite::connect_async_tls_with_config(request, Some(config), false, None);
-    let (mut ws, _) = tokio::time::timeout(REQUEST_TIMEOUT, connect)
+    let (ws, _) = tokio::time::timeout(REQUEST_TIMEOUT, connect)
         .await
         .map_err(|_| "Home Assistant websocket connect timeout".to_string())?
         .map_err(|_| "Home Assistant websocket connect failed".to_string())?;
-
-    let work = async {
-        let first = recv_json(&mut ws).await?;
-        if first.get("type").and_then(Value::as_str) != Some("auth_required") {
-            return Err("unexpected Home Assistant websocket handshake".to_string());
-        }
-        send_json(&mut ws, json!({ "type": "auth", "access_token": token })).await?;
-        let auth = recv_json(&mut ws).await?;
-        if auth.get("type").and_then(Value::as_str) != Some("auth_ok") {
-            return Err("Home Assistant websocket authentication failed".to_string());
-        }
-        Ok(())
-    };
-    tokio::time::timeout(REQUEST_TIMEOUT, work)
-        .await
-        .map_err(|_| "Home Assistant websocket timeout".to_string())??;
     Ok(ws)
+}
+
+async fn ws_authenticate(ws: &mut WsStream, token: &str) -> Result<(), String> {
+    let first = recv_json(ws).await?;
+    if first.get("type").and_then(Value::as_str) != Some("auth_required") {
+        return Err("unexpected Home Assistant websocket handshake".to_string());
+    }
+    send_json(ws, json!({ "type": "auth", "access_token": token })).await?;
+    let auth = recv_json(ws).await?;
+    if auth.get("type").and_then(Value::as_str) != Some("auth_ok") {
+        return Err("Home Assistant websocket authentication failed".to_string());
+    }
+    Ok(())
 }
 
 async fn registry_calls(base: &Url, token: &str) -> Result<HashMap<String, Vec<Value>>, String> {
@@ -229,8 +226,9 @@ async fn registry_calls(base: &Url, token: &str) -> Result<HashMap<String, Vec<V
         "config/area_registry/list",
         "config/floor_registry/list",
     ];
+    let mut ws = ws_connect(base).await?;
     let work = async {
-        let mut ws = ws_connect(base, token).await?;
+        ws_authenticate(&mut ws, token).await?;
         for (idx, cmd) in COMMANDS.iter().enumerate() {
             send_json(&mut ws, json!({ "id": idx + 1, "type": cmd })).await?;
         }
@@ -672,7 +670,8 @@ pub async fn fetch_statistics(
     let start_time = rfc3339(start)?;
     let end_time = rfc3339(end)?;
     let work = async {
-        let mut ws = ws_connect(&base, token).await?;
+        let mut ws = ws_connect(&base).await?;
+        ws_authenticate(&mut ws, token).await?;
         send_json(
             &mut ws,
             json!({
