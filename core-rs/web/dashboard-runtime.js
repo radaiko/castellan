@@ -412,7 +412,12 @@
         run.push((index * 320 / (data.values.length - 1)) + "," + (76 - (value - low) / height * 72));
       });
       flush();
-      summary = "Min " + shortNumber(data.min) + " \u00b7 max " + shortNumber(data.max);
+      var summaryUnit = "";
+      var info = entities[panel.entityId];
+      if (info && info.attributes && ENERGY_UNITS.indexOf(info.attributes.unit_of_measurement) !== -1) {
+        summaryUnit = " " + info.attributes.unit_of_measurement;
+      }
+      summary = "Min " + shortNumber(data.min) + " \u00b7 max " + shortNumber(data.max) + summaryUnit;
     } else if (data.segments.length) {
       var colors = Object.create(null);
       var palette = ["#d97706", "#059669", "#9333ea", "#dc2626"];
@@ -647,7 +652,9 @@
       ? info.attributes.unit_of_measurement
       : "";
     if (status !== "unavailable" && typeof unit === "string" && unit) {
-      var energy = node.getAttribute("data-castellan-field") ? null : energyText(info.state, unit);
+      var energy = (parts.kind === "tile" || parts.kind === "gauge") && !node.getAttribute("data-castellan-field")
+        ? energyText(info.state, unit)
+        : null;
       text = energy !== null ? energy : text + " " + unit;
     }
     if (parts.button) {

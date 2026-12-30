@@ -52,7 +52,8 @@ entities.
 Tiles, gauges and list rows show numeric energy states in `Wh`, `kWh` or `MWh`
 in a readable unit, moving upward at 1000 (for example `1256186 Wh` becomes
 `1.26 MWh`) with 1 decimal for `kWh` and 2 for `MWh`; otherwise
-`data-castellan-decimals` applies. `data-castellan-warn-above`, `-warn-below`,
+`data-castellan-decimals` applies. History Min/max summaries keep raw values
+and name the unit. `data-castellan-warn-above`, `-warn-below`,
 `data-castellan-min`, `-max` and `data-castellan-show-when` stay in the sensor's
 own value and unit.
 

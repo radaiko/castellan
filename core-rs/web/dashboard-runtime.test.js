@@ -32,6 +32,15 @@ function makeElement(tag, attrs, text) {
       this.children.push(child);
       return child;
     },
+    addEventListener(type, fn) {
+      if (!this.listeners) this.listeners = {};
+      (this.listeners[type] = this.listeners[type] || []).push(fn);
+    },
+    click() {
+      for (const fn of (this.listeners && this.listeners.click) || []) {
+        fn({ target: this, preventDefault() {} });
+      }
+    },
     hasAttribute(name) {
       return Object.prototype.hasOwnProperty.call(attributes, name);
     },
@@ -108,6 +117,9 @@ function createRuntime(entities, extraNodes, lists) {
     createElement(tag) {
       return makeElement(tag, {}, "");
     },
+    createElementNS(_namespace, tag) {
+      return makeElement(tag, {}, "");
+    },
     addEventListener(type, fn) {
       if (!docListeners[type]) docListeners[type] = [];
       docListeners[type].push(fn);
@@ -151,7 +163,7 @@ function createRuntime(entities, extraNodes, lists) {
     }
   }
 
-  const context = vm.createContext({ window, document, Uint8Array, MessageChannel });
+  const context = vm.createContext({ window, document, Uint8Array, MessageChannel, setInterval() { return 0; } });
   vm.runInContext(runtimeSource, context);
 
   const hello = sent.find((item) => item.data && item.data.type === "castellan:hello");
@@ -516,4 +528,29 @@ test("tile, gauge and list rows show energy values in readable units", () => {
   assert.equal(rows[0].children[1].textContent, " 1.26 MWh");
   assert.equal(rows[1].children[1].textContent, " 1500 W");
   assert.equal(rows[2].children[1].textContent, " 989.4 kWh");
+});
+
+test("history stays in raw energy units and names the unit in its summary", () => {
+  const history = makeElement("div", {
+    "data-castellan-widget": "history",
+    "data-castellan-entity": "sensor.energy"
+  });
+  const env = createRuntime({
+    "sensor.energy": { state: "2500", attributes: { unit_of_measurement: "Wh" } }
+  }, [history]);
+  assert.equal(history.castellanParts.value.textContent, "2500 Wh");
+  const box = history.children.find((child) => child.className === "castellan-history");
+  const tabs = box.children.find((child) => child.className === "castellan-tabs");
+  tabs.children[0].click();
+  const request = env.actions.find((item) => item.type === "castellan:history");
+  assert.ok(request, "history widget requests its data");
+  env.sendResult({
+    type: "castellan:history-result",
+    request_id: request.request_id,
+    ok: true,
+    data: { kind: "number", start: 0, end: 3600, min: 100, max: 2500, values: [100, 2500] }
+  });
+  const chart = box.children.find((child) => child.className === "castellan-chart");
+  const summary = chart.children.find((child) => child.className === "castellan-range");
+  assert.match(summary.textContent, /Min 100 \u00b7 max 2500 Wh$/);
 });
