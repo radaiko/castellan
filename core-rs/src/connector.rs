@@ -681,7 +681,7 @@ pub async fn fetch_statistics(
                 "end_time": end_time,
                 "statistic_ids": [entity_id],
                 "period": period,
-                "types": ["mean", "min", "max"]
+                "types": ["mean", "min", "max", "state"]
             }),
         )
         .await?;

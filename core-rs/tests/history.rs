@@ -264,13 +264,46 @@ async fn statistics_are_used_and_only_one_entity_is_requested() {
     assert_eq!(commands[0]["type"], "recorder/statistics_during_period");
     assert_eq!(commands[0]["statistic_ids"], json!(["sensor.temp"]));
     assert_eq!(commands[0]["period"], "5minute");
-    assert_eq!(commands[0]["types"], json!(["mean", "min", "max"]));
+    assert_eq!(commands[0]["types"], json!(["mean", "min", "max", "state"]));
     let start =
         OffsetDateTime::parse(commands[0]["start_time"].as_str().unwrap(), &Rfc3339).unwrap();
     let end = OffsetDateTime::parse(commands[0]["end_time"].as_str().unwrap(), &Rfc3339).unwrap();
     assert_eq!((end - start).whole_seconds(), 24 * 3600);
     assert_eq!(commands[1]["statistic_ids"], json!(["sensor.temp"]));
     assert_eq!(commands[1]["period"], "hour");
+}
+
+#[tokio::test]
+async fn sum_statistics_use_state_rows_without_raw_history() {
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let stats = json!({
+        "sensor.temp": [
+            {"start": (now - 80_000) * 1000, "end": (now - 40_000) * 1000,
+             "state": 100.0, "sum": 5.0},
+            {"start": (now - 30_000) * 1000, "end": (now - 5_000) * 1000,
+             "state": 150.0, "sum": 9.0}
+        ]
+    });
+    let f = fixture_with(MockHistory {
+        stats: Some(stats),
+        ..Default::default()
+    })
+    .await;
+    f.allow_viewer().await;
+    let out = f.history(HTML, "sensor.temp", "24h").await.unwrap();
+    assert_eq!(out["kind"], "number");
+    assert_eq!(out["min"], 100.0);
+    assert_eq!(out["max"], 150.0);
+    assert_eq!(out["values"].as_array().unwrap().len(), 160);
+    assert_eq!(out["values"][20], 100.0);
+    assert_eq!(out["values"][120], 150.0);
+    let mock = f.mock.lock().unwrap();
+    assert_eq!(mock.http_hits, 0);
+    assert_eq!(mock.commands.len(), 1);
+    assert_eq!(
+        mock.commands[0]["types"],
+        json!(["mean", "min", "max", "state"])
+    );
 }
 
 #[tokio::test]

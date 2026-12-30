@@ -66,7 +66,8 @@ own value and unit.
 
 Numbers are drawn as a line (averages, gaps while unavailable), other states
 as a timeline. For numbers Home Assistant has statistics for, the chart uses
-its pre-computed 5-minute averages over `24h` and hourly averages over `7d`,
+its pre-computed 5-minute averages over `24h` and hourly averages over `7d`
+(totals such as energy counters show the value at the end of each period),
 so the newest values can be missing from the chart for up to 5 minutes or an
 hour; otherwise it falls back to raw history (time-weighted averages). Ranges
 are `24h` (default) and `7d`; Home Assistant keeps about 10 days unless

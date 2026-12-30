@@ -170,15 +170,20 @@ fn bucket_average(
 }
 
 /// Pre-computed statistics rows for one entity as the numeric chart shape.
-/// Only the requested entity key is read; rows without a numeric mean (for
-/// example energy totals that only have `sum`) return `None` for fallback.
+/// Only the requested entity key is read. Numeric means win; without any
+/// mean, numeric `state` values (totals) are charted per period. Rows with
+/// neither return `None` for the raw-history fallback.
 fn statistics_summary(result: &Value, entity_id: &str, start: i64, end: i64) -> Option<Value> {
     let rows = result.get(entity_id)?.as_array()?;
+    let use_mean = rows
+        .iter()
+        .any(|row| finite_number(row.get("mean")).is_some());
+    let key = if use_mean { "mean" } else { "state" };
     let mut has_rows = false;
     let mut intervals = Vec::new();
     let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
     for row in rows {
-        let Some(mean) = finite_number(row.get("mean")) else {
+        let Some(value) = finite_number(row.get(key)) else {
             continue;
         };
         let (Some(from), Some(to)) = (
@@ -188,12 +193,17 @@ fn statistics_summary(result: &Value, entity_id: &str, start: i64, end: i64) -> 
             continue;
         };
         has_rows = true;
-        min = min.min(finite_number(row.get("min")).unwrap_or(mean));
-        max = max.max(finite_number(row.get("max")).unwrap_or(mean));
+        if use_mean {
+            min = min.min(finite_number(row.get("min")).unwrap_or(value));
+            max = max.max(finite_number(row.get("max")).unwrap_or(value));
+        } else {
+            min = min.min(value);
+            max = max.max(value);
+        }
         let from = from.max(start);
         let to = to.min(end);
         if to > from {
-            intervals.push((from, to, mean));
+            intervals.push((from, to, value));
         }
     }
     if !has_rows {
@@ -326,5 +336,28 @@ mod tests {
         assert!(out["values"][45].is_null());
         assert_eq!(out["values"][100], 20.0);
         assert!(statistics_summary(&json!({}), "sensor.temp", 0, 1600).is_none());
+    }
+
+    #[test]
+    fn statistics_use_state_without_mean_and_mean_wins_over_state() {
+        let state_rows = json!({
+            "sensor.total": [
+                {"start": 0, "end": 400_000, "state": 100.0, "sum": 5.0},
+                {"start": 400_000, "end": 1_600_000, "state": 150.0, "sum": 9.0}
+            ]
+        });
+        let out = statistics_summary(&state_rows, "sensor.total", 0, 1600).unwrap();
+        assert_eq!(out["min"], 100.0);
+        assert_eq!(out["max"], 150.0);
+        assert_eq!(out["values"][0], 100.0);
+        assert_eq!(out["values"][100], 150.0);
+
+        let both = json!({
+            "sensor.temp": [{"start": 0, "end": 1_600_000, "mean": 10.0, "state": 99.0}]
+        });
+        let out = statistics_summary(&both, "sensor.temp", 0, 1600).unwrap();
+        assert_eq!(out["min"], 10.0);
+        assert_eq!(out["max"], 10.0);
+        assert_eq!(out["values"][0], 10.0);
     }
 }
