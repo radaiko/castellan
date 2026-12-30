@@ -127,6 +127,29 @@
     return formatValue(value);
   }
 
+  var ENERGY_UNITS = ["Wh", "kWh", "MWh"];
+
+  // Energy values step up one unit per 1000; null means unchanged.
+  function energyText(value, unit) {
+    var index = ENERGY_UNITS.indexOf(unit);
+    if (index === -1) {
+      return null;
+    }
+    var numeric = numericValue(value);
+    if (numeric === null) {
+      return null;
+    }
+    var next = index;
+    while (next < ENERGY_UNITS.length - 1 && Math.abs(numeric) >= 1000) {
+      numeric /= 1000;
+      next += 1;
+    }
+    if (next === index) {
+      return null;
+    }
+    return numeric.toFixed(next === 1 ? 1 : 2) + " " + ENERGY_UNITS[next];
+  }
+
   function getField(info, path, decimals) {
     if (!info) {
       return "";
@@ -624,7 +647,8 @@
       ? info.attributes.unit_of_measurement
       : "";
     if (status !== "unavailable" && typeof unit === "string" && unit) {
-      text += " " + unit;
+      var energy = node.getAttribute("data-castellan-field") ? null : energyText(info.state, unit);
+      text = energy !== null ? energy : text + " " + unit;
     }
     if (parts.button) {
       var on = !!info && info.state === "on";
@@ -666,7 +690,11 @@
       list.items.forEach(function (item) {
         var row = addPart(rows, "li", "");
         addPart(row, "span", "").textContent = formatValue(item.name);
-        addPart(row, "strong", "").textContent = " " + formatValue(item.state) + (item.unit ? " " + formatValue(item.unit) : "");
+        var unitText = item.unit ? formatValue(item.unit) : "";
+        var energy = unitText ? energyText(item.state, unitText) : null;
+        addPart(row, "strong", "").textContent = " " + (energy !== null
+          ? energy
+          : formatValue(item.state) + (unitText ? " " + unitText : ""));
       });
       var note = [];
       if (!list.items.length) {
