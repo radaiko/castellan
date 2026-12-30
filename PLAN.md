@@ -61,6 +61,7 @@ another feature, this wins. The main problem today is UI/UX.
 | R12 | **Own section names** (owner decision) | The home screen groups devices under names the administrator chooses during setup, such as family names. No fixed names like "our flat". | Bucket names exist; no home screen |
 | R13 | **Apartments** (owner decision) | The building's apartments can be shown one at a time or all together, limited to what the account may see. | No home screen |
 | R14 | **Gas and water** (owner decision) | Gas and water values can be put on a dashboard with the dashboard generator. | Only by writing dashboard HTML |
+| R15 | **Flow diagrams** (owner decision) | Live diagrams show where energy and heat are flowing. Proposed: the administrator defines the boxes and connections and attaches a sensor to each, so the same tool covers water and gas. | Missing |
 
 Every permission rule is enforced by the server, fails closed and has a test
 that shows the denied case. The audit log (R5) is append-only and also records
@@ -105,7 +106,10 @@ Proposed rules so a camera is never shown by accident:
 
 - Selection is per camera.
 - Each camera is indoor unless the administrator marks it outdoor. An account
-  marked as child or guest can never see an indoor camera, even if selected.
+  marked as child or guest can never see an indoor camera, even if selected
+  (owner decision).
+- Everything else on a camera's device (names, sensors, switches) is hidden from
+  accounts that are not selected for one of its cameras.
 
 - Bucket roles and groups never give access to a camera.
 - A new camera has no accounts selected. A camera that returns or is found
@@ -131,7 +135,7 @@ promised.
    R7), agreed with the owner before it is built.
 2. One server-side permission check used by every read and action. Split the web
    UI into modules as the new screens are built.
-3. R10, then R1, R6, R8, R9, R11, R12 and R13. R14 comes with R2.
+3. R10, then R1, R6, R8, R9, R11, R12 and R13. R14 and R15 come with R2.
 4. R3 and R4.
 5. R5 and R2.
 6. Deploy for daily use by one family, then the others.
@@ -152,5 +156,5 @@ that makes the result simpler.
 
 1. What may a guest do, and for how long?
 2. Is access from outside the home needed?
-3. What is the dashboard generator? Proposed: the administrator picks values and
-   devices and arranges them, without writing HTML.
+3. How far should the dashboard generator go beyond flow diagrams and
+   hand-written HTML?
