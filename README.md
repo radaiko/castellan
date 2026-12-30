@@ -626,15 +626,15 @@ Published container images are built and pushed to GitHub Container Registry by
 `.github/workflows/release.yml` when a semantic-version tag (`vX.Y.Z`) is pushed
 on `main`. Each release publishes `linux/amd64` and `linux/arm64` images plus
 provenance/SBOM attestations, with image tags `X.Y.Z`, `X.Y`, `X` and (for stable git tags
-without `-`) `latest` under `ghcr.io/radaiko/castellan` (a git tag `v0.0.11`
-publishes image tag `0.0.11`). The release job
+without `-`) `latest` under `ghcr.io/radaiko/castellan` (a git tag `v0.0.12`
+publishes image tag `0.0.12`). The release job
 validates the tag is semver on `main`, builds a native image, runs the hardened
 container smoke test, then publishes. Example:
 
 ```bash
-git tag v0.0.11 && git push origin v0.0.11
-docker pull ghcr.io/radaiko/castellan:0.0.11
-CASTELLAN_IMAGE=ghcr.io/radaiko/castellan:0.0.11 docker compose up -d
+git tag v0.0.12 && git push origin v0.0.12
+docker pull ghcr.io/radaiko/castellan:0.0.12
+CASTELLAN_IMAGE=ghcr.io/radaiko/castellan:0.0.12 docker compose up -d
 ```
 
 Compose (Docker Compose v2.24+ or Podman Compose with the optional `env_file`
@@ -931,7 +931,7 @@ curl -s -c cookies.txt -X POST localhost:8080/api/v1/auth/login \
   -d '{"username":"owner","password":"'"$ADMIN_PASSWORD"'"}'
 curl -s -b cookies.txt -X POST localhost:8080/api/v1/sites \
   -H 'content-type: application/json' \
-  -d '{"name":"Home","url":"http://10.0.0.11:8123","token_env":"HA_HOME_TOKEN"}'
+  -d '{"name":"Home","url":"http://10.0.0.12:8123","token_env":"HA_HOME_TOKEN"}'
 
 # Create a bucket, grant a user viewer role and a group interacter role, move
 # one device into it, then read the assignment and inventory back.
