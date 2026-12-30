@@ -1162,3 +1162,38 @@ def test_stored_child_selection_is_announced_before_a_save_removes_it(camera_sta
         expect(notice).to_be_hidden()
         expect(save).to_have_text("Save")
         browser.close()
+
+
+def test_same_named_accounts_and_cameras_can_be_told_apart(camera_stack: Stack):
+    stack = camera_stack
+    create_user(stack, "alex.one", ADULT_PASSWORD, "Alex", "adult")
+    create_user(stack, "alex.two", ADULT_PASSWORD, "Alex", "adult")
+    conn = sqlite3.connect(stack.db_path, timeout=10)
+    try:
+        conn.execute(
+            "INSERT INTO entities (site_id, entity_id, domain, friendly_name, state, device_id) "
+            "VALUES (?, 'camera.second', 'camera', ?, 'idle', ?)",
+            (SITE_ID, CAMERA_NAME, DEVICE_ID),
+        )
+        conn.execute(
+            "INSERT INTO cameras (site_id, entity_id, device_id, outdoor) "
+            "VALUES (?, 'camera.second', ?, 0)",
+            (SITE_ID, DEVICE_ID),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True, args=["--no-sandbox"])
+        page = browser.new_page()
+        login_app(page, stack.base_url, ADMIN_USER, ADMIN_PASSWORD)
+        page.locator('.side-nav-item[data-page="settings"]').click()
+        page.locator("#tab-cameras").click()
+        cards = page.locator("#cameras-settings-list .camera-settings-card")
+        expect(cards).to_have_count(2, timeout=10000)
+        for entity_id in (ENTITY_ID, "camera.second"):
+            expect(cards.filter(has_text=f"ID: {entity_id}")).to_have_count(1)
+        for username in ("alex.one", "alex.two"):
+            expect(cards.first.locator(".chip-toggle", has_text=f"(@{username})")).to_have_count(1)
+        browser.close()
