@@ -135,7 +135,7 @@ promised.
    R7), agreed with the owner before it is built.
 2. One server-side permission check used by every read and action. Split the web
    UI into modules as the new screens are built.
-3. R10, then R1, R6, R8, R9, R11, R12 and R13. R14 and R15 come with R2.
+3. R10, then R1, R6, R8, R9, R11, R12 and R13. R14 and R15 come with R2. The energy and heat diagrams are rough drafts (owner decision): rework them from the real installation before building, including the much richer data of the Victron system for power.
 4. R3 and R4.
 5. R5 and R2.
 6. Deploy for daily use by one family, then the others.
