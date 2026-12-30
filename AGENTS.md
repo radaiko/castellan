@@ -11,7 +11,9 @@ patches only with a copyright-assignment CLA (not yet written).
   reference an environment variable (`token_env`). Plaintext site tokens never go into
   the DB, logs, errors, API responses, fixtures or git.
 - **State changes only through the restricted action path.** Sync and connector
-  reads must remain GET + WebSocket registry reads. The only allowed state-changing
+  reads must remain GET + WebSocket registry reads; the one other WebSocket read is
+  `recorder/statistics_during_period` for dashboard history of a single visible
+  entity (owner decision). The only allowed state-changing
   HA call is the allowlisted dashboard action endpoint (`switch`/`light`/`fan`/
   `input_boolean`, `toggle`/`turn_on`/`turn_off`; `light` brightness 1–100 %;
   `climate` single target temperature within 5–30 °C / 41–86 °F and the
