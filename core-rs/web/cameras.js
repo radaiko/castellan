@@ -1,0 +1,1097 @@
+/* Castellan camera access settings and still viewer. Source-available, All Rights Reserved (see LICENSE). */
+(function () {
+  "use strict";
+
+  const SNAPSHOT_INTERVAL_MS = 3000;
+  const TICK_INTERVAL_MS = 500;
+  const MAX_BACKOFF_MS = 30000;
+  const MAX_AUTO_RETRIES = 3;
+  const KIND_LABELS = {
+    adult: "Adult",
+    child: "Child",
+    guest: "Guest"
+  };
+
+  let hooks = null;
+  let initialized = false;
+  let sessionGen = 0;
+
+  const permitted = {
+    cameras: [],
+    loaded: false,
+    requestId: 0
+  };
+
+  let pageActive = false;
+  let pageGen = 0;
+  let tickTimer = null;
+  const tiles = {};
+
+  const settings = {
+    generation: 0,
+    cards: {},
+    activeUsers: [],
+    usersById: {}
+  };
+
+  function byId(id) {
+    return document.getElementById(id);
+  }
+
+  function el(tag, props) {
+    const node = document.createElement(tag);
+    if (props) {
+      Object.keys(props).forEach(function (key) {
+        const value = props[key];
+        if (value === null || value === undefined || value === false) {
+          return;
+        }
+        if (key === "text") {
+          node.textContent = String(value);
+        } else if (key === "class") {
+          node.className = String(value);
+        } else if (key === "value") {
+          node.value = String(value);
+        } else if (key === "disabled" || key === "hidden" || key === "checked") {
+          node[key] = Boolean(value);
+        } else {
+          node.setAttribute(key, String(value));
+        }
+      });
+    }
+    for (let i = 2; i < arguments.length; i += 1) {
+      const child = arguments[i];
+      if (child === null || child === undefined) {
+        continue;
+      }
+      if (typeof child === "string" || typeof child === "number") {
+        node.appendChild(document.createTextNode(String(child)));
+      } else {
+        node.appendChild(child);
+      }
+    }
+    return node;
+  }
+
+  function clearNode(node) {
+    if (node) {
+      node.textContent = "";
+    }
+  }
+
+  function cameraKey(siteId, entityId) {
+    return String(siteId) + "\u0000" + String(entityId);
+  }
+
+  function errorMessage(err) {
+    if (err && err.message) {
+      return String(err.message);
+    }
+    return "Request failed.";
+  }
+
+  function kindSuffix(user) {
+    if (user && user.kind === "child") {
+      return " (child)";
+    }
+    if (user && user.kind === "guest") {
+      return " (guest)";
+    }
+    return "";
+  }
+
+  function accountName(user) {
+    const display = user && user.display_name ? String(user.display_name) : "";
+    if (display) {
+      return display;
+    }
+    return user && user.username ? String(user.username) : "Account";
+  }
+
+  function reportActionError(err) {
+    if (!hooks || typeof hooks.handleError !== "function") {
+      return;
+    }
+    try {
+      const result = hooks.handleError(err);
+      if (result && typeof result.catch === "function") {
+        result.catch(function () {});
+      }
+    } catch (ignored) {
+      // Error reporting must never break camera UI cleanup.
+    }
+  }
+
+  function hideCamerasNav() {
+    const nav = byId("nav-cameras");
+    if (nav) {
+      nav.hidden = true;
+    }
+  }
+
+  function updateNavVisibility() {
+    const nav = byId("nav-cameras");
+    if (!nav) {
+      return;
+    }
+    nav.hidden = !(permitted.loaded && permitted.cameras.length > 0);
+  }
+
+  function isPermitted() {
+    return !!(permitted.loaded && permitted.cameras.length > 0);
+  }
+
+  // --- camera page pictures ------------------------------------------------
+
+  function revokeTileUrl(tile) {
+    if (tile && tile.objectUrl) {
+      try {
+        URL.revokeObjectURL(tile.objectUrl);
+      } catch (ignored) {
+        // The URL may already be revoked by the browser.
+      }
+      tile.objectUrl = null;
+    }
+  }
+
+  function clearTilePicture(tile) {
+    if (!tile) {
+      return;
+    }
+    revokeTileUrl(tile);
+    if (tile.img) {
+      tile.img.removeAttribute("src");
+      tile.img.hidden = true;
+    }
+    tile.hasPicture = false;
+    tile.updatedAt = 0;
+  }
+
+  function abortTile(tile) {
+    if (!tile) {
+      return;
+    }
+    if (tile.controller) {
+      try {
+        tile.controller.abort();
+      } catch (ignored) {
+        // AbortController may already have completed.
+      }
+      tile.controller = null;
+    }
+    tile.inFlight = false;
+  }
+
+  function removeTile(tile) {
+    if (!tile) {
+      return;
+    }
+    tile.removed = true;
+    abortTile(tile);
+    clearTilePicture(tile);
+    if (tile.el && tile.el.parentNode) {
+      tile.el.parentNode.removeChild(tile.el);
+    }
+    if (tiles[tile.key] === tile) {
+      delete tiles[tile.key];
+    }
+  }
+
+  function stopPage(clearDom) {
+    pageGen += 1;
+    if (tickTimer !== null) {
+      clearInterval(tickTimer);
+      tickTimer = null;
+    }
+    Object.keys(tiles).forEach(function (key) {
+      removeTile(tiles[key]);
+    });
+    if (clearDom) {
+      const grid = byId("cameras-grid");
+      if (grid) {
+        clearNode(grid);
+      }
+      const empty = byId("cameras-page-empty");
+      if (empty) {
+        empty.hidden = true;
+      }
+    }
+  }
+
+  function pausePage() {
+    pageGen += 1;
+    if (tickTimer !== null) {
+      clearInterval(tickTimer);
+      tickTimer = null;
+    }
+    Object.keys(tiles).forEach(function (key) {
+      const tile = tiles[key];
+      abortTile(tile);
+      clearTilePicture(tile);
+      tile.nextAllowedAt = 0;
+      tile.failures = 0;
+      if (tile.statusEl) {
+        tile.statusEl.textContent = "Loading picture\u2026";
+      }
+    });
+  }
+
+  function backoffDelay(failures) {
+    const exponent = Math.max(1, Math.min(failures, 4));
+    return Math.min(MAX_BACKOFF_MS, SNAPSHOT_INTERVAL_MS * Math.pow(2, exponent));
+  }
+
+  function handleImageError(tile) {
+    if (!tile || tile.removed || !tile.img || !tile.objectUrl) {
+      return;
+    }
+    clearTilePicture(tile);
+    tile.failures += 1;
+    tile.nextAllowedAt = Date.now() + backoffDelay(tile.failures);
+    if (tile.statusEl) {
+      tile.statusEl.textContent = "Picture unavailable";
+    }
+  }
+
+  function createTile(camera) {
+    const key = cameraKey(camera.site_id, camera.entity_id);
+    const tile = {
+      key: key,
+      camera: camera,
+      snapshotUrl: camera.snapshot_url,
+      removed: false,
+      inFlight: false,
+      controller: null,
+      objectUrl: null,
+      hasPicture: false,
+      updatedAt: 0,
+      failures: 0,
+      nextAllowedAt: 0,
+      img: null,
+      nameEl: null,
+      statusEl: null,
+      el: null
+    };
+    const name = camera.name || "Camera";
+    const img = el("img", {
+      class: "camera-still",
+      alt: name + " still",
+      hidden: true
+    });
+    img.addEventListener("error", function () {
+      handleImageError(tile);
+    });
+    const nameEl = el("h3", { class: "camera-tile-name" }, name);
+    const statusEl = el("p", { class: "camera-tile-status" }, "Loading picture\u2026");
+    const caption = el("figcaption", { class: "camera-tile-caption" }, nameEl, statusEl);
+    const media = el("div", { class: "camera-tile-media" }, img);
+    tile.img = img;
+    tile.nameEl = nameEl;
+    tile.statusEl = statusEl;
+    tile.el = el("figure", { class: "camera-tile" }, media, caption);
+    return tile;
+  }
+
+  function fetchSnapshot(tile) {
+    if (!tile || tile.removed || tile.inFlight || !pageActive || document.hidden) {
+      return;
+    }
+    const gen = pageGen;
+    const controller = new AbortController();
+    tile.inFlight = true;
+    tile.controller = controller;
+    fetch(tile.snapshotUrl, {
+      method: "GET",
+      credentials: "same-origin",
+      cache: "no-store",
+      signal: controller.signal
+    }).then(function (response) {
+      if (tile.removed || gen !== pageGen || !pageActive || document.hidden) {
+        return null;
+      }
+      if (response.status === 401 || response.status === 404) {
+        removeTile(tile);
+        refreshPermitted();
+        return null;
+      }
+      if (!response.ok) {
+        const error = new Error("Snapshot request failed (" + response.status + ").");
+        error.status = response.status;
+        throw error;
+      }
+      return response.blob();
+    }).then(function (blob) {
+      if (!blob || tile.removed || gen !== pageGen || !pageActive || document.hidden) {
+        return;
+      }
+      if (blob.type && blob.type.indexOf("image/") !== 0) {
+        throw new Error("Unexpected snapshot format.");
+      }
+      const objectUrl = URL.createObjectURL(blob);
+      if (tile.removed || gen !== pageGen || !pageActive || document.hidden) {
+        URL.revokeObjectURL(objectUrl);
+        return;
+      }
+      const previous = tile.objectUrl;
+      tile.objectUrl = objectUrl;
+      tile.img.src = objectUrl;
+      tile.img.hidden = false;
+      tile.hasPicture = true;
+      tile.updatedAt = Date.now();
+      tile.failures = 0;
+      tile.nextAllowedAt = Date.now() + SNAPSHOT_INTERVAL_MS;
+      if (tile.statusEl) {
+        tile.statusEl.textContent = "Updated 0 s ago";
+      }
+      if (previous && previous !== objectUrl) {
+        try {
+          URL.revokeObjectURL(previous);
+        } catch (ignored) {
+          // The old URL may already be revoked.
+        }
+      }
+    }).catch(function (err) {
+      if (tile.removed || gen !== pageGen || !pageActive || document.hidden) {
+        return;
+      }
+      if (err && err.name === "AbortError") {
+        return;
+      }
+      clearTilePicture(tile);
+      tile.failures += 1;
+      tile.nextAllowedAt = Date.now() + backoffDelay(tile.failures);
+      if (tile.statusEl) {
+        tile.statusEl.textContent = "Picture unavailable";
+      }
+    }).finally(function () {
+      if (tile.controller === controller) {
+        tile.controller = null;
+        tile.inFlight = false;
+      }
+    });
+  }
+
+  function tick() {
+    if (!pageActive || document.hidden) {
+      return;
+    }
+    const now = Date.now();
+    Object.keys(tiles).forEach(function (key) {
+      const tile = tiles[key];
+      if (!tile || tile.removed) {
+        return;
+      }
+      if (tile.hasPicture && tile.updatedAt && tile.statusEl) {
+        const age = Math.max(0, Math.floor((now - tile.updatedAt) / 1000));
+        tile.statusEl.textContent = "Updated " + age + " s ago";
+      }
+      if (!tile.inFlight && now >= tile.nextAllowedAt) {
+        fetchSnapshot(tile);
+      }
+    });
+  }
+
+  function startPage() {
+    if (!pageActive || document.hidden) {
+      return;
+    }
+    if (tickTimer !== null) {
+      clearInterval(tickTimer);
+      tickTimer = null;
+    }
+    tickTimer = setInterval(tick, TICK_INTERVAL_MS);
+    tick();
+  }
+
+  function syncTiles() {
+    if (!pageActive) {
+      return;
+    }
+    const grid = byId("cameras-grid");
+    if (!grid) {
+      return;
+    }
+    const empty = byId("cameras-page-empty");
+    if (empty) {
+      empty.hidden = permitted.cameras.length > 0;
+    }
+    const desired = {};
+    permitted.cameras.forEach(function (camera) {
+      const key = cameraKey(camera.site_id, camera.entity_id);
+      desired[key] = true;
+      let tile = tiles[key];
+      if (tile) {
+        tile.camera = camera;
+        tile.snapshotUrl = camera.snapshot_url;
+        const name = camera.name || "Camera";
+        if (tile.nameEl) {
+          tile.nameEl.textContent = name;
+        }
+        if (tile.img) {
+          tile.img.alt = name + " still";
+        }
+      } else {
+        tile = createTile(camera);
+        tiles[key] = tile;
+        grid.appendChild(tile.el);
+      }
+    });
+    Object.keys(tiles).forEach(function (key) {
+      if (!desired[key]) {
+        removeTile(tiles[key]);
+      }
+    });
+  }
+
+  async function refreshPermitted() {
+    if (!hooks) {
+      return;
+    }
+    const gen = sessionGen;
+    const requestId = ++permitted.requestId;
+    try {
+      const data = await hooks.api("/api/v1/cameras/permitted");
+      if (gen !== sessionGen || requestId !== permitted.requestId) {
+        return;
+      }
+      if (!data || !Array.isArray(data.cameras)) {
+        throw new Error("Unexpected response from server.");
+      }
+      permitted.cameras = data.cameras;
+      permitted.loaded = true;
+      updateNavVisibility();
+      if (pageActive) {
+        if (permitted.cameras.length === 0) {
+          pageActive = false;
+          stopPage(true);
+          if (hooks.onNoCameras) {
+            hooks.onNoCameras();
+          }
+        } else {
+          syncTiles();
+          if (!document.hidden) {
+            startPage();
+          }
+        }
+      }
+    } catch (err) {
+      if (gen !== sessionGen || requestId !== permitted.requestId) {
+        return;
+      }
+      if (err && err.status === 401) {
+        reportActionError(err);
+        return;
+      }
+      permitted.cameras = [];
+      permitted.loaded = true;
+      updateNavVisibility();
+      if (pageActive) {
+        pageActive = false;
+        stopPage(true);
+        if (hooks.onNoCameras) {
+          hooks.onNoCameras();
+        }
+      }
+      if (hooks.notify) {
+        hooks.notify("Could not refresh camera access: " + errorMessage(err), "error");
+      }
+    }
+  }
+
+  // --- admin camera settings ----------------------------------------------
+
+  function effectiveStateFromCamera(camera, activeUsers, usersById) {
+    const outdoor = !!camera.outdoor;
+    const selected = new Set();
+    const rawIds = Array.isArray(camera.selected_user_ids) ? camera.selected_user_ids : [];
+    rawIds.forEach(function (rawId) {
+      const id = String(rawId);
+      const user = usersById[id];
+      if (!user || !user.is_active) {
+        return;
+      }
+      if (!outdoor && user.kind !== "adult") {
+        return;
+      }
+      selected.add(id);
+    });
+    return { outdoor: outdoor, selected: selected };
+  }
+
+  function rawStateFromCamera(camera) {
+    const seen = {};
+    const ids = [];
+    const rawIds = Array.isArray(camera.selected_user_ids) ? camera.selected_user_ids : [];
+    rawIds.forEach(function (rawId) {
+      const id = String(rawId);
+      if (!seen[id]) {
+        seen[id] = true;
+        ids.push(id);
+      }
+    });
+    ids.sort();
+    return { outdoor: !!camera.outdoor, ids: ids };
+  }
+
+  function buildRequestBody(card) {
+    const ids = [];
+    card.draftSelected.forEach(function (rawId) {
+      const id = String(rawId);
+      const user = card.usersById[id];
+      if (!user || !user.is_active) {
+        return;
+      }
+      if (!card.draftOutdoor && user.kind !== "adult") {
+        return;
+      }
+      ids.push(id);
+    });
+    ids.sort();
+    return {
+      outdoor: !!card.draftOutdoor,
+      selected_user_ids: ids
+    };
+  }
+
+  function sameState(state, outdoor, selected) {
+    if (!!state.outdoor !== !!outdoor) {
+      return false;
+    }
+    if (state.selected.size !== selected.size) {
+      return false;
+    }
+    let equal = true;
+    state.selected.forEach(function (id) {
+      if (!selected.has(id)) {
+        equal = false;
+      }
+    });
+    return equal;
+  }
+
+  function sameBody(a, b) {
+    if (!!a.outdoor !== !!b.outdoor) {
+      return false;
+    }
+    const left = a.selected_user_ids.slice().sort();
+    const right = b.selected_user_ids.slice().sort();
+    if (left.length !== right.length) {
+      return false;
+    }
+    for (let i = 0; i < left.length; i += 1) {
+      if (left[i] !== right[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function sameRawBody(raw, body) {
+    if (!!raw.outdoor !== !!body.outdoor) {
+      return false;
+    }
+    const left = raw.ids.slice().sort();
+    const right = body.selected_user_ids.slice().sort();
+    if (left.length !== right.length) {
+      return false;
+    }
+    for (let i = 0; i < left.length; i += 1) {
+      if (left[i] !== right[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function describeRawBody(raw) {
+    const mode = raw.outdoor ? "Outdoor" : "Indoor";
+    const count = raw.ids.length;
+    const audience = count === 0 ? "Nobody can see it yet" : count + " can see it";
+    return mode + "; " + audience;
+  }
+
+  function setCardError(card, message) {
+    if (!card || !card.errorEl) {
+      return;
+    }
+    card.errorEl.textContent = message || "";
+    card.errorEl.hidden = !message;
+  }
+
+  function setCardStatus(card, message) {
+    if (!card || !card.statusEl) {
+      return;
+    }
+    card.statusEl.textContent = message || "";
+  }
+
+  function updateCardSummary(card) {
+    if (!card || !card.summaryEl) {
+      return;
+    }
+    const count = card.draftSelected.size;
+    card.summaryEl.textContent = count === 0 ? "Nobody can see it yet" : count + " can see it";
+  }
+
+  function syncCardControls(card) {
+    card.modeButtons.indoor.setAttribute("aria-pressed", card.draftOutdoor ? "false" : "true");
+    card.modeButtons.outdoor.setAttribute("aria-pressed", card.draftOutdoor ? "true" : "false");
+    card.chips.forEach(function (entry) {
+      const disallowed = !card.draftOutdoor && (entry.user.kind === "child" || entry.user.kind === "guest");
+      if (disallowed) {
+        card.draftSelected.delete(entry.id);
+      }
+      const selected = !disallowed && card.draftSelected.has(entry.id);
+      entry.button.disabled = disallowed;
+      entry.button.setAttribute("aria-pressed", selected ? "true" : "false");
+      if (disallowed) {
+        entry.reason.hidden = false;
+        entry.button.setAttribute("title", entry.reasonText);
+      } else {
+        entry.reason.hidden = true;
+        entry.button.removeAttribute("title");
+      }
+    });
+    updateCardSummary(card);
+  }
+
+  function markCardEdited(card) {
+    setCardError(card, "");
+    if (card.inFlight > 0) {
+      setCardStatus(card, "Unsaved changes");
+      return;
+    }
+    if (sameState(card.serverState, card.draftOutdoor, card.draftSelected)) {
+      setCardStatus(card, card.confirmedMessage || "");
+    } else {
+      setCardStatus(card, "Unsaved changes");
+    }
+  }
+
+  function sendSave(card, isAuto) {
+    if (!card || card.removed || !hooks) {
+      return;
+    }
+    if (!isAuto) {
+      card.autoRetries = 0;
+    }
+    card.latestSaveSeq += 1;
+    const seq = card.latestSaveSeq;
+    const body = buildRequestBody(card);
+    const outcome = { ok: false, body: body, error: "" };
+    card.outcomes[seq] = outcome;
+    card.inFlight += 1;
+    card.reconcileToken += 1;
+    setCardStatus(card, "Saving\u2026");
+    if (!isAuto) {
+      setCardError(card, "");
+    }
+    const path = "/api/v1/sites/" + encodeURIComponent(String(card.camera.site_id)) +
+      "/cameras/" + encodeURIComponent(String(card.camera.entity_id));
+    hooks.api(path, { method: "PUT", body: body }).then(function () {
+      outcome.ok = true;
+    }).catch(function (err) {
+      outcome.ok = false;
+      outcome.error = errorMessage(err);
+    }).then(function () {
+      card.inFlight -= 1;
+      if (card.removed || card.generation !== settings.generation) {
+        return;
+      }
+      if (card.inFlight > 0) {
+        return;
+      }
+      reconcileCard(card);
+    });
+  }
+
+  async function reconcileCard(card) {
+    if (!card || card.removed || card.generation !== settings.generation || !hooks) {
+      return;
+    }
+    const token = ++card.reconcileToken;
+    const latestOutcome = card.outcomes[card.latestSaveSeq] || null;
+    let data;
+    try {
+      data = await hooks.api("/api/v1/cameras");
+    } catch (err) {
+      if (card.removed || card.generation !== settings.generation || token !== card.reconcileToken || card.inFlight > 0) {
+        return;
+      }
+      if (err && err.status === 401) {
+        reportActionError(err);
+        return;
+      }
+      if (latestOutcome && !latestOutcome.ok) {
+        setCardStatus(card, "Not saved");
+        setCardError(card, "Save failed: " + latestOutcome.error);
+      } else {
+        setCardStatus(card, "Not saved");
+        setCardError(card, "Could not verify saved camera settings: " + errorMessage(err));
+      }
+      return;
+    }
+    if (card.removed || card.generation !== settings.generation || token !== card.reconcileToken || card.inFlight > 0) {
+      return;
+    }
+    if (!data || !Array.isArray(data.cameras)) {
+      setCardStatus(card, "Not saved");
+      setCardError(card, "Could not verify saved camera settings: unexpected response from server.");
+      return;
+    }
+    let row = null;
+    data.cameras.forEach(function (candidate) {
+      if (!row && candidate && cameraKey(candidate.site_id, candidate.entity_id) === card.key) {
+        row = candidate;
+      }
+    });
+    if (!row) {
+      setCardStatus(card, "Not saved");
+      setCardError(card, "Camera is no longer in the server inventory.");
+      return;
+    }
+    const raw = rawStateFromCamera(row);
+    card.serverState = effectiveStateFromCamera(row, card.activeUsers, card.usersById);
+    const currentBody = buildRequestBody(card);
+    if (latestOutcome && !latestOutcome.ok) {
+      if (sameBody(latestOutcome.body, currentBody)) {
+        card.draftOutdoor = card.serverState.outdoor;
+        card.draftSelected = new Set(card.serverState.selected);
+        syncCardControls(card);
+      }
+      setCardStatus(card, "Not saved");
+      setCardError(card, "Save failed: " + latestOutcome.error);
+      return;
+    }
+    if (!latestOutcome) {
+      setCardStatus(card, "Not saved");
+      setCardError(card, "Save could not be verified.");
+      return;
+    }
+    if (sameRawBody(raw, currentBody)) {
+      card.autoRetries = 0;
+      card.confirmedMessage = "Saved. Server shows: " + describeRawBody(raw) + ".";
+      setCardError(card, "");
+      setCardStatus(card, card.confirmedMessage);
+      if (hooks.notify) {
+        hooks.notify("Camera access saved and verified by read-back.", "success");
+      }
+      refreshPermitted();
+      return;
+    }
+    if (sameBody(latestOutcome.body, currentBody) && card.autoRetries < MAX_AUTO_RETRIES) {
+      card.autoRetries += 1;
+      sendSave(card, true);
+      return;
+    }
+    if (!sameBody(latestOutcome.body, currentBody)) {
+      setCardError(card, "");
+      setCardStatus(card, "Unsaved changes");
+      return;
+    }
+    setCardStatus(card, "Not saved");
+    setCardError(card, "Save was not confirmed by the server. Server state: " + describeRawBody(raw) + ".");
+  }
+
+  function resetSettings() {
+    settings.generation += 1;
+    Object.keys(settings.cards).forEach(function (key) {
+      const card = settings.cards[key];
+      if (card) {
+        card.removed = true;
+      }
+    });
+    settings.cards = {};
+    settings.activeUsers = [];
+    settings.usersById = {};
+    clearNode(byId("cameras-settings-list"));
+  }
+
+  function renderCameraCard(parent, camera, activeUsers, usersById, gen) {
+    const name = camera.name || "Camera";
+    const serverState = effectiveStateFromCamera(camera, activeUsers, usersById);
+    const card = {
+      generation: gen,
+      camera: camera,
+      key: cameraKey(camera.site_id, camera.entity_id),
+      activeUsers: activeUsers,
+      usersById: usersById,
+      draftOutdoor: serverState.outdoor,
+      draftSelected: new Set(serverState.selected),
+      serverState: {
+        outdoor: serverState.outdoor,
+        selected: new Set(serverState.selected)
+      },
+      latestSaveSeq: 0,
+      outcomes: {},
+      inFlight: 0,
+      reconcileToken: 0,
+      autoRetries: 0,
+      removed: false,
+      confirmedMessage: "",
+      chips: [],
+      modeButtons: {},
+      el: null,
+      summaryEl: null,
+      statusEl: null,
+      errorEl: null
+    };
+
+    const li = el("li", { class: "card camera-settings-card" });
+    li.appendChild(el("h3", null, name));
+    li.appendChild(el("p", { class: "meta" }, "Site: " + (camera.site_name ? String(camera.site_name) : "Unknown site")));
+
+    const modeLabel = el("p", { class: "camera-field-label" }, "Camera location");
+    const modeGroup = el("div", {
+      class: "camera-mode-group",
+      role: "group",
+      "aria-label": "Camera location for " + name
+    });
+    const indoorButton = el("button", { type: "button", class: "camera-mode-btn" }, "Indoor");
+    const outdoorButton = el("button", { type: "button", class: "camera-mode-btn" }, "Outdoor");
+    card.modeButtons.indoor = indoorButton;
+    card.modeButtons.outdoor = outdoorButton;
+    indoorButton.addEventListener("click", function () {
+      if (card.removed || !card.draftOutdoor) {
+        return;
+      }
+      card.draftOutdoor = false;
+      syncCardControls(card);
+      markCardEdited(card);
+    });
+    outdoorButton.addEventListener("click", function () {
+      if (card.removed || card.draftOutdoor) {
+        return;
+      }
+      card.draftOutdoor = true;
+      syncCardControls(card);
+      markCardEdited(card);
+    });
+    modeGroup.appendChild(indoorButton);
+    modeGroup.appendChild(outdoorButton);
+
+    const accountsLabel = el("p", { class: "camera-field-label" }, "Who can see it");
+    const chipRow = el("div", { class: "camera-chip-row" });
+    if (!activeUsers.length) {
+      chipRow.appendChild(el("p", { class: "status" }, "No active accounts to select."));
+    }
+    activeUsers.forEach(function (user) {
+      const id = String(user.id);
+      const label = accountName(user) + kindSuffix(user);
+      const disallowedKind = user.kind === "child" || user.kind === "guest";
+      let reasonText = "";
+      if (user.kind === "child") {
+        reasonText = "Child accounts cannot see indoor cameras.";
+      } else if (user.kind === "guest") {
+        reasonText = "Guest accounts cannot see indoor cameras.";
+      }
+      const button = el("button", {
+        type: "button",
+        class: "chip-toggle",
+        "aria-pressed": "false"
+      }, label);
+      const reason = el("span", { class: "chip-reason" }, reasonText);
+      if (!disallowedKind) {
+        reason.hidden = true;
+      }
+      const wrap = el("div", { class: "account-chip-wrap" }, button, reason);
+      button.addEventListener("click", function () {
+        if (card.removed || button.disabled) {
+          return;
+        }
+        if (card.draftSelected.has(id)) {
+          card.draftSelected.delete(id);
+        } else {
+          card.draftSelected.add(id);
+        }
+        syncCardControls(card);
+        markCardEdited(card);
+      });
+      chipRow.appendChild(wrap);
+      card.chips.push({
+        user: user,
+        id: id,
+        button: button,
+        reason: reason,
+        reasonText: reasonText
+      });
+    });
+
+    const summary = el("p", { class: "camera-summary", "aria-live": "polite" });
+    const saveButton = el("button", { type: "button", class: "btn primary camera-save-btn" }, "Save");
+    saveButton.addEventListener("click", function () {
+      sendSave(card, false);
+    });
+    const statusEl = el("p", { class: "camera-save-status", role: "status", "aria-live": "polite" });
+    const errorEl = el("p", { class: "form-error camera-save-error", role: "alert", hidden: true });
+    const saveRow = el("div", { class: "actions camera-save-row" }, saveButton, statusEl);
+
+    li.appendChild(modeLabel);
+    li.appendChild(modeGroup);
+    li.appendChild(accountsLabel);
+    li.appendChild(chipRow);
+    li.appendChild(summary);
+    li.appendChild(saveRow);
+    li.appendChild(errorEl);
+
+    card.el = li;
+    card.summaryEl = summary;
+    card.statusEl = statusEl;
+    card.errorEl = errorEl;
+    settings.cards[card.key] = card;
+    parent.appendChild(li);
+    syncCardControls(card);
+  }
+
+  async function loadSettings() {
+    if (!hooks) {
+      return;
+    }
+    const gen = ++settings.generation;
+    Object.keys(settings.cards).forEach(function (key) {
+      const card = settings.cards[key];
+      if (card) {
+        card.removed = true;
+      }
+    });
+    settings.cards = {};
+    settings.activeUsers = [];
+    settings.usersById = {};
+    const container = byId("cameras-settings-list");
+    if (!container) {
+      return;
+    }
+    clearNode(container);
+    container.appendChild(el("p", { class: "status" }, "Loading cameras\u2026"));
+    try {
+      const results = await Promise.all([
+        hooks.api("/api/v1/cameras"),
+        hooks.fetchAll("/api/v1/users", "users")
+      ]);
+      if (gen !== settings.generation) {
+        return;
+      }
+      const cameraData = results[0];
+      const users = results[1];
+      if (!cameraData || !Array.isArray(cameraData.cameras)) {
+        throw new Error("Unexpected response from server.");
+      }
+      const activeUsers = (Array.isArray(users) ? users : []).filter(function (user) {
+        return user && user.is_active;
+      });
+      const usersById = {};
+      activeUsers.forEach(function (user) {
+        usersById[String(user.id)] = user;
+      });
+      settings.activeUsers = activeUsers;
+      settings.usersById = usersById;
+      const cameras = cameraData.cameras;
+      clearNode(container);
+      if (!cameras.length) {
+        container.appendChild(el("p", { class: "status" }, "No cameras found. Run a site sync to load cameras."));
+        return;
+      }
+      const ul = el("ul", { class: "card-list" });
+      cameras.forEach(function (camera) {
+        if (gen !== settings.generation) {
+          return;
+        }
+        renderCameraCard(ul, camera, activeUsers, usersById, gen);
+      });
+      if (gen !== settings.generation) {
+        return;
+      }
+      container.appendChild(ul);
+    } catch (err) {
+      if (gen !== settings.generation) {
+        return;
+      }
+      clearNode(container);
+      container.appendChild(el("p", { class: "status is-error" }, "Could not load cameras: " + errorMessage(err)));
+      if (err && (err.status === 401 || err.status === 403)) {
+        reportActionError(err);
+      }
+    }
+  }
+
+  // --- lifecycle -----------------------------------------------------------
+
+  function resetAll() {
+    sessionGen += 1;
+    permitted.requestId += 1;
+    permitted.cameras = [];
+    permitted.loaded = false;
+    hideCamerasNav();
+    pageActive = false;
+    stopPage(true);
+    resetSettings();
+  }
+
+  function onEnterApp() {
+    if (!initialized) {
+      return;
+    }
+    resetAll();
+    refreshPermitted();
+  }
+
+  function onLogoutStarted() {
+    sessionGen += 1;
+    permitted.requestId += 1;
+    pageActive = false;
+    stopPage(true);
+  }
+
+  function onPageChange(page) {
+    if (page !== "cameras") {
+      pageActive = false;
+      stopPage(true);
+      return;
+    }
+    if (!isPermitted()) {
+      pageActive = false;
+      stopPage(true);
+      return;
+    }
+    pageActive = true;
+    syncTiles();
+    if (!document.hidden) {
+      startPage();
+    }
+  }
+
+  function init(apiHooks) {
+    hooks = apiHooks || {};
+    if (initialized) {
+      return;
+    }
+    initialized = true;
+    document.addEventListener("visibilitychange", function () {
+      if (!pageActive) {
+        return;
+      }
+      if (document.hidden) {
+        pausePage();
+      } else {
+        startPage();
+      }
+    });
+    window.addEventListener("pagehide", function () {
+      if (pageActive) {
+        pageActive = false;
+        stopPage(true);
+      }
+    });
+  }
+
+  window.CastellanCameras = {
+    init: init,
+    onEnterApp: onEnterApp,
+    onLogoutStarted: onLogoutStarted,
+    resetAll: resetAll,
+    onPageChange: onPageChange,
+    loadSettings: loadSettings,
+    refreshPermitted: refreshPermitted,
+    isPermitted: isPermitted
+  };
+})();

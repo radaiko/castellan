@@ -1570,3 +1570,177 @@ button:focus-visible {
   .bucket-depth-7 { margin-left: 2.1rem; }
   .bucket-depth-8 { margin-left: 2.45rem; }
 }
+
+/* Camera access settings and stills viewer. */
+
+.user-kind-field {
+  max-width: 280px;
+  margin-top: 0.6rem;
+}
+
+.camera-settings-card .camera-field-label {
+  margin: 0.85rem 0 0.35rem;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.camera-mode-group {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+
+.camera-mode-btn {
+  appearance: none;
+  border: 0;
+  border-right: 1px solid var(--border);
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+  font: inherit;
+  min-height: 44px;
+  padding: 0.45rem 0.9rem;
+}
+
+.camera-mode-btn:last-child {
+  border-right: 0;
+}
+
+.camera-mode-btn:hover {
+  background: var(--surface-alt);
+}
+
+.camera-mode-btn[aria-pressed="true"] {
+  background: var(--accent);
+  color: var(--accent-contrast);
+  font-weight: 600;
+}
+
+.camera-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.65rem 0.75rem;
+  margin: 0.35rem 0 0.5rem;
+}
+
+.account-chip-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.2rem;
+  min-width: 0;
+}
+
+.chip-toggle {
+  appearance: none;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+  font: inherit;
+  max-width: 100%;
+  min-height: 44px;
+  padding: 0.4rem 0.85rem;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+
+.chip-toggle:hover:not(:disabled) {
+  background: var(--surface-alt);
+}
+
+.chip-toggle[aria-pressed="true"] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-contrast);
+  font-weight: 600;
+}
+
+.chip-toggle:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.chip-reason {
+  color: var(--muted);
+  font-size: 0.78rem;
+  max-width: 230px;
+}
+
+.camera-summary {
+  font-weight: 600;
+  margin: 0.35rem 0;
+}
+
+.camera-save-row {
+  align-items: center;
+}
+
+.camera-save-status {
+  color: var(--muted);
+  font-size: 0.9rem;
+  margin: 0;
+}
+
+.camera-save-error {
+  margin-top: 0.6rem;
+}
+
+.camera-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 1rem;
+  align-items: start;
+}
+
+.camera-tile {
+  margin: 0;
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.camera-tile-media {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  background: var(--surface-alt);
+}
+
+.camera-still {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.camera-tile-caption {
+  padding: 0.65rem 0.8rem;
+}
+
+.camera-tile-name {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.camera-tile-status {
+  margin: 0.2rem 0 0;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+@media (max-width: 640px) {
+  .camera-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .user-kind-field {
+    max-width: none;
+  }
+}

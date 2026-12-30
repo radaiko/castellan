@@ -6,8 +6,8 @@
   const OPTION_PAGE_SIZE = 500;
   const MAX_OPTION_PAGES = 50;
   const DASHBOARD_LIVE_INTERVAL_MS = 10000;
-  const PRIMARY_PAGES = ["dashboards", "settings"];
-  const SETTINGS_TABS = ["sites", "dashboards", "buckets", "users", "tokens", "account"];
+  const PRIMARY_PAGES = ["dashboards", "cameras", "settings"];
+  const SETTINGS_TABS = ["sites", "dashboards", "buckets", "users", "cameras", "tokens", "account"];
   const MOBILE_QUERY = "(max-width: 900px)";
   const SAFE_PROPERTIES = {
     class: true,
@@ -94,6 +94,10 @@
 
   function byId(id) {
     return document.getElementById(id);
+  }
+
+  function cameraUi() {
+    return window.CastellanCameras || null;
   }
 
   function isAdmin() {
@@ -1160,7 +1164,7 @@
     const nowAdmin = isAdmin();
     if (wasAdmin && !nowAdmin) {
       resetDashboardForm();
-      if (state.settingsTab === "users" || state.settingsTab === "tokens") {
+      if (state.settingsTab === "users" || state.settingsTab === "tokens" || state.settingsTab === "cameras") {
         if (state.activePage === "settings") {
           switchSettingsTab("sites");
         } else {
@@ -1467,6 +1471,9 @@
 
   function clearAppContent() {
     stopDashboardLive();
+    if (cameraUi() && typeof cameraUi().resetAll === "function") {
+      cameraUi().resetAll();
+    }
     state.dashboardEditGeneration += 1;
     bumpAllListGenerations();
     state.dashboardOriginal = null;
@@ -1764,6 +1771,9 @@
     clearAllNotifications();
     updatePrimaryNav();
     switchPage("dashboards");
+    if (cameraUi() && typeof cameraUi().onEnterApp === "function") {
+      cameraUi().onEnterApp();
+    }
     scheduleTabPill();
   }
 
@@ -3189,6 +3199,16 @@
     }
   }
 
+  function kindLabelFor(kind) {
+    if (kind === "child") {
+      return "Child";
+    }
+    if (kind === "guest") {
+      return "Guest";
+    }
+    return "Adult";
+  }
+
   function renderUsers(data) {
     const items = data && Array.isArray(data.users) ? data.users : [];
     const list = byId("users-list");
@@ -3206,13 +3226,53 @@
         const parts = [];
         parts.push("@" + user.username);
         parts.push(user.is_admin ? "Role: admin" : "Role: member");
+        parts.push("Kind: " + kindLabelFor(user.kind));
         parts.push(user.is_active ? "Active" : "Inactive");
         if (user.created_at) {
           parts.push("Created " + shortDate(user.created_at));
         }
         parts.push(user.last_login_at ? "Last login " + shortDate(user.last_login_at) : "Never signed in");
         li.appendChild(make("p", { class: "meta" }, parts.join(" \u00b7 ")));
+        const safeKey = String(user.id || "").replace(/[^a-zA-Z0-9_-]/g, "-");
+        const kindSelectId = "user-kind-" + safeKey;
+        const kindField = make("div", { class: "field user-kind-field" });
+        kindField.appendChild(make("label", { for: kindSelectId }, "Account kind"));
+        const kindSelect = make("select", { id: kindSelectId });
+        [
+          ["adult", "Adult"],
+          ["child", "Child"],
+          ["guest", "Guest"]
+        ].forEach(function (option) {
+          kindSelect.appendChild(make("option", { value: option[0] }, option[1]));
+        });
+        kindSelect.value = user.kind || "adult";
+        kindField.appendChild(kindSelect);
+        kindField.appendChild(make("p", { class: "hint" }, "Changing account kind signs that account's API tokens out."));
+        li.appendChild(kindField);
         const actions = make("div", { class: "actions" });
+        const kindButton = makeButton("Save kind", "btn", async function () {
+          if (!beginBusy(kindButton, "Saving")) {
+            return;
+          }
+          const nextKind = kindSelect.value;
+          try {
+            if (nextKind === (user.kind || "adult")) {
+              notify("Account kind is already " + kindLabelFor(nextKind) + ".", "info");
+              return;
+            }
+            const saved = await updateUser(
+              user,
+              { kind: nextKind },
+              "Account kind updated to " + kindLabelFor(nextKind) + ". That account's API tokens were signed out."
+            );
+            if (!saved && state.user) {
+              await loadUsers();
+            }
+          } finally {
+            endBusy(kindButton);
+          }
+        });
+        actions.appendChild(kindButton);
         const activeButton = makeButton(user.is_active ? "Deactivate" : "Activate", "btn", async function () {
           if (!beginBusy(activeButton, "Updating")) {
             return;
@@ -3279,24 +3339,26 @@
         } catch (refreshErr) {
           if (refreshErr && refreshErr.status === 401) {
             enterLoginView("Your session has expired. Please sign in again.", "error");
-            return;
+            return false;
           }
           await handleActionError(refreshErr);
-          return;
+          return false;
         }
         const result = applySessionUser(current);
         roleChanged = result.changed && !isAdmin();
       }
       notify(roleChanged ? successMessage + " Admin controls were hidden." : successMessage, "success");
       if (roleChanged) {
-        return;
+        return true;
       }
       await loadUsers();
       if (state.selectedGroupId) {
         loadGroupMembers(state.selectedGroupId);
       }
+      return true;
     } catch (err) {
       await handleActionError(err);
+      return false;
     }
   }
 
@@ -3336,11 +3398,15 @@
     const passwordInput = byId("user-password");
     const password = passwordInput.value;
     const adminFlag = byId("user-is-admin").checked;
+    const kindControl = byId("user-kind");
+    const kind = kindControl && (kindControl.value === "child" || kindControl.value === "guest")
+      ? kindControl.value
+      : "adult";
     if (!username || !password) {
       showFormError("user-error", "Enter username and password.");
       return;
     }
-    const body = { username: username, password: password, is_admin: adminFlag };
+    const body = { username: username, password: password, is_admin: adminFlag, kind: kind };
     if (displayName) {
       body.display_name = displayName;
     }
@@ -3915,6 +3981,9 @@
       return;
     }
     clearTokenReveal();
+    if (cameraUi() && typeof cameraUi().onLogoutStarted === "function") {
+      cameraUi().onLogoutStarted();
+    }
     try {
       await api("/api/v1/auth/logout", { method: "POST" });
       enterLoginView("Signed out.", "info");
@@ -3922,6 +3991,9 @@
       if (err && err.status === 401) {
         enterLoginView("Signed out.", "info");
       } else {
+        if (cameraUi() && state.activePage === "cameras" && typeof cameraUi().onPageChange === "function") {
+          cameraUi().onPageChange("cameras");
+        }
         notify(err && err.message ? err.message : "Sign out failed.", "error");
       }
     } finally {
@@ -4025,7 +4097,7 @@
   }
 
   function sanitizeSettingsTab(tab) {
-    if ((tab === "dashboards" || tab === "buckets" || tab === "users" || tab === "tokens") && !isAdmin()) {
+    if ((tab === "dashboards" || tab === "buckets" || tab === "users" || tab === "cameras" || tab === "tokens") && !isAdmin()) {
       return "sites";
     }
     if (SETTINGS_TABS.indexOf(tab) === -1) {
@@ -4553,6 +4625,10 @@
       loadBuckets();
     } else if (tab === "users") {
       loadUsersAndGroups();
+    } else if (tab === "cameras") {
+      if (cameraUi() && typeof cameraUi().loadSettings === "function") {
+        cameraUi().loadSettings();
+      }
     } else if (tab === "tokens") {
       loadTokens();
     } else if (tab === "account") {
@@ -4594,6 +4670,12 @@
     if (PRIMARY_PAGES.indexOf(page) === -1) {
       page = "dashboards";
     }
+    if (page === "cameras") {
+      const cameras = cameraUi();
+      if (!cameras || typeof cameras.isPermitted !== "function" || !cameras.isPermitted()) {
+        page = "dashboards";
+      }
+    }
     state.activePage = page;
     closeDashboardViewer();
     if (isMobileLayout() && state.drawerOpen) {
@@ -4607,8 +4689,11 @@
     updatePrimaryNav();
     if (page === "dashboards") {
       loadDashboardTree();
-    } else {
+    } else if (page === "settings") {
       switchSettingsTab(sanitizeSettingsTab(state.settingsTab));
+    }
+    if (cameraUi() && typeof cameraUi().onPageChange === "function") {
+      cameraUi().onPageChange(page);
     }
     scheduleTabPill();
   }
@@ -5034,6 +5119,19 @@
       clearTokenReveal();
       clearAllNotifications();
     });
+    if (cameraUi() && typeof cameraUi().init === "function") {
+      cameraUi().init({
+        api: api,
+        fetchAll: fetchAll,
+        notify: notify,
+        handleError: handleActionError,
+        onNoCameras: function () {
+          if (state.activePage === "cameras") {
+            switchPage("dashboards");
+          }
+        }
+      });
+    }
     checkSession();
   }
 

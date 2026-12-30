@@ -281,7 +281,7 @@ def seed_site_and_live_entity(db_path: pathlib.Path, ha_port: int) -> None:
         )
         conn.execute("INSERT INTO site_status (site_id) VALUES (?)", (SITE_ID,))
         conn.execute(
-            "INSERT INTO devices (site_id, device_id, name, bucket_id, absent) VALUES (?, ?, ?, ?, 0)",
+            "INSERT INTO devices (site_id, device_id, name, bucket_id, absent, carries_camera) VALUES (?, ?, ?, ?, 0, 0)",
             (SITE_ID, DEVICE_ID, "Hall Device", BUCKET_ID),
         )
         conn.execute(

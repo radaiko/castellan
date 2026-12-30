@@ -172,7 +172,7 @@ The core is a Rust service (axum + sqlx/SQLite).
     `offset`; counts and rows are read in one transaction for
     snapshot-consistent pages. Group membership by itself grants no device
     access; a group grants access only through an explicit bucket group role.
-- **Cameras** (server-side access; no camera UI yet): migration 0010 adds
+- **Cameras** (server-side access and built-in UI): migration 0010 adds
   account kinds and per-camera settings (`cameras`, `camera_selected_users`).
   Camera access is per camera and deliberately independent of buckets: a user
   sees a camera only when individually selected for it, the user is active,
@@ -181,8 +181,14 @@ The core is a Rust service (axum + sqlx/SQLite).
   camera access. For non-admins, a device carrying any camera (and all its
   entities) is visible only with the normal bucket role **and** a permitted
   camera on that device; camera entities themselves follow only the camera
-  rule. Admins see camera names/settings for management but get no picture or
-  permitted-camera entry unless selected. Sync removes a disappeared camera's
+  rule. Admins manage cameras in **Settings → Cameras** (indoor/outdoor
+  toggle, per-account selection chips; child/guest accounts are disabled on
+  indoor cameras) and set account kinds in **Settings → Users & Groups**.
+  Admins see camera names/settings for management but get no picture or
+  permitted-camera entry unless selected. A **Cameras** sidebar entry appears
+  only when the signed-in account has at least one permitted camera; its page
+  refreshes stills from the permission-checked snapshot endpoint about every
+  three seconds and drops them on revocation or sign-out. Sync removes a disappeared camera's
   row/selections/outdoor flag, resets selections and outdoor when a camera's
   `device_id` changes, and a site URL/token change clears camera settings; site
   and user deletion cascade. Migration 0011 persists whether a device carries a

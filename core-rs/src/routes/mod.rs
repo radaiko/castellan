@@ -140,6 +140,7 @@ pub fn router(state: AppState) -> Router {
         .route("/", get(web::index))
         .route("/app.css", get(web::app_css))
         .route("/app.js", get(web::app_js))
+        .route("/cameras.js", get(web::cameras_js))
         .route("/healthz", get(healthz))
         .route("/api/v1/setup/status", get(setup::setup_status))
         .route("/api/v1/setup/admin", post(setup::setup_admin))

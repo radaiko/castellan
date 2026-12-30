@@ -60,7 +60,7 @@ def test_lists_show_only_what_the_viewer_may_see(tmp_path, monkeypatch):
         db = sqlite3.connect(stack.db_path, timeout=10)
         # A second light whose bucket the viewer has no role on.
         db.execute(
-            "INSERT INTO devices (site_id, device_id, name, bucket_id, absent) VALUES (?, 'other', 'Other', ?, 0)",
+            "INSERT INTO devices (site_id, device_id, name, bucket_id, absent, carries_camera) VALUES (?, 'other', 'Other', ?, 0, 0)",
             (iso.SITE_ID, iso.BUCKET_ID),
         )
         db.execute(

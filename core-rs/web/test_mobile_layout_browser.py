@@ -23,7 +23,7 @@ from test_dashboard_isolation_browser import (
 )
 
 PHONE = {"width": 390, "height": 844}
-TABS = ["sites", "dashboards", "buckets", "users", "tokens", "account"]
+TABS = ["sites", "dashboards", "buckets", "users", "cameras", "tokens", "account"]
 
 
 def create_dashboard(stack: Stack, html: str) -> None:

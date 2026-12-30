@@ -156,7 +156,10 @@ buckets where they have an effective role (direct user role or a role granted
 to a group they belong to).
 
 1. **Settings → Users & Groups** (admin-only): create a user, set a password
-   (10-256 characters), and optionally mark the user as an administrator.
+   (10-256 characters), choose an account kind (**Adult**, **Child** or
+   **Guest**), and optionally mark the user as an administrator. You can change
+   an existing account's kind from the same page; changing kind signs that
+   account's API tokens out. Child and guest accounts never see indoor cameras.
    Inactive users cannot sign in. Create groups for dashboard sharing and add
    members as needed. If a group is already shared with dashboards, a disclosure
    acknowledgement is required before expanding membership because that can
@@ -199,16 +202,31 @@ bucket role and their related site/area metadata; bucket roles, group roles and
 membership changes take effect immediately, and admin endpoints remain hidden
 and server-enforced. Entities without a device are admin-only.
 
-### Cameras (server-side access; no UI yet)
+### Cameras
 
-Camera access is server-side only for now: the built-in web UI does not yet
-show camera settings or pictures, and static dashboard HTML is still not
-filtered (copied camera names or text in a shared dashboard remain visible; see
-section 5). The API and server-side live/history/list filtering enforce these
-rules:
+Camera access is managed per camera from **Settings → Cameras** (admin only).
+Each camera card shows its name and site, an indoor/outdoor toggle (indoor by
+default) and a toggle chip for each active account (with `child`/`guest`
+noted). On an indoor camera, child and guest chips are disabled with a short
+reason; switching a camera from outdoor to indoor immediately drops any
+child/guest selections. The summary shows **Nobody can see it yet** or **N can
+see it**, and **Save** writes the selection through the API and verifies it by
+read-back. Static dashboard HTML is still not filtered (copied camera names or
+text in a shared dashboard remain visible; see section 5).
+
+A user gets a **Cameras** sidebar entry only when they are permitted to see at
+least one camera (admins too: they still need to be selected for a camera). The
+page shows one tile per permitted camera with its name and a still refreshed
+about every three seconds. Requests stop when you leave the page, hide the tab
+or sign out; pictures are removed when access is revoked, and signing out
+clears them. On phones the tiles stack in one column; on tablets/wall displays
+they use a grid.
+
+The API and server-side live/history/list filtering enforce these rules:
 
 - Every account has a `kind`: `adult` (default), `child` or `guest` (accepted
-  and returned by the user create/update/list APIs). A user sees a camera only
+  and returned by the user create/update/list APIs and editable in
+  **Settings → Users & Groups**). A user sees a camera only
   when individually selected for that camera, the account is active, and either
   the camera is marked outdoor or the account is an adult. A `child` or `guest`
   never sees an indoor camera, even if a selection row exists (for example
@@ -432,6 +450,8 @@ encrypted (see section 3).
 | User sees no devices | Assign the device to a bucket and give the user (or a group they belong to) an effective `viewer`/`interacter` role on that bucket; roles do not inherit; check membership and that the device is present (not absent) |
 | User lost devices after upgrade | Migration 0006 moved all devices to Unassigned and deleted old group grants; reassign buckets and roles |
 | User cannot see a dashboard | Grant the dashboard to a group the user belongs to, or use free-for-all sharing for all active signed-in users |
+| Cameras entry missing or picture is 404 | An admin must select that account for the camera in **Settings → Cameras**; admins also need to be selected. Child/guest accounts cannot see indoor cameras |
+| Camera settings show "Save failed" or "Not saved" | Nothing was confirmed by read-back; fix the server error shown (for example an absent camera device) and save again |
 | Dashboard free-for-all and groups cannot be combined | Switch to selected groups (clear free-for-all) before adding groups; set `is_public=false` and `group_ids` together |
 | Live value missing on global dashboard | The unqualified entity id exists on multiple visible sites or the viewer lacks that site's bucket role; use `site_id:entity_id` and check bucket roles |
 | User can see a dashboard but cannot control | Give the user (or a group they belong to) an `interacter` role on the entity's present-device bucket (viewer is read-only); for a site-qualified binding, verify the role (direct or via group) on that exact site's device bucket |
