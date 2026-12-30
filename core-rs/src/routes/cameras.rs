@@ -300,11 +300,37 @@ pub async fn camera_snapshot(
         crate::connector::fetch_camera_snapshot(&state.http, &url, token.as_str(), &entity_id)
             .await
             .map_err(|_| AppError::Internal("camera snapshot unavailable".to_string()))?;
-    // Re-check permission after the fetch (selection, kind or active state may
-    // have changed while Home Assistant answered).
+    // Revalidate the exact session, account security version and camera
+    // permission after the fetch, before any bytes leave the server. Logout,
+    // password reset, deactivation, kind change or revocation that happened
+    // while Home Assistant answered must win.
     let still_permitted = {
-        let mut conn = state.pool.acquire().await?;
-        visibility::camera_permitted(&mut conn, &current.user, &site_id, &entity_id).await?
+        let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let live_user = match auth::revalidate_session_in_tx(
+            &mut tx,
+            &current.token_hash,
+            &current.user.id,
+            current.security_version,
+            false,
+        )
+        .await
+        {
+            Ok(user) => user,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(err);
+            }
+        };
+        let permitted =
+            match visibility::camera_permitted(&mut tx, &live_user, &site_id, &entity_id).await {
+                Ok(permitted) => permitted,
+                Err(err) => {
+                    let _ = tx.rollback().await;
+                    return Err(err);
+                }
+            };
+        tx.rollback().await?;
+        permitted
     };
     if !still_permitted {
         return Err(camera_not_found());

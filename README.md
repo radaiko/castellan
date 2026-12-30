@@ -185,7 +185,10 @@ The core is a Rust service (axum + sqlx/SQLite).
   permitted-camera entry unless selected. Sync removes a disappeared camera's
   row/selections/outdoor flag, resets selections and outdoor when a camera's
   `device_id` changes, and a site URL/token change clears camera settings; site
-  and user deletion cascade. Camera snapshots are cookie-session only (API
+  and user deletion cascade. Migration 0011 persists whether a device carries a
+  camera from the HA entity registry, so a camera temporarily missing from
+  `/api/states` keeps its device hidden from non-admins. Camera snapshots are
+  cookie-session only (API
   tokens and MCP cannot fetch pictures or change access); static dashboard HTML
   is still not permission-filtered. Endpoints:
   `GET /api/v1/cameras` (admin: all cameras with site, name, `outdoor` and

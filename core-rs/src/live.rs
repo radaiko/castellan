@@ -37,6 +37,16 @@ struct EntityAccess {
     friendly_name: Option<String>,
     last_updated: Option<String>,
     has_present_device: bool,
+    /// Rule 2 permission for this camera entity (selection + active + kind);
+    /// only meaningful when `domain == "camera"`. Unselected admins still get
+    /// the entity for management but only its name, never live camera data.
+    camera_permitted: bool,
+}
+
+impl EntityAccess {
+    fn live_data_allowed(&self) -> bool {
+        self.domain != "camera" || self.camera_permitted
+    }
 }
 
 pub fn valid_entity_id(raw: &str) -> bool {
@@ -171,6 +181,10 @@ fn attribute_values(html: &str, needle: &str) -> Vec<String> {
     ids
 }
 
+fn is_sensitive_attribute_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("access_token") || key.eq_ignore_ascii_case("entity_picture")
+}
+
 fn sanitize_attr_value(value: &Value, depth: usize) -> Option<Value> {
     if depth > 3 {
         return None;
@@ -190,7 +204,7 @@ fn sanitize_attr_value(value: &Value, depth: usize) -> Option<Value> {
         Value::Object(map) => {
             let mut out = Map::new();
             for (key, item) in map.iter().take(100) {
-                if key.len() > 128 {
+                if key.len() > 128 || is_sensitive_attribute_key(key) {
                     continue;
                 }
                 if let Some(value) = sanitize_attr_value(item, depth + 1) {
@@ -228,16 +242,23 @@ fn access_from_row(
     user: &UserView,
 ) -> Result<Option<EntityAccess>, sqlx::Error> {
     let absent: Option<i64> = row.try_get("absent")?;
+    // Presence is enforced identically for admins and non-admins: an entity on
+    // an absent device is hidden from live data for everyone.
+    if absent == Some(1) {
+        return Ok(None);
+    }
     let present_device_id: Option<String> = row.try_get("present_device_id")?;
     let has_present_device = present_device_id.is_some() && absent == Some(0);
     let role: Option<String> = row.try_get("role")?;
     let domain: String = row.try_get("domain")?;
     let visible_non_admin: i64 = row.try_get("visible_non_admin")?;
+    let camera_permitted: i64 = row.try_get("camera_permitted")?;
     let level = if user.is_admin {
-        if absent == Some(1) {
-            return Ok(None);
+        if domain == "camera" {
+            AccessLevel::View
+        } else {
+            AccessLevel::Control
         }
-        AccessLevel::Control
     } else {
         if visible_non_admin == 0 {
             return Ok(None);
@@ -264,6 +285,7 @@ fn access_from_row(
         friendly_name: row.try_get("friendly_name")?,
         last_updated: row.try_get("last_updated")?,
         has_present_device,
+        camera_permitted: camera_permitted != 0,
     }))
 }
 
@@ -282,8 +304,10 @@ async fn entity_accesses(
     crate::visibility::push_device_role_case(&mut qb, "dev", &user.id);
     qb.push(" AS role, (");
     crate::visibility::push_entity_visible_non_admin(&mut qb, &user.id);
+    qb.push(") AS visible_non_admin, (");
+    crate::visibility::push_camera_entity_access(&mut qb, &user.id);
     qb.push(
-        ") AS visible_non_admin \
+        ") AS camera_permitted \
          FROM entities e \
          LEFT JOIN devices dev ON dev.site_id = e.site_id AND dev.device_id = e.device_id \
          WHERE ",
@@ -380,7 +404,10 @@ pub(crate) async fn visible_binding(
 ) -> Result<Option<(String, String)>, AppError> {
     let mut conn = state.pool.acquire().await?;
     let resolved = resolve_binding(&mut conn, user, binding, scope).await?;
-    Ok(resolved.and_then(|(site_id, _)| {
+    Ok(resolved.and_then(|(site_id, access)| {
+        if access.domain == "camera" && !access.camera_permitted {
+            return None;
+        }
         parse_binding(binding).map(|(_, entity)| (site_id, entity.to_string()))
     }))
 }
@@ -411,9 +438,31 @@ pub(crate) async fn load_connection(
 }
 
 fn entry_json(access: &EntityAccess, live: Option<&Value>) -> Value {
+    // An unselected admin (or anyone not permitted for a camera) may see the
+    // camera name for management in the live config but no state, attributes,
+    // timestamps or live fetch result.
+    if access.domain == "camera" && !access.camera_permitted {
+        return json!({
+            "state": Value::Null,
+            "attributes": Value::Object(Map::new()),
+            "friendly_name": access.friendly_name,
+            "last_updated": Value::Null,
+            "can_control": false,
+            "live": false,
+        });
+    }
     let (state, attributes, live_ok) = match live {
         Some(raw) => {
             let (state, attrs) = sanitized_state(raw);
+            // Camera attributes are an explicit empty allowlist for now: only
+            // the camera name (top-level friendly_name) and non-secret state
+            // are exposed. This avoids HA camera `access_token`/`entity_picture`
+            // values that would grant direct picture access.
+            let attrs = if access.domain == "camera" {
+                Value::Object(Map::new())
+            } else {
+                attrs
+            };
             (state, attrs, true)
         }
         None => (
@@ -431,7 +480,9 @@ fn entry_json(access: &EntityAccess, live: Option<&Value>) -> Value {
         "attributes": attributes,
         "friendly_name": access.friendly_name,
         "last_updated": access.last_updated,
-        "can_control": access.level == AccessLevel::Control && access.has_present_device,
+        "can_control": access.domain != "camera"
+            && access.level == AccessLevel::Control
+            && access.has_present_device,
         "live": live_ok,
     })
 }
@@ -474,19 +525,21 @@ pub(crate) async fn live_config_sanitized(
     }
     drop(conn);
     let connection = load_connection(state, site_id).await?;
-    let mut entities = Map::new();
-    if let Some((url, token)) = connection {
-        // Fetch only entities that passed the per-user visibility query above.
-        // Each fetch waits for a global slot so concurrent dashboards (each up
-        // to MAX_LIVE_BINDINGS entities) cannot amplify into unbounded outbound
-        // Home Assistant requests. Cancelling the request drops any held
-        // permits and its pending slot acquisitions.
-        let fetches = allowed.iter().map(|(id, _)| {
+    let results: Vec<Option<Value>> = if let Some((url, token)) = connection {
+        // Fetch only entities that passed the per-user visibility query above
+        // and are allowed live data (unselected admins get camera names only,
+        // with no HA fetch). Each fetch waits for a global slot so concurrent
+        // dashboards cannot amplify into unbounded outbound HA requests.
+        let fetches = allowed.iter().map(|(id, access)| {
             let state = state.clone();
             let url = url.clone();
             let token = token.clone();
             let id = id.clone();
+            let fetch_allowed = access.live_data_allowed();
             async move {
+                if !fetch_allowed {
+                    return None;
+                }
                 let permit = state.acquire_live_fetch_slot().await;
                 let value = connector::fetch_state(&state.http, &url, token.as_str(), &id)
                     .await
@@ -495,13 +548,18 @@ pub(crate) async fn live_config_sanitized(
                 value
             }
         });
-        let results = join_all(fetches).await;
-        for ((id, access), value) in allowed.iter().zip(results) {
-            entities.insert(id.clone(), entry_json(access, value.as_ref()));
-        }
+        join_all(fetches).await
     } else {
-        for (id, access) in &allowed {
-            entities.insert(id.clone(), entry_json(access, None));
+        vec![None; allowed.len()]
+    };
+    // Re-check visibility after the slow HA fetches before emitting anything:
+    // selection, account kind and bucket/group roles may have changed while
+    // the requests were in flight. Use the freshly read access level too.
+    let mut check_conn = state.pool.acquire().await?;
+    let mut entities = Map::new();
+    for ((id, _), value) in allowed.iter().zip(results) {
+        if let Some(fresh) = entity_access(&mut check_conn, user, site_id, id).await? {
+            entities.insert(id.clone(), entry_json(&fresh, value.as_ref()));
         }
     }
     Ok(json!({ "entities": entities }))
@@ -556,14 +614,18 @@ pub(crate) async fn live_config_global_sanitized(
             connections.insert(site_id.clone(), connection);
         }
     }
-    let fetches = allowed.iter().map(|(_, site_id, entity_id, _)| {
+    let fetches = allowed.iter().map(|(_, site_id, entity_id, access)| {
         let state = state.clone();
         let entity_id = entity_id.clone();
+        let fetch_allowed = access.live_data_allowed();
         let connection = connections
             .get(site_id)
             .and_then(|entry| entry.as_ref())
             .map(|(url, token)| (url.clone(), token.clone()));
         async move {
+            if !fetch_allowed {
+                return None;
+            }
             let (url, token) = connection?;
             let permit = state.acquire_live_fetch_slot().await;
             let value = connector::fetch_state(&state.http, &url, token.as_str(), &entity_id)
@@ -574,10 +636,22 @@ pub(crate) async fn live_config_global_sanitized(
         }
     });
     let results = join_all(fetches).await;
+    // Re-resolve every binding after the slow HA fetches: selection, kind,
+    // roles, entity removal or site removal that happened in flight must not
+    // emit previously authorized values. A binding must also still resolve to
+    // the same site whose connection produced the fetched value.
+    let mut check_conn = state.pool.acquire().await?;
     let mut entities = Map::new();
-    for ((binding, _, _, access), value) in allowed.iter().zip(results) {
-        entities.insert(binding.clone(), entry_json(access, value.as_ref()));
+    for ((binding, site_id, _, _), value) in allowed.iter().zip(results) {
+        if let Some((fresh_site, fresh_access)) =
+            resolve_binding(&mut check_conn, user, binding, scope).await?
+        {
+            if fresh_site == *site_id {
+                entities.insert(binding.clone(), entry_json(&fresh_access, value.as_ref()));
+            }
+        }
     }
+    drop(check_conn);
     let lists = crate::lists::dashboard_lists(state, user, &lists, scope).await?;
     Ok(json!({ "entities": entities, "lists": lists }))
 }

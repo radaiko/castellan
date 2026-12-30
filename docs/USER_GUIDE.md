@@ -223,7 +223,9 @@ rules:
   a site's inventory, or its HA `device_id` changes, sync deletes its selections
   and outdoor flag; a site connection change clears all camera settings and
   deleting a site or user cascades. Re-select accounts after a camera returns or
-  is reassigned.
+  is reassigned. The device-carries-camera flag is persisted from the HA entity
+  registry (migration 0011), so a camera temporarily missing from HA states
+  keeps its device hidden from non-admins.
 - Admins see camera names and settings for management, but get no picture or
   permitted-camera list entry unless selected themselves.
 - Endpoints (cookie sessions only; API tokens and MCP cannot fetch pictures or

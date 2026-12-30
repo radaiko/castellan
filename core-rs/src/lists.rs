@@ -118,7 +118,8 @@ async fn visible_entities(
     domain: &str,
 ) -> Result<Vec<(String, String, String)>, AppError> {
     // Same shared visibility rule as REST/MCP/live: camera entities follow the
-    // camera rule only; other entities need a present visible device.
+    // camera rule for every account (including admins); other entities need a
+    // present visible device for non-admins or admin bypass.
     let mut qb = QueryBuilder::<Sqlite>::new(
         "SELECT e.site_id AS site_id, e.entity_id AS entity_id, \
          COALESCE(e.friendly_name, e.entity_id) AS name \
@@ -128,7 +129,7 @@ async fn visible_entities(
         " AND NOT EXISTS (SELECT 1 FROM devices d \
              WHERE d.site_id = e.site_id AND d.device_id = e.device_id AND d.absent = 1) AND ",
     );
-    crate::visibility::push_entity_visible(&mut qb, user.is_admin, &user.id);
+    crate::visibility::push_entity_visible_strict_camera(&mut qb, user.is_admin, &user.id);
     let rows = qb.build().fetch_all(&state.pool).await?;
     rows.iter()
         .map(|row| {
@@ -159,20 +160,38 @@ pub(crate) async fn dashboard_lists(
             DashboardScope::LegacySiteRemoved => continue,
             DashboardScope::Global => None,
         };
+        // Compute candidates first, load the slow HA states they need, then
+        // re-check visibility from the database before emitting anything:
+        // selection, kind or bucket/group roles may change while HA answers.
+        let candidates = visible_entities(state, user, spec.domain).await?;
         let mut sites: HashMap<String, Option<Arc<HashMap<String, Value>>>> = HashMap::new();
-        let mut items = Vec::new();
-        let mut offline = false;
-        for (site_id, entity_id, name) in visible_entities(state, user, spec.domain).await? {
+        for (site_id, _, _) in &candidates {
             if pinned.is_some_and(|site| site != site_id)
                 || spec.site.is_some_and(|site| site != site_id)
             {
                 continue;
             }
-            if !sites.contains_key(&site_id) {
-                let states = site_states(state, &site_id).await;
+            if !sites.contains_key(site_id) {
+                let states = site_states(state, site_id).await;
                 sites.insert(site_id.clone(), states);
             }
-            let Some(states) = &sites[&site_id] else {
+        }
+        let fresh = visible_entities(state, user, spec.domain).await?;
+        let mut items = Vec::new();
+        let mut offline = false;
+        for (site_id, entity_id, name) in fresh {
+            if pinned.is_some_and(|site| site != site_id)
+                || spec.site.is_some_and(|site| site != site_id)
+            {
+                continue;
+            }
+            let Some(states_opt) = sites.get(&site_id) else {
+                // A site became visible during the fetch; its states were not
+                // loaded, so fail closed until the next poll.
+                offline = true;
+                continue;
+            };
+            let Some(states) = states_opt else {
                 offline = true;
                 continue;
             };

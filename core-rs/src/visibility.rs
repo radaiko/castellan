@@ -101,12 +101,13 @@ pub(crate) fn push_device_role_case(
     qb.push(" THEN 'viewer' ELSE NULL END");
 }
 
-/// True when device alias `d` carries at least one camera entity.
+/// True when device alias `d` carries a camera according to the persisted HA
+/// entity-registry flag (or a cached camera entity, as defense in depth).
 fn push_device_carries_camera(qb: &mut QueryBuilder<Sqlite>) {
     qb.push(
-        "EXISTS (SELECT 1 FROM entities ce \
+        "(d.carries_camera = 1 OR EXISTS (SELECT 1 FROM entities ce \
          WHERE ce.site_id = d.site_id AND ce.device_id = d.device_id \
-           AND ce.domain = 'camera')",
+           AND ce.domain = 'camera'))",
     );
 }
 
@@ -154,25 +155,50 @@ pub(crate) fn push_device_visible(qb: &mut QueryBuilder<Sqlite>, admin: bool, us
     qb.push("))");
 }
 
+/// Non-camera entity visibility for a non-admin: it must belong to a present
+/// visible device (which includes the camera-device restriction).
+fn push_non_camera_entity_visible_non_admin(qb: &mut QueryBuilder<Sqlite>, user_id: &str) {
+    qb.push(
+        "(e.domain <> 'camera' AND e.device_id IS NOT NULL AND EXISTS ( \
+            SELECT 1 FROM devices d \
+            WHERE d.site_id = e.site_id AND d.device_id = e.device_id AND ",
+    );
+    push_device_visible_non_admin(qb, user_id);
+    qb.push("))");
+}
+
 /// Entity visibility for a non-admin, entity alias `e`: camera entities follow
 /// only rule 2 (no bucket role needed); every other entity must belong to a
 /// present visible device (which includes the camera-device restriction).
 pub(crate) fn push_entity_visible_non_admin(qb: &mut QueryBuilder<Sqlite>, user_id: &str) {
     qb.push("(");
     push_camera_entity_access(qb, user_id);
-    qb.push(
-        " OR (e.domain <> 'camera' AND e.device_id IS NOT NULL AND EXISTS ( \
-            SELECT 1 FROM devices d \
-            WHERE d.site_id = e.site_id AND d.device_id = e.device_id AND ",
-    );
-    push_device_visible_non_admin(qb, user_id);
-    qb.push(")))");
+    qb.push(" OR ");
+    push_non_camera_entity_visible_non_admin(qb, user_id);
+    qb.push(")");
 }
 
 /// Entity visibility for admins (everything) or non-admins (shared rule).
 pub(crate) fn push_entity_visible(qb: &mut QueryBuilder<Sqlite>, admin: bool, user_id: &str) {
     qb.push("(").push_bind(admin as i64).push(" = 1 OR ");
     push_entity_visible_non_admin(qb, user_id);
+    qb.push(")");
+}
+
+/// Visibility for dashboard self-filling lists: camera entities require rule 2
+/// permission for every account (including admins), while non-camera entities
+/// follow the normal admin/non-admin rules.
+pub(crate) fn push_entity_visible_strict_camera(
+    qb: &mut QueryBuilder<Sqlite>,
+    admin: bool,
+    user_id: &str,
+) {
+    qb.push("(");
+    push_camera_entity_access(qb, user_id);
+    qb.push(" OR (")
+        .push_bind(admin as i64)
+        .push(" = 1 AND e.domain <> 'camera') OR ");
+    push_non_camera_entity_visible_non_admin(qb, user_id);
     qb.push(")");
 }
 

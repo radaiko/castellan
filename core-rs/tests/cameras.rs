@@ -25,6 +25,7 @@ const ADMIN_USER: &str = "owner";
 const ADMIN_PASSWORD: &str = "correct horse battery staple";
 const USER_PASSWORD: &str = "another long password 42";
 const HA_TOKEN: &str = "ha-camera-test-token-81c2";
+const LIVE_SECRET: &str = "ha-live-secret-token-4f2a";
 
 struct CameraGate {
     arrived: Notify,
@@ -45,7 +46,10 @@ struct MockHa {
     camera_body: Vec<u8>,
     camera_redirect: Option<String>,
     camera_gate: Option<Arc<CameraGate>>,
+    state_gate: Option<Arc<CameraGate>>,
+    states_gate: Option<Arc<CameraGate>>,
     camera_hits: usize,
+    state_hits: Vec<String>,
     history_hits: usize,
     service_calls: Vec<Value>,
 }
@@ -56,7 +60,12 @@ impl MockHa {
             token: HA_TOKEN.to_string(),
             states: vec![
                 json!({ "entity_id": "camera.front", "state": "idle",
-                    "attributes": { "friendly_name": "Front Door Cam" },
+                    "attributes": {
+                        "friendly_name": "Front Door Cam",
+                        "access_token": LIVE_SECRET,
+                        "entity_picture": format!("/api/camera_proxy/camera.front?token={LIVE_SECRET}"),
+                        "supported_features": 0
+                    },
                     "last_updated": "2026-12-22T10:00:00+00:00" }),
                 json!({ "entity_id": "sensor.motion", "state": "on",
                     "attributes": { "friendly_name": "Front Motion" },
@@ -65,7 +74,12 @@ impl MockHa {
                     "attributes": { "friendly_name": "Camera Light" },
                     "last_updated": "2026-12-22T10:00:02+00:00" }),
                 json!({ "entity_id": "light.hall", "state": "on",
-                    "attributes": { "friendly_name": "Kitchen Light" },
+                    "attributes": {
+                        "friendly_name": "Kitchen Light",
+                        "brightness": 180,
+                        "access_token": LIVE_SECRET,
+                        "entity_picture": format!("/api/camera_proxy/light.hall?token={LIVE_SECRET}")
+                    },
                     "last_updated": "2026-12-22T10:00:03+00:00" }),
             ],
             entity_registry: vec![
@@ -88,10 +102,21 @@ impl MockHa {
             camera_body: b"test-png-still-bytes".to_vec(),
             camera_redirect: None,
             camera_gate: None,
+            state_gate: None,
+            states_gate: None,
             camera_hits: 0,
+            state_hits: Vec::new(),
             history_hits: 0,
             service_calls: Vec::new(),
         }
+    }
+
+    fn remove_camera_state_only(&mut self) {
+        self.states.retain(|s| s["entity_id"] != "camera.front");
+    }
+
+    fn remove_device(&mut self, device_id: &str) {
+        self.device_registry.retain(|d| d["id"] != device_id);
     }
 
     fn remove_camera(&mut self) {
@@ -226,12 +251,20 @@ async fn config_handler(State(mock): State<Arc<Mutex<MockHa>>>, headers: HeaderM
 }
 
 async fn states_handler(State(mock): State<Arc<Mutex<MockHa>>>, headers: HeaderMap) -> Response {
-    let (ok, states) = {
+    let (ok, states, gate) = {
         let m = mock.lock().unwrap();
-        (authorized(&headers, &m.token), json!(m.states.clone()))
+        (
+            authorized(&headers, &m.token),
+            json!(m.states.clone()),
+            m.states_gate.clone(),
+        )
     };
     if !ok {
         return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if let Some(gate) = gate {
+        gate.arrived.notify_one();
+        gate.release.notified().await;
     }
     Response::builder()
         .status(StatusCode::OK)
@@ -245,18 +278,27 @@ async fn state_handler(
     AxumPath(entity_id): AxumPath<String>,
     headers: HeaderMap,
 ) -> Response {
-    let (ok, state) = {
-        let m = mock.lock().unwrap();
+    let (ok, state, gate) = {
+        let mut m = mock.lock().unwrap();
+        let ok = authorized(&headers, &m.token);
+        if ok {
+            m.state_hits.push(entity_id.clone());
+        }
         (
-            authorized(&headers, &m.token),
+            ok,
             m.states
                 .iter()
                 .find(|s| s["entity_id"] == entity_id.as_str())
                 .cloned(),
+            m.state_gate.clone(),
         )
     };
     if !ok {
         return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if let Some(gate) = gate {
+        gate.arrived.notify_one();
+        gate.release.notified().await;
     }
     match state {
         Some(state) => axum::Json(state).into_response(),
@@ -679,12 +721,31 @@ async fn mcp_tool(app: &Router, token: &str, tool: &str, args: Value) -> Value {
     serde_json::from_str(text).expect("tool json")
 }
 
+async fn create_public_dashboard(h: &Harness, admin: &str, name: &str, html: &str) -> String {
+    let (status, _, body) = call(
+        &h.app,
+        Method::POST,
+        "/api/v1/dashboards",
+        Some(admin),
+        Some(json!({
+            "name": name,
+            "html": html,
+            "is_public": true,
+            "acknowledge_data_disclosure": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    body["id"].as_str().unwrap().to_string()
+}
+
 struct World {
     h: Harness,
     mock: MockServer,
     admin_id: String,
     admin_cookie: String,
     site_id: String,
+    bucket_id: String,
     alice_id: String,
     alice_cookie: String,
     child_id: String,
@@ -767,6 +828,7 @@ async fn setup_world() -> World {
         admin_id,
         admin_cookie,
         site_id,
+        bucket_id,
         alice_id,
         alice_cookie,
         child_id,
@@ -1410,46 +1472,90 @@ async fn mcp_tool_raw(
 
 #[tokio::test]
 async fn snapshot_rechecks_permission_after_ha_fetch() {
-    let w = setup_world().await;
-    // Alice is selected from setup_world; make sure of it.
-    let (status, body) = put_camera(
-        &w.h,
-        &w.admin_cookie,
-        &w.site_id,
-        "camera.front",
-        false,
-        std::slice::from_ref(&w.alice_id),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let gate = Arc::new(CameraGate {
-        arrived: Notify::new(),
-        release: Notify::new(),
-    });
-    w.mock.mock.lock().unwrap().camera_gate = Some(gate.clone());
-    let app = w.h.app.clone();
-    let cookie = w.alice_cookie.clone();
-    let path = format!("/api/v1/sites/{}/cameras/camera.front/snapshot", w.site_id);
-    let handle =
-        tokio::spawn(
-            async move { call_bytes(&app, Method::GET, &path, Some(&cookie), None).await },
-        );
-    gate.arrived.notified().await;
-    // Revoke the selection while the Home Assistant request is in flight.
-    let (status, body) = put_camera(
-        &w.h,
-        &w.admin_cookie,
-        &w.site_id,
-        "camera.front",
-        false,
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    gate.release.notify_one();
-    let (status, _, bytes) = handle.await.expect("snapshot task");
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert!(!bytes.starts_with(b"test-png"));
+    enum Revoke {
+        Selection,
+        Logout,
+        PasswordReset,
+    }
+
+    for scenario in [Revoke::Selection, Revoke::Logout, Revoke::PasswordReset] {
+        let w = setup_world().await;
+        // Alice is selected from setup_world; make sure of it.
+        let (status, body) = put_camera(
+            &w.h,
+            &w.admin_cookie,
+            &w.site_id,
+            "camera.front",
+            false,
+            std::slice::from_ref(&w.alice_id),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let gate = Arc::new(CameraGate {
+            arrived: Notify::new(),
+            release: Notify::new(),
+        });
+        w.mock.mock.lock().unwrap().camera_gate = Some(gate.clone());
+        let app = w.h.app.clone();
+        let cookie = w.alice_cookie.clone();
+        let path = format!("/api/v1/sites/{}/cameras/camera.front/snapshot", w.site_id);
+        let handle =
+            tokio::spawn(
+                async move { call_bytes(&app, Method::GET, &path, Some(&cookie), None).await },
+            );
+        gate.arrived.notified().await;
+        match scenario {
+            Revoke::Selection => {
+                let (status, body) = put_camera(
+                    &w.h,
+                    &w.admin_cookie,
+                    &w.site_id,
+                    "camera.front",
+                    false,
+                    &[],
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+            }
+            Revoke::Logout => {
+                let (status, _, _) = call(
+                    &w.h.app,
+                    Method::POST,
+                    "/api/v1/auth/logout",
+                    Some(&w.alice_cookie),
+                    None,
+                )
+                .await;
+                assert_eq!(status, StatusCode::NO_CONTENT);
+            }
+            Revoke::PasswordReset => {
+                // Self password change keeps the current session row but bumps
+                // the account security version, exercising exact session +
+                // security-version revalidation.
+                let (status, _, body) = call(
+                    &w.h.app,
+                    Method::POST,
+                    "/api/v1/auth/password",
+                    Some(&w.alice_cookie),
+                    Some(json!({
+                        "current_password": USER_PASSWORD,
+                        "new_password": "another long password 99"
+                    })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+            }
+        }
+        gate.release.notify_one();
+        let (status, _, bytes) = handle.await.expect("snapshot task");
+        match scenario {
+            Revoke::Selection => assert_eq!(status, StatusCode::NOT_FOUND),
+            Revoke::Logout | Revoke::PasswordReset => {
+                assert_eq!(status, StatusCode::UNAUTHORIZED)
+            }
+        }
+        assert!(!bytes.starts_with(b"test-png"));
+    }
 }
 
 #[tokio::test]
@@ -1763,4 +1869,480 @@ async fn migration_0010_preserves_existing_database_fail_closed() {
         .await
         .unwrap();
     assert_eq!(selected, 0);
+    let carries_camera: i64 = sqlx::query_scalar(
+        "SELECT carries_camera FROM devices WHERE site_id = 's1' AND device_id = 'dev1'",
+    )
+    .fetch_one(&upgraded)
+    .await
+    .unwrap();
+    assert_eq!(carries_camera, 1);
+}
+
+#[tokio::test]
+async fn live_data_never_emits_camera_tokens_or_entity_picture() {
+    let w = setup_world().await;
+    let site_prefix = format!("{}:", w.site_id);
+    let html = format!(
+        r#"<span data-castellan-entity="{site_prefix}camera.front"></span>
+        <span data-castellan-entity="{site_prefix}light.hall"></span>
+        <button data-castellan-entity="{site_prefix}light.hall" data-castellan-action="toggle">L</button>
+        <div data-castellan-widget="list" data-castellan-list="domain=camera"></div>"#
+    );
+    let dash_id = create_public_dashboard(&w.h, &w.admin_cookie, "Leak check", &html).await;
+
+    // Selected adult alice: camera state is allowed but its attributes are an
+    // explicit empty allowlist; every domain strips access_token/entity_picture.
+    let (status, _, alice_live) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/dashboards/{dash_id}/live"),
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{alice_live}");
+    let alice_text = alice_live.to_string();
+    assert!(!alice_text.contains(LIVE_SECRET), "{alice_text}");
+    assert!(!alice_text.contains("access_token"), "{alice_text}");
+    assert!(!alice_text.contains("entity_picture"), "{alice_text}");
+    let alice_camera = &alice_live["entities"][format!("{site_prefix}camera.front")];
+    assert_eq!(alice_camera["friendly_name"], "Front Door Cam");
+    assert_eq!(alice_camera["state"], "idle");
+    assert_eq!(alice_camera["attributes"], json!({}));
+    let alice_light = &alice_live["entities"][format!("{site_prefix}light.hall")];
+    assert_eq!(alice_light["attributes"]["brightness"], 180);
+    assert!(alice_light["attributes"].get("access_token").is_none());
+    assert!(alice_light["attributes"].get("entity_picture").is_none());
+    assert_eq!(alice_live["lists"]["domain=camera"]["total"], 1);
+    assert!(!alice_live["lists"]["domain=camera"]
+        .to_string()
+        .contains(LIVE_SECRET));
+
+    // Embedded HTML response uses the same live config and leaks nothing.
+    let (status, _, html_bytes) = call_bytes(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/dashboards/{dash_id}/html"),
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let rendered = String::from_utf8(html_bytes).unwrap();
+    assert!(!rendered.contains(LIVE_SECRET), "{rendered}");
+    assert!(!rendered.contains("access_token"), "{rendered}");
+    assert!(!rendered.contains("entity_picture"), "{rendered}");
+
+    // Unselected admin gets only the camera name in live config, never state,
+    // attributes, timestamps or a live fetch result; no camera list item either.
+    let hits_before = w.mock.mock.lock().unwrap().state_hits.clone();
+    let (status, _, admin_live) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/dashboards/{dash_id}/live"),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{admin_live}");
+    let admin_text = admin_live.to_string();
+    assert!(!admin_text.contains(LIVE_SECRET), "{admin_text}");
+    assert!(!admin_text.contains("access_token"), "{admin_text}");
+    assert!(!admin_text.contains("entity_picture"), "{admin_text}");
+    let admin_camera = &admin_live["entities"][format!("{site_prefix}camera.front")];
+    assert_eq!(admin_camera["friendly_name"], "Front Door Cam");
+    assert!(admin_camera["state"].is_null(), "{admin_live}");
+    assert_eq!(admin_camera["attributes"], json!({}));
+    assert!(admin_camera["last_updated"].is_null());
+    assert_eq!(admin_camera["live"], false);
+    assert_eq!(admin_camera["can_control"], false);
+    assert_eq!(admin_live["lists"]["domain=camera"]["total"], 0);
+    let hits_after = w.mock.mock.lock().unwrap().state_hits.clone();
+    assert!(
+        !hits_after[hits_before.len()..].contains(&"camera.front".to_string()),
+        "unselected admin must not fetch camera state: {hits_after:?}"
+    );
+
+    // Selected camera history works and contains no attribute tokens; the
+    // unselected admin is denied camera history beyond the name.
+    let (status, _, history) = call(
+        &w.h.app,
+        Method::GET,
+        &format!(
+            "/api/v1/dashboards/{dash_id}/history?entity={}&range=24h",
+            format!("{site_prefix}camera.front").replace(':', "%3A")
+        ),
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    assert!(!history.to_string().contains(LIVE_SECRET));
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::GET,
+        &format!(
+            "/api/v1/dashboards/{dash_id}/history?entity={}&range=24h",
+            format!("{site_prefix}camera.front").replace(':', "%3A")
+        ),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Action read-back strips sensitive attributes for non-camera domains too.
+    let (status, _, action) = call(
+        &w.h.app,
+        Method::POST,
+        &format!("/api/v1/dashboards/{dash_id}/actions"),
+        Some(&w.child_cookie),
+        Some(json!({ "entity_id": "light.hall", "action": "toggle" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{action}");
+    assert!(!action.to_string().contains(LIVE_SECRET), "{action}");
+    assert!(action["attributes"].get("access_token").is_none());
+    assert!(action["attributes"].get("entity_picture").is_none());
+    assert_eq!(action["attributes"]["brightness"], 180);
+}
+
+#[tokio::test]
+async fn absent_camera_device_clears_settings_and_is_hidden_for_everyone() {
+    let w = setup_world().await;
+    let (status, body) = put_camera(
+        &w.h,
+        &w.admin_cookie,
+        &w.site_id,
+        "camera.front",
+        true,
+        std::slice::from_ref(&w.alice_id),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Device disappears from the HA device registry while the camera entity
+    // remains in /api/states.
+    w.mock.mock.lock().unwrap().remove_device("dev1");
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::POST,
+        &format!("/api/v1/sites/{}/sync", w.site_id),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+
+    use sqlx::Row;
+    let camera =
+        sqlx::query("SELECT outdoor FROM cameras WHERE site_id = ? AND entity_id = 'camera.front'")
+            .bind(&w.site_id)
+            .fetch_one(&w.h.pool)
+            .await
+            .unwrap();
+    assert_eq!(camera.try_get::<i64, _>("outdoor").unwrap(), 0);
+    let selected_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM camera_selected_users WHERE site_id = ? AND entity_id = 'camera.front'",
+    )
+    .bind(&w.site_id)
+    .fetch_one(&w.h.pool)
+    .await
+    .unwrap();
+    assert_eq!(selected_count, 0);
+    let device = sqlx::query(
+        "SELECT absent, carries_camera FROM devices WHERE site_id = ? AND device_id = 'dev1'",
+    )
+    .bind(&w.site_id)
+    .fetch_one(&w.h.pool)
+    .await
+    .unwrap();
+    assert_eq!(device.try_get::<i64, _>("absent").unwrap(), 1);
+    assert_eq!(device.try_get::<i64, _>("carries_camera").unwrap(), 1);
+
+    // Even if stale settings existed, presence is enforced the same way for
+    // admin and non-admin live data, and snapshot fails closed.
+    let now = auth::now_iso();
+    sqlx::query("UPDATE cameras SET outdoor = 1 WHERE site_id = ? AND entity_id = 'camera.front'")
+        .bind(&w.site_id)
+        .execute(&w.h.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO camera_selected_users (site_id, entity_id, user_id, added_at) \
+         VALUES (?, 'camera.front', ?, ?)",
+    )
+    .bind(&w.site_id)
+    .bind(&w.alice_id)
+    .bind(&now)
+    .execute(&w.h.pool)
+    .await
+    .unwrap();
+
+    let site_prefix = format!("{}:", w.site_id);
+    let html = format!(r#"<span data-castellan-entity="{site_prefix}camera.front"></span>"#);
+    let dash_id = create_public_dashboard(&w.h, &w.admin_cookie, "Absent camera", &html).await;
+    for cookie in [&w.alice_cookie, &w.admin_cookie] {
+        let (status, _, live) = call(
+            &w.h.app,
+            Method::GET,
+            &format!("/api/v1/dashboards/{dash_id}/live"),
+            Some(cookie),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{live}");
+        assert!(
+            live["entities"].as_object().unwrap().is_empty(),
+            "absent device camera must be omitted for everyone: {live}"
+        );
+    }
+    let (status, _, _) = call_bytes(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/cameras/camera.front/snapshot", w.site_id),
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn camera_missing_from_states_keeps_device_protected() {
+    let w = setup_world().await;
+    // Alice has bucket viewer on the family bucket and was selected for the
+    // camera; remove only the camera from /api/states while keeping it in the
+    // HA entity registry.
+    w.mock.mock.lock().unwrap().remove_camera_state_only();
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::POST,
+        &format!("/api/v1/sites/{}/sync", w.site_id),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+
+    use sqlx::Row;
+    let device =
+        sqlx::query("SELECT carries_camera FROM devices WHERE site_id = ? AND device_id = 'dev1'")
+            .bind(&w.site_id)
+            .fetch_one(&w.h.pool)
+            .await
+            .unwrap();
+    assert_eq!(device.try_get::<i64, _>("carries_camera").unwrap(), 1);
+    let camera_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM cameras WHERE site_id = ? AND entity_id = 'camera.front'",
+    )
+    .bind(&w.site_id)
+    .fetch_one(&w.h.pool)
+    .await
+    .unwrap();
+    assert_eq!(camera_rows, 0, "selection row must be cleared with camera");
+    let selected_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM camera_selected_users WHERE site_id = ? AND entity_id = 'camera.front'",
+    )
+    .bind(&w.site_id)
+    .fetch_one(&w.h.pool)
+    .await
+    .unwrap();
+    assert_eq!(selected_count, 0);
+
+    // The device still carries a camera (from the registry), so its name,
+    // sensor and switch stay hidden from non-admins without a permitted camera.
+    let (_, _, devices) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/devices", w.site_id),
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(devices["total"], 1, "{devices}");
+    assert_eq!(devices["devices"][0]["device_id"], "dev2");
+    let (_, _, entities) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/entities", w.site_id),
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(entities["total"], 1, "{entities}");
+    assert_eq!(entities["entities"][0]["entity_id"], "light.hall");
+    for query in ["?q=front", "?q=motion", "?q=cam_light", "?q=camera"] {
+        let (_, _, body) = call(
+            &w.h.app,
+            Method::GET,
+            &format!("/api/v1/sites/{}/entities{query}", w.site_id),
+            Some(&w.alice_cookie),
+            None,
+        )
+        .await;
+        assert_eq!(body["total"], 0, "{query}: {body}");
+    }
+    // Actions on the hidden camera device are refused for the child too
+    // (interacter on the bucket, but no permitted camera on the device).
+    let site_prefix = format!("{}:", w.site_id);
+    let html = format!(
+        r#"<button data-castellan-entity="{site_prefix}switch.cam_light" data-castellan-action="toggle">L</button>"#
+    );
+    let dash_id = create_public_dashboard(&w.h, &w.admin_cookie, "Missing camera", &html).await;
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::POST,
+        &format!("/api/v1/dashboards/{dash_id}/actions"),
+        Some(&w.child_cookie),
+        Some(json!({ "entity_id": "switch.cam_light", "action": "toggle" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(w.mock.mock.lock().unwrap().service_calls.is_empty());
+
+    // Restoring the camera state does not restore old selections; only after
+    // an explicit new selection does the device become visible again.
+    w.mock.mock.lock().unwrap().restore_camera("dev1");
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::POST,
+        &format!("/api/v1/sites/{}/sync", w.site_id),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, _, still_hidden) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/devices", w.site_id),
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(still_hidden["total"], 1, "{still_hidden}");
+    let (status, body) = put_camera(
+        &w.h,
+        &w.admin_cookie,
+        &w.site_id,
+        "camera.front",
+        false,
+        std::slice::from_ref(&w.alice_id),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, _, visible) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/devices", w.site_id),
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(visible["total"], 2, "{visible}");
+}
+
+#[tokio::test]
+async fn live_snapshot_rechecks_visibility_after_ha_fetch() {
+    enum Change {
+        Kind,
+        Role,
+    }
+    for change in [Change::Kind, Change::Role] {
+        let w = setup_world().await;
+        let site_prefix = format!("{}:", w.site_id);
+        let binding = match change {
+            Change::Kind => format!("{site_prefix}camera.front"),
+            Change::Role => format!("{site_prefix}light.hall"),
+        };
+        let html = format!(r#"<span data-castellan-entity="{binding}"></span>"#);
+        let dash_id = create_public_dashboard(&w.h, &w.admin_cookie, "Recheck live", &html).await;
+        let gate = Arc::new(CameraGate {
+            arrived: Notify::new(),
+            release: Notify::new(),
+        });
+        w.mock.mock.lock().unwrap().state_gate = Some(gate.clone());
+        let app = w.h.app.clone();
+        let cookie = w.alice_cookie.clone();
+        let path = format!("/api/v1/dashboards/{dash_id}/live");
+        let handle =
+            tokio::spawn(async move { call(&app, Method::GET, &path, Some(&cookie), None).await });
+        gate.arrived.notified().await;
+        match change {
+            Change::Kind => {
+                let (status, body) = patch_user(
+                    &w.h,
+                    &w.admin_cookie,
+                    &w.alice_id,
+                    json!({ "kind": "child" }),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+            }
+            Change::Role => {
+                let (status, _, _) = call(
+                    &w.h.app,
+                    Method::DELETE,
+                    &format!("/api/v1/buckets/{}/users/{}", w.bucket_id, w.alice_id),
+                    Some(&w.admin_cookie),
+                    None,
+                )
+                .await;
+                assert_eq!(status, StatusCode::NO_CONTENT);
+            }
+        }
+        gate.release.notify_one();
+        let (status, _, live) = handle.await.expect("live task");
+        assert_eq!(status, StatusCode::OK, "{live}");
+        assert!(
+            live["entities"].as_object().unwrap().is_empty(),
+            "in-flight permission change must remove the entry: {live}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn lists_recheck_visibility_after_ha_fetch() {
+    let w = setup_world().await;
+    let html = r#"<div data-castellan-widget="list" data-castellan-list="domain=camera"></div>
+        <div data-castellan-widget="list" data-castellan-list="domain=light"></div>"#;
+    let dash_id = create_public_dashboard(&w.h, &w.admin_cookie, "Recheck lists", html).await;
+    let gate = Arc::new(CameraGate {
+        arrived: Notify::new(),
+        release: Notify::new(),
+    });
+    w.mock.mock.lock().unwrap().states_gate = Some(gate.clone());
+    let app = w.h.app.clone();
+    let cookie = w.alice_cookie.clone();
+    let path = format!("/api/v1/dashboards/{dash_id}/live");
+    let handle =
+        tokio::spawn(async move { call(&app, Method::GET, &path, Some(&cookie), None).await });
+    gate.arrived.notified().await;
+    // While the slow /api/states fetch is in flight, alice becomes an indoor
+    // child (camera denied even with a selection row) and loses her bucket role.
+    let (status, body) = patch_user(
+        &w.h,
+        &w.admin_cookie,
+        &w.alice_id,
+        json!({ "kind": "child" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::DELETE,
+        &format!("/api/v1/buckets/{}/users/{}", w.bucket_id, w.alice_id),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    gate.release.notify_one();
+    let (status, _, live) = handle.await.expect("lists task");
+    assert_eq!(status, StatusCode::OK, "{live}");
+    assert_eq!(live["lists"]["domain=camera"]["total"], 0, "{live}");
+    assert_eq!(live["lists"]["domain=light"]["total"], 0, "{live}");
 }

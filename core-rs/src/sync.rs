@@ -282,7 +282,7 @@ async fn insert_devices(
     // A returning absent device was reset to Unassigned before this call.
     for chunk in devices.chunks(INSERT_CHUNK) {
         let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
-            "INSERT INTO devices (site_id, device_id, name, manufacturer, model, area_id, bucket_id) ",
+            "INSERT INTO devices (site_id, device_id, name, manufacturer, model, area_id, bucket_id, carries_camera) ",
         );
         qb.push_values(chunk, |mut b, device| {
             b.push_bind(site_id)
@@ -291,12 +291,14 @@ async fn insert_devices(
                 .push_bind(&device.manufacturer)
                 .push_bind(&device.model)
                 .push_bind(&device.area_id)
-                .push_bind(crate::visibility::UNASSIGNED_BUCKET_ID);
+                .push_bind(crate::visibility::UNASSIGNED_BUCKET_ID)
+                .push_bind(device.carries_camera as i64);
         });
         qb.push(
             " ON CONFLICT(site_id, device_id) DO UPDATE SET \
              name = excluded.name, manufacturer = excluded.manufacturer, \
              model = excluded.model, area_id = excluded.area_id, \
+             carries_camera = excluded.carries_camera, \
              absent = 0, absent_at = NULL",
         );
         qb.build().execute(&mut **tx).await?;
@@ -383,26 +385,40 @@ async fn sync_camera_settings(
     .execute(&mut **tx)
     .await?;
 
-    // Cameras whose device association changed: clear selections and outdoor
-    // flag before updating device_id in the upsert below.
+    // Cameras whose device association changed or whose device disappeared
+    // (marked absent/missing): clear selections and outdoor flag before
+    // updating device_id in the upsert below.
     sqlx::query(
         "DELETE FROM camera_selected_users \
          WHERE site_id = ? AND EXISTS ( \
            SELECT 1 FROM cameras c \
-           JOIN entities e ON e.site_id = c.site_id AND e.entity_id = c.entity_id \
            WHERE c.site_id = camera_selected_users.site_id \
              AND c.entity_id = camera_selected_users.entity_id \
-             AND e.domain = 'camera' AND c.device_id IS NOT e.device_id)",
+             AND ( \
+               EXISTS (SELECT 1 FROM entities e \
+                       WHERE e.site_id = c.site_id AND e.entity_id = c.entity_id \
+                         AND e.domain = 'camera' \
+                         AND c.device_id IS NOT e.device_id) \
+               OR (c.device_id IS NOT NULL AND NOT EXISTS ( \
+                     SELECT 1 FROM devices d \
+                     WHERE d.site_id = c.site_id AND d.device_id = c.device_id \
+                       AND d.absent = 0))))",
     )
     .bind(site_id)
     .execute(&mut **tx)
     .await?;
     sqlx::query(
         "UPDATE cameras SET outdoor = 0 \
-         WHERE site_id = ? AND EXISTS ( \
-           SELECT 1 FROM entities e \
-           WHERE e.site_id = cameras.site_id AND e.entity_id = cameras.entity_id \
-             AND e.domain = 'camera' AND cameras.device_id IS NOT e.device_id)",
+         WHERE site_id = ? AND ( \
+           EXISTS (SELECT 1 FROM entities e \
+                   WHERE e.site_id = cameras.site_id \
+                     AND e.entity_id = cameras.entity_id \
+                     AND e.domain = 'camera' \
+                     AND cameras.device_id IS NOT e.device_id) \
+           OR (cameras.device_id IS NOT NULL AND NOT EXISTS ( \
+                 SELECT 1 FROM devices d \
+                 WHERE d.site_id = cameras.site_id \
+                   AND d.device_id = cameras.device_id AND d.absent = 0)))",
     )
     .bind(site_id)
     .execute(&mut **tx)

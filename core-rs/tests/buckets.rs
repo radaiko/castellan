@@ -259,7 +259,8 @@ async fn populated_pre_0006_upgrade_assigns_every_device_to_unassigned_and_drops
             (7, 1),
             (8, 1),
             (9, 1),
-            (10, 1)
+            (10, 1),
+            (11, 1)
         ],
         "upgrade must preserve migration history and apply remaining migrations exactly once"
     );

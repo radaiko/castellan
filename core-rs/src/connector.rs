@@ -3,7 +3,7 @@
 //! place that calls HA services; sync never sends writes.
 //! Source-available, All Rights Reserved (see LICENSE).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -41,6 +41,9 @@ pub struct Device {
     pub manufacturer: Option<String>,
     pub model: Option<String>,
     pub area_id: Option<String>,
+    /// True when the HA entity registry has any camera entity on this device,
+    /// even if that camera is temporarily missing from `/api/states`.
+    pub carries_camera: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -334,6 +337,34 @@ pub async fn fetch_inventory(
             }
         };
 
+    // Camera-device protection comes from the entity registry, not only from
+    // cached states: a camera registered on a device but temporarily absent
+    // from /api/states must still mark that device as carrying a camera.
+    let mut camera_device_ids: HashSet<String> = HashSet::new();
+    for entry in &entities_raw {
+        let Some(entity_id) = str_field(entry, "entity_id") else {
+            continue;
+        };
+        let is_camera = entity_id
+            .split_once('.')
+            .is_some_and(|(domain, _)| domain == "camera");
+        if !is_camera {
+            continue;
+        }
+        let device_id = match entry.get("device_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(value)) if !value.is_empty() && value.chars().count() <= 128 => {
+                Some(value.clone())
+            }
+            Some(_) => {
+                return Err("Home Assistant returned an invalid device identifier".to_string());
+            }
+        };
+        if let Some(device_id) = device_id {
+            camera_device_ids.insert(device_id);
+        }
+    }
+
     let mut floors = Vec::with_capacity(floors_raw.len());
     for f in &floors_raw {
         let Some(floor_id) = checked_id(str_field(f, "floor_id"), "floor", 128)? else {
@@ -391,12 +422,14 @@ pub async fn fetch_inventory(
             .map(|n| truncate_chars(&n, 255));
         let manufacturer = str_field(device, "manufacturer").map(|m| truncate_chars(&m, 128));
         let model = str_field(device, "model").map(|m| truncate_chars(&m, 128));
+        let carries_camera = camera_device_ids.contains(&id);
         devices.push(Device {
             device_id: id,
             name,
             manufacturer,
             model,
             area_id,
+            carries_camera,
         });
     }
     let mut entity_reg: HashMap<String, &Value> = HashMap::new();
