@@ -1754,3 +1754,7 @@ button:focus-visible {
   border-style: solid;
   color: var(--accent-contrast);
 }
+
+.camera-stale-notice {
+  font-weight: 600;
+}

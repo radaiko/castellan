@@ -3245,6 +3245,10 @@
     return "Adult";
   }
 
+  // Account-kind saves still on their way, per user. It outlives the list, so a
+  // late save can never land behind a newer one.
+  const pendingKindSaves = {};
+
   function renderUsers(data) {
     const items = data && Array.isArray(data.users) ? data.users : [];
     const list = byId("users-list");
@@ -3287,7 +3291,7 @@
         li.appendChild(kindField);
         const actions = make("div", { class: "actions" });
         const kindButton = makeButton("Save kind", "btn", async function () {
-          if (!beginBusy(kindButton, "Saving")) {
+          if (pendingKindSaves[user.id] || !beginBusy(kindButton, "Saving")) {
             return;
           }
           const nextKind = kindSelect.value;
@@ -3296,18 +3300,28 @@
               notify("Account kind is already " + kindLabelFor(nextKind) + ".", "info");
               return;
             }
-            const saved = await updateUser(
-              user,
-              { kind: nextKind },
-              "Account kind updated to " + kindLabelFor(nextKind) + ". That account's API tokens were signed out."
-            );
-            if (!saved && state.user) {
+            pendingKindSaves[user.id] = true;
+            try {
+              await updateUser(
+                user,
+                { kind: nextKind },
+                "Account kind updated to " + kindLabelFor(nextKind) + ". That account's API tokens were signed out."
+              );
+            } finally {
+              delete pendingKindSaves[user.id];
+            }
+            // Redraw with the stored value and the controls enabled again.
+            if (state.user && isAdmin()) {
               await loadUsers();
             }
           } finally {
             endBusy(kindButton);
           }
         });
+        if (pendingKindSaves[user.id]) {
+          kindSelect.disabled = true;
+          kindButton.disabled = true;
+        }
         actions.appendChild(kindButton);
         const activeButton = makeButton(user.is_active ? "Deactivate" : "Activate", "btn", async function () {
           if (!beginBusy(activeButton, "Updating")) {

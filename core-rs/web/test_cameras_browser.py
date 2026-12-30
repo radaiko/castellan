@@ -1090,3 +1090,75 @@ def test_opening_a_dashboard_stops_camera_pictures(camera_stack: Stack):
         page.wait_for_timeout(4500)
         assert camera_proxy_hits(stack) == before
         browser.close()
+
+
+def test_delayed_kind_save_cannot_land_behind_a_newer_one(camera_stack: Stack):
+    stack = camera_stack
+    create_user(stack, ADULT_USER, ADULT_PASSWORD, ADULT_NAME, "adult")
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True, args=["--no-sandbox"])
+        page = browser.new_page()
+        login_app(page, stack.base_url, ADMIN_USER, ADMIN_PASSWORD)
+        page.locator('.side-nav-item[data-page="settings"]').click()
+        page.locator("#tab-users").click()
+        card = page.locator("#users-list .card", has_text=ADULT_NAME)
+        select = card.locator('select[id^="user-kind-"]')
+        save = card.locator(".user-kind-field ~ .actions button").first
+
+        held = []
+
+        def hold_patch(route):
+            if route.request.method == "PATCH":
+                held.append(route)
+            else:
+                route.continue_()
+
+        page.route("**/api/v1/users/*", hold_patch)
+        select.select_option("adult")
+        select.select_option("child")
+        save.click()
+
+        # A redrawn list must not allow a second save to overtake the first.
+        page.locator("#tab-cameras").click()
+        page.locator("#tab-users").click()
+        expect(select).to_be_disabled(timeout=10000)
+        expect(save).to_be_disabled()
+
+        held[0].continue_()
+        expect(card).to_contain_text("Kind: Child", timeout=10000)
+        expect(select).to_be_enabled()
+        browser.close()
+
+
+def test_stored_child_selection_is_announced_before_a_save_removes_it(camera_stack: Stack):
+    stack = camera_stack
+    user_id = create_user(stack, ADULT_USER, ADULT_PASSWORD, ADULT_NAME, "adult")
+    client = stack.admin_client()
+    try:
+        resp = client.put(
+            f"/api/v1/sites/{SITE_ID}/cameras/{ENTITY_ID}",
+            json={"outdoor": False, "selected_user_ids": [user_id]},
+        )
+        assert resp.status_code == 200, resp.text
+        resp = client.patch(f"/api/v1/users/{user_id}", json={"kind": "child"})
+        assert resp.status_code == 200, resp.text
+    finally:
+        client.close()
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True, args=["--no-sandbox"])
+        page = browser.new_page()
+        login_app(page, stack.base_url, ADMIN_USER, ADMIN_PASSWORD)
+        page.locator('.side-nav-item[data-page="settings"]').click()
+        page.locator("#tab-cameras").click()
+        card = page.locator("#cameras-settings-list .camera-settings-card", has_text=CAMERA_NAME)
+        notice = card.locator(".camera-stale-notice")
+        expect(notice).to_contain_text(ADULT_NAME, timeout=10000)
+        save = card.locator("button.camera-save-btn")
+        expect(save).to_have_text("Remove and save")
+        save.click()
+        expect(card.locator(".camera-save-status")).to_contain_text("Saved", timeout=10000)
+        expect(notice).to_be_hidden()
+        expect(save).to_have_text("Save")
+        browser.close()

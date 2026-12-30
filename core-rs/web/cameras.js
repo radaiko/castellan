@@ -670,6 +670,32 @@
     card.summaryEl.textContent = count === 0 ? "Nobody can see it yet" : count + " can see it";
   }
 
+  // Stored child/guest selections on an indoor camera (the account kind changed
+  // after it was selected) cannot be kept by a save: say so before it happens.
+  function staleSelections(row, usersById) {
+    if (row.outdoor) {
+      return [];
+    }
+    const ids = Array.isArray(row.selected_user_ids) ? row.selected_user_ids : [];
+    return ids.map(String).filter(function (id) {
+      const user = usersById[id];
+      return !!(user && user.is_active && user.kind !== "adult");
+    });
+  }
+
+  function updateStaleNotice(card) {
+    const names = card.staleIds.filter(function (id) {
+      return !card.draftSelected.has(id);
+    }).map(function (id) {
+      return accountName(card.usersById[id]) + kindSuffix(card.usersById[id]);
+    });
+    card.noticeEl.hidden = names.length === 0;
+    card.noticeEl.textContent = names.length === 0 ? "" :
+      "Saving removes the stored selection of " + names.join(", ") +
+      ". Child and guest accounts cannot see indoor cameras.";
+    card.saveButton.textContent = names.length === 0 ? "Save" : "Remove and save";
+  }
+
   function syncCardControls(card) {
     card.modeButtons.indoor.setAttribute("aria-pressed", card.draftOutdoor ? "false" : "true");
     card.modeButtons.outdoor.setAttribute("aria-pressed", card.draftOutdoor ? "true" : "false");
@@ -697,6 +723,7 @@
       }
     });
     updateCardSummary(card);
+    updateStaleNotice(card);
   }
 
   function markCardEdited(card) {
@@ -823,6 +850,8 @@
     card.serverStateKnown = true;
     const raw = rawStateFromCamera(row);
     card.serverState = effectiveStateFromCamera(row, card.usersById);
+    card.staleIds = staleSelections(row, card.usersById);
+    updateStaleNotice(card);
     const currentBody = buildRequestBody(card);
     function showServerState() {
       card.draftOutdoor = card.serverState.outdoor;
@@ -892,6 +921,8 @@
         selected: new Set(serverState.selected)
       },
       serverStateKnown: true,
+      staleIds: staleSelections(camera, usersById),
+      noticeEl: null,
       latestSaveSeq: 0,
       outcomes: {},
       inFlight: 0,
@@ -1052,7 +1083,9 @@
     li.appendChild(modeGroup);
     li.appendChild(accountsLabel);
     li.appendChild(chipRow);
+    const noticeEl = el("p", { class: "camera-stale-notice", role: "note", hidden: true });
     li.appendChild(summary);
+    li.appendChild(noticeEl);
     li.appendChild(saveRow);
     li.appendChild(errorEl);
 
@@ -1061,6 +1094,7 @@
     card.statusEl = statusEl;
     card.errorEl = errorEl;
     card.saveButton = saveButton;
+    card.noticeEl = noticeEl;
     if (pendingWrites[card.key]) {
       saveButton.disabled = true;
       statusEl.textContent = "An earlier save is still in progress\u2026";
