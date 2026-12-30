@@ -18,6 +18,9 @@ Several households share one home. Not everyone may see everything or control
 everything. Castellan gives each person safe, limited access to the home's
 devices.
 
+The reason for doing this at all: **indoor cameras must be hidden from children
+and guests** (owner decision).
+
 The home may run more than one Home Assistant instance. Users see one
 Castellan, not separate instances.
 
@@ -25,9 +28,12 @@ Castellan, not separate instances.
 
 - **Administrator** (the owner, and only the owner for now — owner decision):
   connects instances, assigns devices, manages users, designs dashboards.
-- **Family member**: sees and controls what their family and the shared areas
+- **Parent / adult**: sees and controls what their family and the shared areas
   allow.
-- **Guest**: limited access, to be defined.
+- **Child**: like an adult of the family, but never indoor cameras (owner
+  decision).
+- **Guest**: limited access, never indoor cameras (owner decision); the rest is
+  to be defined.
 
 A user who exists only in Castellan has no Home Assistant permission (owner
 decision).
@@ -50,6 +56,9 @@ another feature, this wins. The main problem today is UI/UX.
 | R7 | **Plain UI** | No URLs, token variable names or raw timestamps on everyday screens. A family member needs no instructions to switch a light. | Not met |
 | R8 | **Blinds** (owner decision) | A permitted user can open, close, stop and position window coverings. Proposed: garage doors, gates and doors stay without control. | Missing |
 | R9 | **Phone and wall tablet** (owner decision) | R1 works on a phone and on a permanently mounted tablet, which stays signed in and shows only what its place allows. | Phone layout only partly; no tablet mode |
+| R10 | **Cameras** | A permitted user sees the camera picture in Castellan. For anyone without a role on the camera's bucket, no page, API or tool returns a picture, stream or name, and tests show this for a child and a guest. | No camera support |
+| R11 | **Energy overview** (owner decision) | Solar production, consumption, grid, battery and similar values are on the home screen for permitted users, view only. | Only through hand-written dashboards |
+| R12 | **Own section names** (owner decision) | The home screen groups devices under names the administrator chooses, such as family names. No fixed names like "our flat". | Bucket names exist; no home screen |
 
 Every permission rule is enforced by the server, fails closed and has a test
 that shows the denied case. The audit log (R5) is append-only and also records
@@ -63,8 +72,11 @@ wins. For non-admins, no role means no access. Administrators see and control
 without bucket roles. Roles are not inherited from parent buckets. A group per household plus buckets for private and shared areas covers the
 purpose above.
 
-A wall tablet is proposed to sign in as its own user with its own bucket roles,
-so no person's rights are left open on a wall.
+A wall tablet signs in with its own login and its own bucket roles (owner
+decision), so no person's rights are left open on a wall.
+
+To hide a family's indoor cameras from its children, put them in a bucket where
+only the adults have a role.
 
 Not planned for version 1: deny rules, schedules, custom roles, per-entity
 grants. Add one only when a real case cannot be expressed with buckets.
@@ -78,6 +90,13 @@ possible the network blocks their devices from Home Assistant. These limits
 protect privacy within a household setting; they are not hard isolation between
 tenants, which needs separate Home Assistant instances and networks. Home Assistant remains the execution engine and keeps working without
 Castellan.
+
+## Cameras
+
+Castellan fetches pictures from Home Assistant and passes them on only after the
+same server-side permission check as any other read, on every request. The
+browser never gets the Home Assistant address or token. Castellan stores no
+pictures and records nothing.
 
 ## Not in version 1
 
@@ -93,7 +112,7 @@ promised.
    R7), agreed with the owner before it is built.
 2. One server-side permission check used by every read and action. Split the web
    UI into modules as the new screens are built.
-3. R1, R6, R8 and R9.
+3. R10, then R1, R6, R8, R9, R11 and R12.
 4. R3 and R4.
 5. R5 and R2.
 6. Deploy for daily use by one family, then the others.
@@ -112,6 +131,7 @@ that makes the result simpler.
 
 ## Open questions
 
-1. Do cameras belong in version 1?
-2. What may a guest do, and for how long?
-3. Is access from outside the home needed?
+1. What may a guest do, and for how long?
+2. Is access from outside the home needed?
+3. Who sees the energy values: everyone, or per family?
+4. Is a current still picture enough for cameras, or is live video needed?
