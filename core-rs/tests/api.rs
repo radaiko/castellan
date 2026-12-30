@@ -365,7 +365,7 @@ async fn bootstrap_login_cookie_flags_and_me() {
     assert_eq!(body["user"]["is_active"], json!(true));
     assert_no_secrets(&body, ADMIN_PASSWORD);
     let keys: Vec<&String> = body["user"].as_object().unwrap().keys().collect();
-    assert_eq!(keys.len(), 8, "unexpected user fields: {keys:?}");
+    assert_eq!(keys.len(), 9, "unexpected user fields: {keys:?}");
 
     // Read-back: session and me.
     let token = session_token(&headers);

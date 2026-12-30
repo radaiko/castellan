@@ -58,7 +58,7 @@ pub async fn login(
     }
 
     let row = sqlx::query(
-        "SELECT id, username, display_name, password_hash, is_admin, is_active, \
+        "SELECT id, username, display_name, password_hash, is_admin, is_active, kind, \
          created_at, updated_at, last_login_at, security_version \
          FROM users WHERE username = ?",
     )

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
-use sqlx::Row;
+use sqlx::{QueryBuilder, Row, Sqlite};
 
 use crate::connector;
 use crate::dashboards::DashboardScope;
@@ -117,25 +117,20 @@ async fn visible_entities(
     user: &UserView,
     domain: &str,
 ) -> Result<Vec<(String, String, String)>, AppError> {
-    // Same rule as single bindings: admins see everything present; others need
-    // a direct or group role on the bucket of a present device.
-    let rows = sqlx::query(
+    // Same shared visibility rule as REST/MCP/live: camera entities follow the
+    // camera rule for every account (including admins); other entities need a
+    // present visible device for non-admins or admin bypass.
+    let mut qb = QueryBuilder::<Sqlite>::new(
         "SELECT e.site_id AS site_id, e.entity_id AS entity_id, \
-                COALESCE(e.friendly_name, e.entity_id) AS name \
-         FROM entities e \
-         LEFT JOIN devices d ON d.site_id = e.site_id AND d.device_id = e.device_id \
-         WHERE e.domain = ?1 AND COALESCE(d.absent, 0) = 0 AND (?2 OR (d.device_id IS NOT NULL AND ( \
-             EXISTS (SELECT 1 FROM bucket_user_roles r \
-                     WHERE r.bucket_id = d.bucket_id AND r.user_id = ?3) \
-             OR EXISTS (SELECT 1 FROM bucket_group_roles g \
-                        JOIN group_members m ON m.group_id = g.group_id \
-                        WHERE g.bucket_id = d.bucket_id AND m.user_id = ?3))))",
-    )
-    .bind(domain)
-    .bind(user.is_admin)
-    .bind(&user.id)
-    .fetch_all(&state.pool)
-    .await?;
+         COALESCE(e.friendly_name, e.entity_id) AS name \
+         FROM entities e WHERE e.domain = ",
+    );
+    qb.push_bind(domain).push(
+        " AND NOT EXISTS (SELECT 1 FROM devices d \
+             WHERE d.site_id = e.site_id AND d.device_id = e.device_id AND d.absent = 1) AND ",
+    );
+    crate::visibility::push_entity_visible_strict_camera(&mut qb, user.is_admin, &user.id);
+    let rows = qb.build().fetch_all(&state.pool).await?;
     rows.iter()
         .map(|row| {
             Ok((
@@ -148,9 +143,52 @@ async fn visible_entities(
         .map_err(AppError::from)
 }
 
-/// Lists keyed by their spec text, as written in the dashboard.
-pub(crate) async fn dashboard_lists(
+/// Fetched states for every site needed by the requested list specs. Building
+/// this performs all outbound Home Assistant reads before permissions are
+/// revalidated and results are finalized.
+pub(crate) struct ListPrefetch {
+    sites: HashMap<String, Option<Arc<HashMap<String, Value>>>>,
+}
+
+/// Complete all outbound HA state fetches needed by `specs` for the initial
+/// viewer. No response items are produced here.
+pub(crate) async fn prefetch_dashboard_lists(
     state: &AppState,
+    user: &UserView,
+    specs: &[String],
+    scope: &DashboardScope,
+) -> Result<ListPrefetch, AppError> {
+    let mut sites: HashMap<String, Option<Arc<HashMap<String, Value>>>> = HashMap::new();
+    for raw in specs.iter().take(MAX_LISTS) {
+        let Some(spec) = parse_spec(raw) else {
+            continue;
+        };
+        let pinned = match scope {
+            DashboardScope::LegacySite(site) => Some(site.as_str()),
+            DashboardScope::LegacySiteRemoved => continue,
+            DashboardScope::Global => None,
+        };
+        let candidates = visible_entities(state, user, spec.domain).await?;
+        for (site_id, _, _) in &candidates {
+            if pinned.is_some_and(|site| site != site_id)
+                || spec.site.is_some_and(|site| site != site_id)
+            {
+                continue;
+            }
+            if !sites.contains_key(site_id) {
+                let states = site_states(state, site_id).await;
+                sites.insert(site_id.clone(), states);
+            }
+        }
+    }
+    Ok(ListPrefetch { sites })
+}
+
+/// Filter the prefetched list states against the freshly revalidated viewer
+/// and current database permissions. Performs no outbound Home Assistant reads.
+pub(crate) async fn finalize_dashboard_lists(
+    state: &AppState,
+    prefetch: &ListPrefetch,
     user: &UserView,
     specs: &[String],
     scope: &DashboardScope,
@@ -165,20 +203,22 @@ pub(crate) async fn dashboard_lists(
             DashboardScope::LegacySiteRemoved => continue,
             DashboardScope::Global => None,
         };
-        let mut sites: HashMap<String, Option<Arc<HashMap<String, Value>>>> = HashMap::new();
+        let fresh = visible_entities(state, user, spec.domain).await?;
         let mut items = Vec::new();
         let mut offline = false;
-        for (site_id, entity_id, name) in visible_entities(state, user, spec.domain).await? {
+        for (site_id, entity_id, name) in fresh {
             if pinned.is_some_and(|site| site != site_id)
                 || spec.site.is_some_and(|site| site != site_id)
             {
                 continue;
             }
-            if !sites.contains_key(&site_id) {
-                let states = site_states(state, &site_id).await;
-                sites.insert(site_id.clone(), states);
-            }
-            let Some(states) = &sites[&site_id] else {
+            let Some(states_opt) = prefetch.sites.get(&site_id) else {
+                // A site became visible during the fetch; its states were not
+                // loaded, so fail closed until the next poll.
+                offline = true;
+                continue;
+            };
+            let Some(states) = states_opt else {
                 offline = true;
                 continue;
             };

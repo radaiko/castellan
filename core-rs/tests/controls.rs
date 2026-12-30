@@ -68,7 +68,7 @@ async fn fixture(unit: &'static str, role: &str, climate: Value) -> Fixture {
          VALUES ('u', 'person', 'x', 0, 1, ?1, ?1)",
         "INSERT INTO buckets (id, name, is_system, created_at, updated_at) VALUES ('b', 'B', 0, ?1, ?1)",
         "INSERT INTO sites (id, name, url, token_env, created_at, updated_at) VALUES ('s', 'S', ?2, ?3, ?1, ?1)",
-        "INSERT INTO devices (site_id, device_id, name, bucket_id) VALUES ('s', 'd', 'D', 'b')",
+        "INSERT INTO devices (site_id, device_id, name, bucket_id, carries_camera) VALUES ('s', 'd', 'D', 'b', 0)",
         "INSERT INTO entities (site_id, entity_id, domain, device_id) VALUES ('s', 'light.l', 'light', 'd')",
         "INSERT INTO entities (site_id, entity_id, domain, device_id) VALUES ('s', 'climate.c', 'climate', 'd')",
     ] {
@@ -92,7 +92,7 @@ async fn fixture(unit: &'static str, role: &str, climate: Value) -> Fixture {
             .await
             .unwrap();
     let row = sqlx::query(
-        "SELECT id, username, display_name, is_admin, is_active, created_at, updated_at, last_login_at \
+        "SELECT id, username, display_name, is_admin, is_active, kind, created_at, updated_at, last_login_at \
          FROM users WHERE id = 'u'",
     )
     .fetch_one(&pool)

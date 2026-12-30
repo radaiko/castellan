@@ -247,6 +247,51 @@ async fn insert_areas(
     Ok(())
 }
 
+/// Clear camera settings when a device was absent or missing before this sync
+/// and is returning in the incoming registry. This runs before `insert_devices`
+/// flips `absent` back to 0, so stale selections/outdoor flags cannot survive
+/// the absent-to-present transition.
+async fn clear_camera_settings_for_returning_devices(
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    site_id: &str,
+    devices: &[connector::Device],
+) -> Result<(), sqlx::Error> {
+    if devices.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<&str> = devices.iter().map(|d| d.device_id.as_str()).collect();
+    let ids_json = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_string());
+    sqlx::query(
+        "DELETE FROM camera_selected_users \
+         WHERE site_id = ? AND EXISTS ( \
+           SELECT 1 FROM cameras c \
+           WHERE c.site_id = camera_selected_users.site_id \
+             AND c.entity_id = camera_selected_users.entity_id \
+             AND c.device_id IS NOT NULL \
+             AND c.device_id IN (SELECT value FROM json_each(?)) \
+             AND NOT EXISTS (SELECT 1 FROM devices d \
+                 WHERE d.site_id = c.site_id AND d.device_id = c.device_id \
+                   AND d.absent = 0))",
+    )
+    .bind(site_id)
+    .bind(&ids_json)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "UPDATE cameras SET outdoor = 0 \
+         WHERE site_id = ? AND device_id IS NOT NULL \
+           AND device_id IN (SELECT value FROM json_each(?)) \
+           AND NOT EXISTS (SELECT 1 FROM devices d \
+               WHERE d.site_id = cameras.site_id AND d.device_id = cameras.device_id \
+                 AND d.absent = 0)",
+    )
+    .bind(site_id)
+    .bind(&ids_json)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 async fn reset_returning_devices_to_unassigned(
     tx: &mut sqlx::Transaction<'_, Sqlite>,
     site_id: &str,
@@ -282,7 +327,7 @@ async fn insert_devices(
     // A returning absent device was reset to Unassigned before this call.
     for chunk in devices.chunks(INSERT_CHUNK) {
         let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
-            "INSERT INTO devices (site_id, device_id, name, manufacturer, model, area_id, bucket_id) ",
+            "INSERT INTO devices (site_id, device_id, name, manufacturer, model, area_id, bucket_id, carries_camera) ",
         );
         qb.push_values(chunk, |mut b, device| {
             b.push_bind(site_id)
@@ -291,12 +336,14 @@ async fn insert_devices(
                 .push_bind(&device.manufacturer)
                 .push_bind(&device.model)
                 .push_bind(&device.area_id)
-                .push_bind(crate::visibility::UNASSIGNED_BUCKET_ID);
+                .push_bind(crate::visibility::UNASSIGNED_BUCKET_ID)
+                .push_bind(device.carries_camera as i64);
         });
         qb.push(
             " ON CONFLICT(site_id, device_id) DO UPDATE SET \
              name = excluded.name, manufacturer = excluded.manufacturer, \
              model = excluded.model, area_id = excluded.area_id, \
+             carries_camera = excluded.carries_camera, \
              absent = 0, absent_at = NULL",
         );
         qb.build().execute(&mut **tx).await?;
@@ -356,6 +403,97 @@ async fn insert_entities(
     Ok(())
 }
 
+/// Keep per-camera settings fail closed across syncs: a camera that disappears
+/// from the inventory loses its row, selections and outdoor flag (so a returning
+/// camera starts with nobody selected); a camera whose device_id changes also
+/// loses selections and its outdoor flag before the new association is stored.
+async fn sync_camera_settings(
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    site_id: &str,
+    entities: &[connector::Entity],
+) -> Result<(), sqlx::Error> {
+    let camera_ids: Vec<&str> = entities
+        .iter()
+        .filter(|entity| entity.domain == "camera")
+        .map(|entity| entity.entity_id.as_str())
+        .collect();
+    let ids_json = serde_json::to_string(&camera_ids).unwrap_or_else(|_| "[]".to_string());
+
+    // Cameras no longer present: drop the row (selections cascade) and its
+    // outdoor flag. A future camera with the same entity_id starts fresh.
+    sqlx::query(
+        "DELETE FROM cameras WHERE site_id = ? \
+           AND entity_id NOT IN (SELECT value FROM json_each(?))",
+    )
+    .bind(site_id)
+    .bind(&ids_json)
+    .execute(&mut **tx)
+    .await?;
+
+    // Cameras whose device disappeared (marked absent or missing): clear
+    // selections and the outdoor flag.
+    sqlx::query(
+        "DELETE FROM camera_selected_users \
+         WHERE site_id = ? AND EXISTS ( \
+           SELECT 1 FROM cameras c \
+           WHERE c.site_id = camera_selected_users.site_id \
+             AND c.entity_id = camera_selected_users.entity_id \
+             AND c.device_id IS NOT NULL AND NOT EXISTS ( \
+                   SELECT 1 FROM devices d \
+                   WHERE d.site_id = c.site_id AND d.device_id = c.device_id \
+                     AND d.absent = 0))",
+    )
+    .bind(site_id)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "UPDATE cameras SET outdoor = 0 \
+         WHERE site_id = ? AND device_id IS NOT NULL AND NOT EXISTS ( \
+               SELECT 1 FROM devices d \
+               WHERE d.site_id = cameras.site_id \
+                 AND d.device_id = cameras.device_id AND d.absent = 0)",
+    )
+    .bind(site_id)
+    .execute(&mut **tx)
+    .await?;
+
+    // A camera that moved to another device, or whose registry identity changed
+    // (replaced under the same entity_id), starts again with nobody selected.
+    for entity in entities.iter().filter(|entity| entity.domain == "camera") {
+        sqlx::query(
+            "DELETE FROM camera_selected_users \
+             WHERE site_id = ? AND entity_id = ? AND EXISTS ( \
+               SELECT 1 FROM cameras c \
+               WHERE c.site_id = camera_selected_users.site_id \
+                 AND c.entity_id = camera_selected_users.entity_id \
+                 AND (c.device_id IS NOT ? OR c.registry_identity IS NOT ?))",
+        )
+        .bind(site_id)
+        .bind(&entity.entity_id)
+        .bind(&entity.device_id)
+        .bind(&entity.registry_identity)
+        .execute(&mut **tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO cameras (site_id, entity_id, device_id, registry_identity, outdoor) \
+             VALUES (?, ?, ?, ?, 0) \
+             ON CONFLICT(site_id, entity_id) DO UPDATE SET \
+               outdoor = CASE WHEN cameras.device_id IS excluded.device_id \
+                               AND cameras.registry_identity IS excluded.registry_identity \
+                              THEN cameras.outdoor ELSE 0 END, \
+               device_id = excluded.device_id, \
+               registry_identity = excluded.registry_identity",
+        )
+        .bind(site_id)
+        .bind(&entity.entity_id)
+        .bind(&entity.device_id)
+        .bind(&entity.registry_identity)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
 /// Atomically replace a site's inventory. Returns `false` (and writes nothing)
 /// when the site's revision changed since the sync started, so an older sync
 /// cannot overwrite newer configuration or status.
@@ -396,9 +534,11 @@ async fn replace_inventory(
     insert_floors(&mut tx, site_id, &inventory.floors).await?;
     insert_areas(&mut tx, site_id, &inventory.areas).await?;
     reset_returning_devices_to_unassigned(&mut tx, site_id, &inventory.devices).await?;
+    clear_camera_settings_for_returning_devices(&mut tx, site_id, &inventory.devices).await?;
     insert_devices(&mut tx, site_id, &inventory.devices).await?;
     mark_missing_devices_absent(&mut tx, site_id, &inventory.devices).await?;
     insert_entities(&mut tx, site_id, &inventory.entities).await?;
+    sync_camera_settings(&mut tx, site_id, &inventory.entities).await?;
 
     let unavailable = inventory
         .entities

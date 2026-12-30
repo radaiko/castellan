@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 
 use futures_util::future::join_all;
 use serde_json::{json, Map, Value};
-use sqlx::{Row, SqliteConnection};
+use sqlx::{QueryBuilder, Row, Sqlite, SqliteConnection};
 use zeroize::Zeroizing;
 
 use crate::auth;
@@ -37,6 +37,16 @@ struct EntityAccess {
     friendly_name: Option<String>,
     last_updated: Option<String>,
     has_present_device: bool,
+    /// Rule 2 permission for this camera entity (selection + active + kind);
+    /// only meaningful when `domain == "camera"`. Unselected admins still get
+    /// the entity for management but only its name, never live camera data.
+    camera_permitted: bool,
+}
+
+impl EntityAccess {
+    fn live_data_allowed(&self) -> bool {
+        self.domain != "camera" || self.camera_permitted
+    }
 }
 
 pub fn valid_entity_id(raw: &str) -> bool {
@@ -171,6 +181,10 @@ fn attribute_values(html: &str, needle: &str) -> Vec<String> {
     ids
 }
 
+fn is_sensitive_attribute_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("access_token") || key.eq_ignore_ascii_case("entity_picture")
+}
+
 fn sanitize_attr_value(value: &Value, depth: usize) -> Option<Value> {
     if depth > 3 {
         return None;
@@ -190,7 +204,7 @@ fn sanitize_attr_value(value: &Value, depth: usize) -> Option<Value> {
         Value::Object(map) => {
             let mut out = Map::new();
             for (key, item) in map.iter().take(100) {
-                if key.len() > 128 {
+                if key.len() > 128 || is_sensitive_attribute_key(key) {
                     continue;
                 }
                 if let Some(value) = sanitize_attr_value(item, depth + 1) {
@@ -228,33 +242,50 @@ fn access_from_row(
     user: &UserView,
 ) -> Result<Option<EntityAccess>, sqlx::Error> {
     let absent: Option<i64> = row.try_get("absent")?;
+    // Presence is enforced identically for admins and non-admins: an entity on
+    // an absent device is hidden from live data for everyone.
     if absent == Some(1) {
         return Ok(None);
     }
     let present_device_id: Option<String> = row.try_get("present_device_id")?;
     let has_present_device = present_device_id.is_some() && absent == Some(0);
     let role: Option<String> = row.try_get("role")?;
+    let domain: String = row.try_get("domain")?;
+    let visible_non_admin: i64 = row.try_get("visible_non_admin")?;
+    let camera_permitted: i64 = row.try_get("camera_permitted")?;
     let level = if user.is_admin {
-        AccessLevel::Control
-    } else if has_present_device {
-        match role.as_deref() {
-            Some("interacter") => AccessLevel::Control,
-            Some("viewer") => AccessLevel::View,
-            _ => AccessLevel::Hidden,
+        if domain == "camera" {
+            AccessLevel::View
+        } else {
+            AccessLevel::Control
         }
     } else {
-        AccessLevel::Hidden
+        if visible_non_admin == 0 {
+            return Ok(None);
+        }
+        if domain == "camera" {
+            // Permitted cameras are readable in live views but are never
+            // controllable; the snapshot endpoint is the only picture path.
+            AccessLevel::View
+        } else {
+            match role.as_deref() {
+                Some("interacter") => AccessLevel::Control,
+                Some("viewer") => AccessLevel::View,
+                _ => AccessLevel::Hidden,
+            }
+        }
     };
     if level == AccessLevel::Hidden {
         return Ok(None);
     }
     Ok(Some(EntityAccess {
         level,
-        domain: row.try_get("domain")?,
+        domain,
         cached_state: row.try_get("cached_state")?,
         friendly_name: row.try_get("friendly_name")?,
         last_updated: row.try_get("last_updated")?,
         has_present_device,
+        camera_permitted: camera_permitted != 0,
     }))
 }
 
@@ -264,56 +295,31 @@ async fn entity_accesses(
     site_id: Option<&str>,
     entity_id: &str,
 ) -> Result<Vec<ResolvedAccess>, AppError> {
-    let role_case = "CASE \
-        WHEN EXISTS (SELECT 1 FROM bucket_user_roles bur \
-                     WHERE bur.bucket_id = d.bucket_id AND bur.user_id = ? AND bur.role = 'interacter') \
-          OR EXISTS (SELECT 1 FROM bucket_group_roles bgr \
-                     JOIN group_members gm ON gm.group_id = bgr.group_id \
-                     WHERE bgr.bucket_id = d.bucket_id AND gm.user_id = ? AND bgr.role = 'interacter') \
-        THEN 'interacter' \
-        WHEN EXISTS (SELECT 1 FROM bucket_user_roles bur \
-                     WHERE bur.bucket_id = d.bucket_id AND bur.user_id = ?) \
-          OR EXISTS (SELECT 1 FROM bucket_group_roles bgr \
-                     JOIN group_members gm ON gm.group_id = bgr.group_id \
-                     WHERE bgr.bucket_id = d.bucket_id AND gm.user_id = ?) \
-        THEN 'viewer' \
-        ELSE NULL END AS role";
-    let rows = if let Some(site_id) = site_id {
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT e.site_id AS site_id, e.entity_id AS entity_id, e.domain AS domain, \
-                    e.friendly_name AS friendly_name, e.state AS cached_state, \
-                    e.last_updated AS last_updated, d.device_id AS present_device_id, \
-                    d.absent AS absent, {role_case} \
-             FROM entities e \
-             LEFT JOIN devices d ON d.site_id = e.site_id AND d.device_id = e.device_id \
-             WHERE e.site_id = ? AND e.entity_id = ?"
-        )))
-        .bind(&user.id)
-        .bind(&user.id)
-        .bind(&user.id)
-        .bind(&user.id)
-        .bind(site_id)
-        .bind(entity_id)
-        .fetch_all(&mut *conn)
-        .await?
-    } else {
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT e.site_id AS site_id, e.entity_id AS entity_id, e.domain AS domain, \
-                    e.friendly_name AS friendly_name, e.state AS cached_state, \
-                    e.last_updated AS last_updated, d.device_id AS present_device_id, \
-                    d.absent AS absent, {role_case} \
-             FROM entities e \
-             LEFT JOIN devices d ON d.site_id = e.site_id AND d.device_id = e.device_id \
-             WHERE e.entity_id = ? ORDER BY e.site_id"
-        )))
-        .bind(&user.id)
-        .bind(&user.id)
-        .bind(&user.id)
-        .bind(&user.id)
-        .bind(entity_id)
-        .fetch_all(&mut *conn)
-        .await?
-    };
+    let mut qb = QueryBuilder::<Sqlite>::new(
+        "SELECT e.site_id AS site_id, e.entity_id AS entity_id, e.domain AS domain, \
+         e.friendly_name AS friendly_name, e.state AS cached_state, \
+         e.last_updated AS last_updated, dev.device_id AS present_device_id, \
+         dev.absent AS absent, ",
+    );
+    crate::visibility::push_device_role_case(&mut qb, "dev", &user.id);
+    qb.push(" AS role, (");
+    crate::visibility::push_entity_visible_non_admin(&mut qb, &user.id);
+    qb.push(") AS visible_non_admin, (");
+    crate::visibility::push_camera_entity_access(&mut qb, &user.id);
+    qb.push(
+        ") AS camera_permitted \
+         FROM entities e \
+         LEFT JOIN devices dev ON dev.site_id = e.site_id AND dev.device_id = e.device_id \
+         WHERE ",
+    );
+    if let Some(site_id) = site_id {
+        qb.push("e.site_id = ").push_bind(site_id).push(" AND ");
+    }
+    qb.push("e.entity_id = ").push_bind(entity_id);
+    if site_id.is_none() {
+        qb.push(" ORDER BY e.site_id");
+    }
+    let rows = qb.build().fetch_all(&mut *conn).await?;
     let mut found = Vec::new();
     for row in rows {
         if let Some(access) = access_from_row(&row, user)? {
@@ -398,7 +404,10 @@ pub(crate) async fn visible_binding(
 ) -> Result<Option<(String, String)>, AppError> {
     let mut conn = state.pool.acquire().await?;
     let resolved = resolve_binding(&mut conn, user, binding, scope).await?;
-    Ok(resolved.and_then(|(site_id, _)| {
+    Ok(resolved.and_then(|(site_id, access)| {
+        if access.domain == "camera" && !access.camera_permitted {
+            return None;
+        }
         parse_binding(binding).map(|(_, entity)| (site_id, entity.to_string()))
     }))
 }
@@ -429,9 +438,31 @@ pub(crate) async fn load_connection(
 }
 
 fn entry_json(access: &EntityAccess, live: Option<&Value>) -> Value {
+    // An unselected admin (or anyone not permitted for a camera) may see the
+    // camera name for management in the live config but no state, attributes,
+    // timestamps or live fetch result.
+    if access.domain == "camera" && !access.camera_permitted {
+        return json!({
+            "state": Value::Null,
+            "attributes": Value::Object(Map::new()),
+            "friendly_name": access.friendly_name,
+            "last_updated": Value::Null,
+            "can_control": false,
+            "live": false,
+        });
+    }
     let (state, attributes, live_ok) = match live {
         Some(raw) => {
             let (state, attrs) = sanitized_state(raw);
+            // Camera attributes are an explicit empty allowlist for now: only
+            // the camera name (top-level friendly_name) and non-secret state
+            // are exposed. This avoids HA camera `access_token`/`entity_picture`
+            // values that would grant direct picture access.
+            let attrs = if access.domain == "camera" {
+                Value::Object(Map::new())
+            } else {
+                attrs
+            };
             (state, attrs, true)
         }
         None => (
@@ -449,30 +480,34 @@ fn entry_json(access: &EntityAccess, live: Option<&Value>) -> Value {
         "attributes": attributes,
         "friendly_name": access.friendly_name,
         "last_updated": access.last_updated,
-        "can_control": access.level == AccessLevel::Control && access.has_present_device,
+        "can_control": access.domain != "camera"
+            && access.level == AccessLevel::Control
+            && access.has_present_device,
         "live": live_ok,
     })
 }
 
 /// Build the embedded live config for one dashboard HTML response. Only
-/// entities visible to `user` are fetched/included. The input is sanitized
-/// first so bindings are discovered only from markup the browser will render,
-/// never from stripped comments, scripts or dangerous elements.
-pub async fn live_config(
+/// entities visible to the caller are fetched/included, and visibility is
+/// revalidated against the live session/account after all outbound fetches.
+/// The input is sanitized first so bindings are discovered only from markup
+/// the browser will render, never from stripped comments, scripts or dangerous
+/// elements.
+pub async fn live_config<A: ActionPrincipal + ?Sized>(
     state: &AppState,
     site_id: &str,
-    user: &UserView,
+    actor: &A,
     html: &str,
 ) -> Result<Value, AppError> {
     let sanitized = crate::routes::dashboards::sanitize_dashboard_html(html);
-    live_config_sanitized(state, site_id, user, &sanitized).await
+    live_config_sanitized(state, site_id, actor, &sanitized).await
 }
 
 /// Same as [`live_config`], for callers that already sanitized the fragment.
-pub(crate) async fn live_config_sanitized(
+pub(crate) async fn live_config_sanitized<A: ActionPrincipal + ?Sized>(
     state: &AppState,
     site_id: &str,
-    user: &UserView,
+    actor: &A,
     html: &str,
 ) -> Result<Value, AppError> {
     let ids = extract_live_ids(html);
@@ -483,28 +518,31 @@ pub(crate) async fn live_config_sanitized(
     // already in flight, before touching the database or Home Assistant. The
     // permit is released on return or if the request future is cancelled.
     let _admission = state.try_live_request_slot()?;
+    let initial_user = actor.user();
     let mut conn = state.pool.acquire().await?;
     let mut allowed = Vec::new();
     for id in ids {
-        if let Some(access) = entity_access(&mut conn, user, site_id, &id).await? {
+        if let Some(access) = entity_access(&mut conn, initial_user, site_id, &id).await? {
             allowed.push((id, access));
         }
     }
     drop(conn);
     let connection = load_connection(state, site_id).await?;
-    let mut entities = Map::new();
-    if let Some((url, token)) = connection {
-        // Fetch only entities that passed the per-user visibility query above.
-        // Each fetch waits for a global slot so concurrent dashboards (each up
-        // to MAX_LIVE_BINDINGS entities) cannot amplify into unbounded outbound
-        // Home Assistant requests. Cancelling the request drops any held
-        // permits and its pending slot acquisitions.
-        let fetches = allowed.iter().map(|(id, _)| {
+    let results: Vec<Option<Value>> = if let Some((url, token)) = connection {
+        // Fetch only entities that passed the per-user visibility query above
+        // and are allowed live data (unselected admins get camera names only,
+        // with no HA fetch). Each fetch waits for a global slot so concurrent
+        // dashboards cannot amplify into unbounded outbound HA requests.
+        let fetches = allowed.iter().map(|(id, access)| {
             let state = state.clone();
             let url = url.clone();
             let token = token.clone();
             let id = id.clone();
+            let fetch_allowed = access.live_data_allowed();
             async move {
+                if !fetch_allowed {
+                    return None;
+                }
                 let permit = state.acquire_live_fetch_slot().await;
                 let value = connector::fetch_state(&state.http, &url, token.as_str(), &id)
                     .await
@@ -513,13 +551,19 @@ pub(crate) async fn live_config_sanitized(
                 value
             }
         });
-        let results = join_all(fetches).await;
-        for ((id, access), value) in allowed.iter().zip(results) {
-            entities.insert(id.clone(), entry_json(access, value.as_ref()));
-        }
+        join_all(fetches).await
     } else {
-        for (id, access) in &allowed {
-            entities.insert(id.clone(), entry_json(access, None));
+        vec![None; allowed.len()]
+    };
+    // All outbound reads are complete. Revalidate the exact session/account
+    // (or reload a non-session principal) and filter the whole response
+    // against current permissions, selection, kind and roles.
+    let fresh_user = revalidate_principal(state, actor).await?;
+    let mut check_conn = state.pool.acquire().await?;
+    let mut entities = Map::new();
+    for ((id, _), value) in allowed.iter().zip(results) {
+        if let Some(fresh) = entity_access(&mut check_conn, &fresh_user, site_id, id).await? {
+            entities.insert(id.clone(), entry_json(&fresh, value.as_ref()));
         }
     }
     Ok(json!({ "entities": entities }))
@@ -531,21 +575,21 @@ pub(crate) async fn live_config_sanitized(
 /// `site_id:domain.object` (explicit site). Each bound entity is fetched
 /// through its own site's Home Assistant connection and remains
 /// permission-filtered per viewer.
-pub async fn live_config_global(
+pub async fn live_config_global<A: ActionPrincipal + ?Sized>(
     state: &AppState,
-    user: &UserView,
+    actor: &A,
     html: &str,
     scope: &DashboardScope,
 ) -> Result<Value, AppError> {
     let sanitized = crate::routes::dashboards::sanitize_dashboard_html(html);
-    live_config_global_sanitized(state, user, &sanitized, scope).await
+    live_config_global_sanitized(state, actor, &sanitized, scope).await
 }
 
 /// Same as [`live_config_global`], for callers that already sanitized the
 /// fragment.
-pub(crate) async fn live_config_global_sanitized(
+pub(crate) async fn live_config_global_sanitized<A: ActionPrincipal + ?Sized>(
     state: &AppState,
-    user: &UserView,
+    actor: &A,
     html: &str,
     scope: &DashboardScope,
 ) -> Result<Value, AppError> {
@@ -555,10 +599,13 @@ pub(crate) async fn live_config_global_sanitized(
         return Ok(json!({ "entities": {} }));
     }
     let _admission = state.try_live_request_slot()?;
+    let initial_user = actor.user();
     let mut conn = state.pool.acquire().await?;
     let mut allowed = Vec::new();
     for binding in bindings {
-        if let Some((site_id, access)) = resolve_binding(&mut conn, user, &binding, scope).await? {
+        if let Some((site_id, access)) =
+            resolve_binding(&mut conn, initial_user, &binding, scope).await?
+        {
             let entity_id = parse_binding(&binding)
                 .map(|(_, entity)| entity.to_string())
                 .unwrap_or_default();
@@ -574,14 +621,18 @@ pub(crate) async fn live_config_global_sanitized(
             connections.insert(site_id.clone(), connection);
         }
     }
-    let fetches = allowed.iter().map(|(_, site_id, entity_id, _)| {
+    let fetches = allowed.iter().map(|(_, site_id, entity_id, access)| {
         let state = state.clone();
         let entity_id = entity_id.clone();
+        let fetch_allowed = access.live_data_allowed();
         let connection = connections
             .get(site_id)
             .and_then(|entry| entry.as_ref())
             .map(|(url, token)| (url.clone(), token.clone()));
         async move {
+            if !fetch_allowed {
+                return None;
+            }
             let (url, token) = connection?;
             let permit = state.acquire_live_fetch_slot().await;
             let value = connector::fetch_state(&state.http, &url, token.as_str(), &entity_id)
@@ -592,11 +643,28 @@ pub(crate) async fn live_config_global_sanitized(
         }
     });
     let results = join_all(fetches).await;
+    // Complete all outbound list reads too before revalidating permissions.
+    let list_prefetch =
+        crate::lists::prefetch_dashboard_lists(state, initial_user, &lists, scope).await?;
+
+    // All outbound reads are complete. Revalidate the exact session/account
+    // and filter both bindings and lists against current permissions.
+    let fresh_user = revalidate_principal(state, actor).await?;
+    let mut check_conn = state.pool.acquire().await?;
     let mut entities = Map::new();
-    for ((binding, _, _, access), value) in allowed.iter().zip(results) {
-        entities.insert(binding.clone(), entry_json(access, value.as_ref()));
+    for ((binding, site_id, _, _), value) in allowed.iter().zip(results) {
+        if let Some((fresh_site, fresh_access)) =
+            resolve_binding(&mut check_conn, &fresh_user, binding, scope).await?
+        {
+            if fresh_site == *site_id {
+                entities.insert(binding.clone(), entry_json(&fresh_access, value.as_ref()));
+            }
+        }
     }
-    let lists = crate::lists::dashboard_lists(state, user, &lists, scope).await?;
+    drop(check_conn);
+    let lists =
+        crate::lists::finalize_dashboard_lists(state, &list_prefetch, &fresh_user, &lists, scope)
+            .await?;
     Ok(json!({ "entities": entities, "lists": lists }))
 }
 
@@ -670,6 +738,57 @@ impl ActionPrincipal for auth::CurrentUser {
 
     fn session_binding(&self) -> Option<(&str, i64)> {
         Some((&self.token_hash, self.security_version))
+    }
+}
+
+/// Revalidate an in-flight read's principal after all outbound Home Assistant
+/// reads complete. A session-bound caller must still have that exact session,
+/// active account and unchanged security version; a non-session principal is
+/// reloaded from the database and must still be active.
+pub(crate) async fn revalidate_principal<A: ActionPrincipal + ?Sized>(
+    state: &AppState,
+    actor: &A,
+) -> Result<UserView, AppError> {
+    let actor_user = actor.user();
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    let outcome: Result<UserView, AppError> = if let Some((token_hash, expected_version)) =
+        actor.session_binding()
+    {
+        auth::revalidate_session_in_tx(&mut tx, token_hash, &actor_user.id, expected_version, false)
+            .await
+    } else {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {} FROM users WHERE id = ?",
+            crate::models::USER_COLUMNS
+        )))
+        .bind(&actor_user.id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        match row {
+            Some(row) => {
+                let user = UserView::from_row(&row)?;
+                if user.is_active {
+                    Ok(user)
+                } else {
+                    Err(AppError::Unauthorized(
+                        "authentication required".to_string(),
+                    ))
+                }
+            }
+            None => Err(AppError::Unauthorized(
+                "authentication required".to_string(),
+            )),
+        }
+    };
+    match outcome {
+        Ok(user) => {
+            tx.rollback().await?;
+            Ok(user)
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            Err(err)
+        }
     }
 }
 
@@ -1065,6 +1184,14 @@ pub async fn perform_value_action<A: ActionPrincipal + ?Sized>(
                 "action was sent but state read-back from Home Assistant failed".to_string(),
             )
         })?;
+    // The call and the read-back took time: the caller may have lost access
+    // meanwhile, so authorize again before returning anything about the device.
+    let access = authorize_action(state, actor, site_id, entity_id).await?;
+    if access.level != AccessLevel::Control || !access.has_present_device {
+        return Err(AppError::Forbidden(
+            "action was sent, but access to this device has since been removed".to_string(),
+        ));
+    }
     let (observed_state, attributes) = sanitized_state(&read_back);
     Ok(json!({
         "entity_id": entity_id,

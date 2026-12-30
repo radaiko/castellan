@@ -193,7 +193,7 @@ async fn fixture() -> (Fixture, StoredSession) {
     .await
     .unwrap();
     sqlx::query(
-        "INSERT INTO devices (site_id, device_id, name, bucket_id) VALUES (?, 'dev1', 'Hall Lamp', ?)",
+        "INSERT INTO devices (site_id, device_id, name, bucket_id, carries_camera) VALUES (?, 'dev1', 'Hall Lamp', ?, 0)",
     )
     .bind(SITE_ID)
     .bind(BUCKET_ID)
@@ -232,7 +232,7 @@ async fn stored_session(pool: &SqlitePool, token: &str) -> StoredSession {
             .await
             .unwrap();
     let row = sqlx::query(
-        "SELECT id, username, display_name, is_admin, is_active, created_at, updated_at, last_login_at \
+        "SELECT id, username, display_name, is_admin, is_active, kind, created_at, updated_at, last_login_at \
          FROM users WHERE id = ?",
     )
     .bind(USER_ID)

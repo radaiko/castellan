@@ -3,7 +3,7 @@
 //! place that calls HA services; sync never sends writes.
 //! Source-available, All Rights Reserved (see LICENSE).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -17,6 +17,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// Upper bound for any single HA response or WebSocket message.
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Upper bound for a single camera still relayed to a browser.
+const MAX_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct Floor {
@@ -39,6 +41,9 @@ pub struct Device {
     pub manufacturer: Option<String>,
     pub model: Option<String>,
     pub area_id: Option<String>,
+    /// True when the HA entity registry has any camera entity on this device,
+    /// even if that camera is temporarily missing from `/api/states`.
+    pub carries_camera: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -53,6 +58,10 @@ pub struct Entity {
     pub floor_id: Option<String>,
     pub floor_name: Option<String>,
     pub last_updated: Option<String>,
+    /// Who the entity registry says this is (registry id, platform and unique
+    /// id). `None` for entities that are not registered. A change means another
+    /// thing now answers to the same entity_id.
+    pub registry_identity: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -332,6 +341,34 @@ pub async fn fetch_inventory(
             }
         };
 
+    // Camera-device protection comes from the entity registry, not only from
+    // cached states: a camera registered on a device but temporarily absent
+    // from /api/states must still mark that device as carrying a camera.
+    let mut camera_device_ids: HashSet<String> = HashSet::new();
+    for entry in &entities_raw {
+        let Some(entity_id) = str_field(entry, "entity_id") else {
+            continue;
+        };
+        let is_camera = entity_id
+            .split_once('.')
+            .is_some_and(|(domain, _)| domain == "camera");
+        if !is_camera {
+            continue;
+        }
+        let device_id = match entry.get("device_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(value)) if !value.is_empty() && value.chars().count() <= 128 => {
+                Some(value.clone())
+            }
+            Some(_) => {
+                return Err("Home Assistant returned an invalid device identifier".to_string());
+            }
+        };
+        if let Some(device_id) = device_id {
+            camera_device_ids.insert(device_id);
+        }
+    }
+
     let mut floors = Vec::with_capacity(floors_raw.len());
     for f in &floors_raw {
         let Some(floor_id) = checked_id(str_field(f, "floor_id"), "floor", 128)? else {
@@ -389,12 +426,14 @@ pub async fn fetch_inventory(
             .map(|n| truncate_chars(&n, 255));
         let manufacturer = str_field(device, "manufacturer").map(|m| truncate_chars(&m, 128));
         let model = str_field(device, "model").map(|m| truncate_chars(&m, 128));
+        let carries_camera = camera_device_ids.contains(&id);
         devices.push(Device {
             device_id: id,
             name,
             manufacturer,
             model,
             area_id,
+            carries_camera,
         });
     }
     let mut entity_reg: HashMap<String, &Value> = HashMap::new();
@@ -448,7 +487,15 @@ pub async fn fetch_inventory(
             .map(|(d, _)| d.to_string())
             .unwrap_or_else(|| "unknown".to_string());
 
+        let registry_identity = entry.and_then(|e| {
+            let parts = ["id", "platform", "unique_id"].map(|key| str_field(e, key));
+            parts
+                .iter()
+                .any(Option::is_some)
+                .then(|| truncate_chars(&json!(parts).to_string(), 600))
+        });
         entities.push(Entity {
+            registry_identity,
             entity_id,
             domain: truncate_chars(&domain, 64),
             friendly_name: Some(truncate_chars(&friendly_name, 255)),
@@ -519,6 +566,73 @@ pub async fn fetch_state(
     let body = read_capped(response, 256 * 1024).await?;
     serde_json::from_slice(&body)
         .map_err(|_| "invalid JSON from Home Assistant for entity state".to_string())
+}
+
+/// A camera still fetched from Home Assistant. Only JPEG and PNG are accepted;
+/// the bytes are returned to the caller and never stored or logged.
+pub struct CameraSnapshot {
+    pub content_type: &'static str,
+    pub bytes: Vec<u8>,
+}
+
+/// Fetch one camera still with the shared hardened client settings: GET only,
+/// redirects disabled, bounded timeout and an 8 MiB body cap. Errors contain no
+/// URL or token.
+pub async fn fetch_camera_snapshot(
+    client: &Client,
+    base_url: &str,
+    token: &str,
+    entity_id: &str,
+) -> Result<CameraSnapshot, String> {
+    if entity_id.is_empty()
+        || entity_id.len() > 255
+        || !entity_id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '.')
+    {
+        return Err("invalid camera entity".to_string());
+    }
+    let base = normalize_base_url(base_url)?;
+    let url = base
+        .join(&format!("api/camera_proxy/{entity_id}"))
+        .map_err(|_| "invalid site URL".to_string())?;
+    let response = client
+        .get(url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|err| {
+            format!(
+                "Home Assistant camera snapshot request failed: {}",
+                safe_reqwest_error(&err)
+            )
+        })?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!(
+            "Home Assistant returned HTTP {} for camera snapshot",
+            status.as_u16()
+        ));
+    }
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .map(|value| value.trim().to_ascii_lowercase());
+    let content_type = match content_type.as_deref() {
+        Some("image/jpeg") => "image/jpeg",
+        Some("image/png") => "image/png",
+        _ => return Err("Home Assistant returned an unsupported camera image type".to_string()),
+    };
+    let bytes = read_capped(response, MAX_SNAPSHOT_BYTES).await?;
+    if bytes.is_empty() {
+        return Err("Home Assistant returned an empty camera image".to_string());
+    }
+    Ok(CameraSnapshot {
+        content_type,
+        bytes,
+    })
 }
 
 /// Read one entity's state changes (GET only). The body is capped; a very

@@ -18,6 +18,16 @@ pub struct ListParams {
     pub offset: Option<i64>,
 }
 
+fn validate_kind(raw: Option<&str>) -> Result<String, AppError> {
+    let kind = raw.unwrap_or("adult").trim().to_ascii_lowercase();
+    match kind.as_str() {
+        "adult" | "child" | "guest" => Ok(kind),
+        _ => Err(AppError::Unprocessable(
+            "kind must be adult, child or guest".to_string(),
+        )),
+    }
+}
+
 fn page_bounds(limit: Option<i64>, offset: Option<i64>) -> (i64, i64) {
     let limit = limit.unwrap_or(100).clamp(1, 500);
     let offset = offset.unwrap_or(0).max(0);
@@ -128,6 +138,8 @@ pub struct CreateUserRequest {
     pub display_name: Option<String>,
     #[serde(default)]
     pub is_admin: bool,
+    #[serde(default)]
+    pub kind: Option<String>,
 }
 
 pub async fn create_user(
@@ -141,6 +153,7 @@ pub async fn create_user(
         Some(name) => Some(auth::validate_display_name(name)?),
         None => None,
     };
+    let kind = validate_kind(req.kind.as_deref())?;
     let _slot = state.try_hash_slot()?;
     let hash = auth::hash_password(req.password).await?;
     let id = uuid::Uuid::new_v4().to_string();
@@ -149,14 +162,15 @@ pub async fn create_user(
     let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
     auth::authorize_admin_in_tx(&mut tx, &admin.0).await?;
     let result = sqlx::query(
-        "INSERT INTO users (id, username, display_name, password_hash, is_admin, is_active, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
+        "INSERT INTO users (id, username, display_name, password_hash, is_admin, is_active, kind, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&username)
     .bind(&display_name)
     .bind(&hash)
     .bind(req.is_admin as i64)
+    .bind(&kind)
     .bind(&now)
     .bind(&now)
     .execute(&mut *tx)
@@ -183,6 +197,7 @@ pub struct UpdateUserRequest {
     pub display_name: Option<String>,
     pub is_admin: Option<bool>,
     pub is_active: Option<bool>,
+    pub kind: Option<String>,
 }
 
 pub async fn update_user(
@@ -213,6 +228,10 @@ pub async fn update_user(
     };
     let is_admin = req.is_admin.unwrap_or(existing.is_admin);
     let is_active = req.is_active.unwrap_or(existing.is_active);
+    let kind = match &req.kind {
+        Some(raw) => validate_kind(Some(raw))?,
+        None => existing.kind.clone(),
+    };
 
     if !is_active && id == admin.0.user.id {
         return Err(AppError::Conflict(
@@ -236,14 +255,16 @@ pub async fn update_user(
     }
 
     let now = auth::now_iso();
-    let transition = existing.is_admin != is_admin || existing.is_active != is_active;
+    let transition =
+        existing.is_admin != is_admin || existing.is_active != is_active || existing.kind != kind;
     sqlx::query(
-        "UPDATE users SET display_name = ?, is_admin = ?, is_active = ?, updated_at = ?, \
+        "UPDATE users SET display_name = ?, is_admin = ?, is_active = ?, kind = ?, updated_at = ?, \
          security_version = security_version + ? WHERE id = ?",
     )
     .bind(&display_name)
     .bind(is_admin as i64)
     .bind(is_active as i64)
+    .bind(&kind)
     .bind(&now)
     .bind(transition as i64)
     .bind(&id)
@@ -251,11 +272,12 @@ pub async fn update_user(
     .await?;
 
     if transition {
-        // Any role or activation transition bumps the security version and
-        // invalidates prior API tokens, including deactivation (so tokens
+        // Any role, kind or activation transition bumps the security version
+        // and invalidates prior API tokens, including deactivation (so tokens
         // cannot be used while inactive and cannot silently revive if the
         // account is later reactivated), reactivation itself (fails closed
-        // against legacy tokens) and admin promotion/demotion.
+        // against legacy tokens), admin promotion/demotion and adult/child/
+        // guest changes.
         auth::revoke_user_api_tokens_conn(&mut tx, &id).await?;
     }
     if !is_active {

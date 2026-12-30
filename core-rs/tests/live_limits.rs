@@ -181,7 +181,7 @@ impl Fixture {
 
 async fn load_user(pool: &SqlitePool, id: &str) -> UserView {
     let row = sqlx::query(
-        "SELECT id, username, display_name, is_admin, is_active, created_at, updated_at, last_login_at \
+        "SELECT id, username, display_name, is_admin, is_active, kind, created_at, updated_at, last_login_at \
          FROM users WHERE id = ?",
     )
     .bind(id)
@@ -273,7 +273,7 @@ async fn fixture(extras: &[String]) -> Fixture {
     .await
     .expect("insert site");
     sqlx::query(
-        "INSERT INTO devices (site_id, device_id, name, bucket_id) VALUES (?, 'dev1', 'Limit lamp', ?)",
+        "INSERT INTO devices (site_id, device_id, name, bucket_id, carries_camera) VALUES (?, 'dev1', 'Limit lamp', ?, 0)",
     )
     .bind(SITE_ID)
     .bind(BUCKET_ID)

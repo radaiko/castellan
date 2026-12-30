@@ -370,8 +370,8 @@ async fn privileged_mutations_reject_admin_demoted_while_paused_after_extractor(
         .await
         .unwrap();
     sqlx::query(
-        "INSERT INTO devices (site_id, device_id, name, bucket_id) \
-         VALUES (?, 'dev1', 'Baseline Device', '00000000-0000-0000-0000-000000000001')",
+        "INSERT INTO devices (site_id, device_id, name, bucket_id, carries_camera) \
+         VALUES (?, 'dev1', 'Baseline Device', '00000000-0000-0000-0000-000000000001', 0)",
     )
     .bind(site_id)
     .execute(&h.pool)

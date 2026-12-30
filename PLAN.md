@@ -56,11 +56,12 @@ another feature, this wins. The main problem today is UI/UX.
 | R7 | **Plain UI** | No URLs, token variable names or raw timestamps on everyday screens. A family member needs no instructions to switch a light. | Not met |
 | R8 | **Blinds** (owner decision) | A permitted user can open, close, stop and position window coverings. Proposed: garage doors, gates and doors stay without control. | Missing |
 | R9 | **Phone and wall tablet** (owner decision) | R1 works on a phone and on a permanently mounted tablet, which stays signed in and shows only what its place allows. | Phone layout only partly; no tablet mode |
-| R10 | **Cameras** | The administrator selects which accounts see camera pictures, shown as regularly refreshed stills (owner decision; proposed: selected per camera). For any other account except the administrator managing the list, no page, shared dashboard, API or tool returns a picture, stream or name. Tests show this for a child and a guest, including after a sync, rediscovery, account selection and revocation. | No picture or stream; camera names and states already appear in entity listings for permitted users |
+| R10 | **Cameras** | The administrator selects which accounts see camera pictures, shown as regularly refreshed stills (owner decision; proposed: selected per camera). For any other account except the administrator managing the list, no page, shared dashboard, API or tool returns a picture, stream or name. Tests show this for a child and a guest, including after a sync, rediscovery, account selection and revocation. | Server side built (selection, still pictures, hidden names); no UI, and fixed dashboard text is not filtered |
 | R11 | **Energy overview** (owner decision) | Solar, power usage and similar values are on the home screen for every account. Proposed: the administrator chooses which values these are; every signed-in account, including the wall tablet, sees them without a bucket role, including grid and battery, view only. | Sensor values readable through API, MCP and hand-written dashboards; no overview |
 | R12 | **Own section names** (owner decision) | The home screen groups devices under names the administrator chooses during setup, such as family names. No fixed names like "our flat". | Bucket names exist; no home screen |
 | R13 | **Apartments** (owner decision) | The building's apartments can be shown one at a time or all together, limited to what the account may see. | No home screen |
 | R14 | **Gas and water** (owner decision) | Gas and water values can be put on a dashboard with the dashboard generator. | Only by writing dashboard HTML |
+| R15 | **Flow diagrams** (owner decision) | Live diagrams show where energy and heat are flowing. Proposed: the administrator defines the boxes and connections and attaches a sensor to each, so the same tool covers water and gas. Missing data is shown as unknown, never estimated: heat per apartment is not measured, the hot water source (gas boiler or heating rod) is known, and only some thermostats report (owner information). The heat diagram itself shows all data of every thermostat that reports (owner decision), limited to what the account may see. | Missing |
 
 Every permission rule is enforced by the server, fails closed and has a test
 that shows the denied case. The audit log (R5) is append-only and also records
@@ -105,7 +106,10 @@ Proposed rules so a camera is never shown by accident:
 
 - Selection is per camera.
 - Each camera is indoor unless the administrator marks it outdoor. An account
-  marked as child or guest can never see an indoor camera, even if selected.
+  marked as child or guest can never see an indoor camera, even if selected
+  (owner decision).
+- Everything else on a camera's device (names, sensors, switches) is hidden from
+  accounts that are not selected for one of its cameras.
 
 - Bucket roles and groups never give access to a camera.
 - A new camera has no accounts selected. A camera that returns or is found
@@ -131,7 +135,7 @@ promised.
    R7), agreed with the owner before it is built.
 2. One server-side permission check used by every read and action. Split the web
    UI into modules as the new screens are built.
-3. R10, then R1, R6, R8, R9, R11, R12 and R13. R14 comes with R2.
+3. R10, then R1, R6, R8, R9, R11, R12 and R13. R14 and R15 come with R2. The energy and heat diagrams are rough drafts (owner decision): rework them from the real installation before building, including the much richer data of the Victron system for power.
 4. R3 and R4.
 5. R5 and R2.
 6. Deploy for daily use by one family, then the others.
@@ -152,5 +156,5 @@ that makes the result simpler.
 
 1. What may a guest do, and for how long?
 2. Is access from outside the home needed?
-3. What is the dashboard generator? Proposed: the administrator picks values and
-   devices and arranges them, without writing HTML.
+3. How far should the dashboard generator go beyond flow diagrams and
+   hand-written HTML?
