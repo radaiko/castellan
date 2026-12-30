@@ -2095,6 +2095,9 @@
       clearAllFormErrors();
       clearNotification();
       updatePrimaryNav();
+      if (cameraUi() && typeof cameraUi().onPageChange === "function") {
+        cameraUi().onPageChange("dashboards");
+      }
     }
     if (isMobileLayout() && state.drawerOpen) {
       closeDrawer(false);

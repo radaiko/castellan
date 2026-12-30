@@ -16,6 +16,9 @@
   let sessionGen = 0;
   let recheckSeq = 0;
   let snapshotBackoff = {};
+  // Camera writes still on their way to the server, per camera. It outlives the
+  // cards (and resets), so a late write can never land behind a newer one.
+  const pendingWrites = {};
 
   const permitted = {
     cameras: [],
@@ -713,10 +716,22 @@
     }
   }
 
+  // After a write whose card has since been replaced, show what the server
+  // holds now.
+  function reloadVisibleSettings() {
+    const ui = getCameraUiState();
+    if (ui && ui.loggedIn && ui.isAdmin && ui.activePage === "settings" &&
+        ui.settingsTab === "cameras" && !document.hidden) {
+      loadSettings();
+    }
+  }
+
   function sendSave(card) {
-    if (!card || card.removed || !hooks) {
+    if (!card || card.removed || !hooks || pendingWrites[card.key]) {
       return;
     }
+    pendingWrites[card.key] = true;
+    card.saveButton.disabled = true;
     card.latestSaveSeq += 1;
     const seq = card.latestSaveSeq;
     const body = buildRequestBody(card);
@@ -740,12 +755,15 @@
       }
     }).then(function () {
       card.inFlight -= 1;
-      if (card.removed || card.generation !== settings.generation) {
-        return;
-      }
+      delete pendingWrites[card.key];
       if (outcome.status === 401 || outcome.status === 403) {
         return;
       }
+      if (card.removed || card.generation !== settings.generation) {
+        reloadVisibleSettings();
+        return;
+      }
+      card.saveButton.disabled = false;
       if (card.inFlight > 0) {
         return;
       }
@@ -1042,6 +1060,11 @@
     card.summaryEl = summary;
     card.statusEl = statusEl;
     card.errorEl = errorEl;
+    card.saveButton = saveButton;
+    if (pendingWrites[card.key]) {
+      saveButton.disabled = true;
+      statusEl.textContent = "An earlier save is still in progress\u2026";
+    }
     settings.cards[card.key] = card;
     parent.appendChild(li);
     syncCardControls(card);

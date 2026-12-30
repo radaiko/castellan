@@ -1013,3 +1013,80 @@ def test_403_camera_errors_clear_content_and_revalidate_session(camera_stack: St
         browser.close()
 
     assert not page_errors, f"unexpected page errors: {page_errors}"
+
+
+def test_delayed_save_cannot_land_behind_a_newer_one(camera_stack: Stack):
+    stack = camera_stack
+    adult_id = create_user(stack, ADULT_USER, ADULT_PASSWORD, ADULT_NAME, "adult")
+
+    def selected_on_server():
+        client = stack.admin_client()
+        try:
+            return client.get("/api/v1/cameras").json()["cameras"][0]["selected_user_ids"]
+        finally:
+            client.close()
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True, args=["--no-sandbox"])
+        page = browser.new_page()
+        login_app(page, stack.base_url, ADMIN_USER, ADMIN_PASSWORD)
+        page.locator('.side-nav-item[data-page="settings"]').click()
+        page.locator("#tab-cameras").click()
+        card = page.locator("#cameras-settings-list .camera-settings-card", has_text=CAMERA_NAME)
+        card.wait_for(timeout=10000)
+        chip = card.locator(".chip-toggle", has_text=ADULT_NAME)
+        save = card.locator("button.camera-save-btn")
+
+        held = []
+        page.route("**/api/v1/sites/*/cameras/*", lambda route: held.append(route))
+        chip.click()
+        save.click()
+        expect(save).to_be_disabled()
+
+        # A recreated card must not allow a second write to overtake the first.
+        page.locator("#tab-users").click()
+        page.locator("#tab-cameras").click()
+        expect(card.locator(".camera-save-status")).to_contain_text("earlier save", timeout=10000)
+        expect(save).to_be_disabled()
+
+        held[0].continue_()
+        expect(chip).to_have_attribute("aria-pressed", "true", timeout=10000)
+        expect(save).to_be_enabled()
+        assert selected_on_server() == [adult_id]
+
+        page.unroute("**/api/v1/sites/*/cameras/*")
+        chip.click()
+        save.click()
+        expect(card.locator(".camera-save-status")).to_contain_text("Nobody can see it yet", timeout=10000)
+        assert selected_on_server() == []
+        browser.close()
+
+
+def test_opening_a_dashboard_stops_camera_pictures(camera_stack: Stack):
+    stack = camera_stack
+    client = stack.admin_client()
+    try:
+        admin_id = client.get("/api/v1/auth/me").json()["id"]
+        resp = client.put(
+            f"/api/v1/sites/{SITE_ID}/cameras/{ENTITY_ID}",
+            json={"outdoor": False, "selected_user_ids": [admin_id]},
+        )
+        assert resp.status_code == 200, resp.text
+        resp = client.post("/api/v1/dashboards", json={"name": "Plain", "html": "<p>hi</p>"})
+        assert resp.status_code == 201, resp.text
+    finally:
+        client.close()
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True, args=["--no-sandbox"])
+        page = browser.new_page()
+        login_app(page, stack.base_url, ADMIN_USER, ADMIN_PASSWORD)
+        page.locator("#nav-cameras").click()
+        page.locator("#cameras-grid img.camera-still:visible").wait_for(timeout=10000)
+        page.locator(".dashboard-nav-item", has_text="Plain").click()
+        expect(page.locator("#cameras-grid img")).to_have_count(0)
+        page.wait_for_timeout(500)
+        before = camera_proxy_hits(stack)
+        page.wait_for_timeout(4500)
+        assert camera_proxy_hits(stack) == before
+        browser.close()
