@@ -8,7 +8,7 @@ patches only with a copyright-assignment CLA (not yet written).
 
 - **Never commit or expose secrets.** Site tokens entered in the UI are stored
   in the DB only encrypted, with the master key outside it; legacy sites
-  reference an environment variable (`token_env`). Plaintext tokens never go into
+  reference an environment variable (`token_env`). Plaintext site tokens never go into
   the DB, logs, errors, API responses, fixtures or git.
 - **State changes only through the restricted action path.** Sync and connector
   reads must remain GET + WebSocket registry reads. The only allowed state-changing

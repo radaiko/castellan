@@ -48,7 +48,7 @@ another feature, this wins. The main problem today is UI/UX.
 | R5 | **Audit log** | Every control action and permission change records who, what, when and the result; the administrator can read it. | Missing |
 | R6 | **Current state** | A change made at a wall switch shows on an open screen within 2 seconds. | Polled |
 | R7 | **Plain UI** | No URLs, token variable names or raw timestamps on everyday screens. A family member needs no instructions to switch a light. | Not met |
-| R8 | **Blinds** (owner decision) | A permitted user can open, close, stop and position window coverings. Garage doors, gates and doors stay without control. | Missing |
+| R8 | **Blinds** (owner decision) | A permitted user can open, close, stop and position window coverings. Proposed: garage doors, gates and doors stay without control. | Missing |
 | R9 | **Phone and wall tablet** (owner decision) | R1 works on a phone and on a permanently mounted tablet, which stays signed in and shows only what its place allows. | Phone layout only partly; no tablet mode |
 
 Every permission rule is enforced by the server, fails closed and has a test
