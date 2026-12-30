@@ -6,6 +6,7 @@
   <meta name="referrer" content="no-referrer">
   <title>Castellan</title>
   <link rel="stylesheet" href="/app.css">
+  <script src="/cameras.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -88,6 +89,13 @@
           </button>
           <div id="dashboard-nav" class="dashboard-nav"></div>
         </div>
+        <button type="button" id="nav-cameras" class="side-nav-item" data-page="cameras" aria-label="Cameras" title="Cameras" hidden>
+          <svg class="icon" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <path d="M4 7h3l2-2h6l2 2h3v12H4z"></path>
+            <circle cx="12" cy="13" r="3"></circle>
+          </svg>
+          <span class="nav-label">Cameras</span>
+        </button>
         <button type="button" class="side-nav-item" data-page="settings" aria-label="Settings" title="Settings">
           <svg class="icon" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
             <line x1="4" y1="6" x2="20" y2="6"></line>
@@ -148,6 +156,12 @@
           </div>
         </section>
 
+        <section id="page-cameras" class="app-page" aria-labelledby="cameras-page-heading" tabindex="0" hidden>
+          <h1 id="cameras-page-heading" class="page-heading">Cameras</h1>
+          <p id="cameras-page-empty" class="status" hidden>No cameras are available for this account.</p>
+          <div id="cameras-grid" class="camera-grid"></div>
+        </section>
+
         <section id="page-settings" class="app-page" aria-labelledby="settings-heading" tabindex="0" hidden>
           <h1 id="settings-heading" class="page-heading">Settings</h1>
 
@@ -158,6 +172,7 @@
               <button type="button" role="tab" id="tab-dashboards" class="nav-tab admin-only" data-settings-tab="dashboards" aria-controls="section-dashboards" aria-selected="false" tabindex="-1" hidden>Dashboards</button>
               <button type="button" role="tab" id="tab-buckets" class="nav-tab admin-only" data-settings-tab="buckets" aria-controls="section-buckets" aria-selected="false" tabindex="-1" hidden>Buckets</button>
               <button type="button" role="tab" id="tab-users" class="nav-tab admin-only" data-settings-tab="users" aria-controls="section-users" aria-selected="false" tabindex="-1" hidden>Users &amp; Groups</button>
+              <button type="button" role="tab" id="tab-cameras" class="nav-tab admin-only" data-settings-tab="cameras" aria-controls="section-cameras" aria-selected="false" tabindex="-1" hidden>Cameras</button>
               <button type="button" role="tab" id="tab-tokens" class="nav-tab admin-only" data-settings-tab="tokens" aria-controls="section-tokens" aria-selected="false" tabindex="-1" hidden>API Tokens</button>
               <button type="button" role="tab" id="tab-account" class="nav-tab" data-settings-tab="account" aria-controls="section-account" aria-selected="false" tabindex="-1">Account</button>
             </div>
@@ -324,6 +339,7 @@
                 <h2 id="users-heading">Users &amp; Groups</h2>
 
                 <h3>Users</h3>
+                <p class="hint">Account kind controls camera access: child and guest accounts never see indoor cameras. Changing an existing account's kind signs that account's API tokens out.</p>
                 <div id="users-list" class="list-container"></div>
                 <div id="users-pager" class="pager"></div>
 
@@ -349,6 +365,15 @@
                         <label for="user-password">Password</label>
                         <input id="user-password" type="password" minlength="10" maxlength="256" autocomplete="new-password" required>
                         <p class="hint">10-256 characters.</p>
+                      </div>
+                      <div class="field">
+                        <label for="user-kind">Account kind</label>
+                        <select id="user-kind" aria-describedby="user-kind-hint">
+                          <option value="adult">Adult</option>
+                          <option value="child">Child</option>
+                          <option value="guest">Guest</option>
+                        </select>
+                        <p id="user-kind-hint" class="hint">Child and guest accounts never see indoor cameras. Changing an existing account's kind signs that account's API tokens out.</p>
                       </div>
                     </div>
                     <label class="checkbox-label" for="user-is-admin">
@@ -416,6 +441,12 @@
                     </div>
                   </form>
                 </div>
+              </section>
+
+              <section id="section-cameras" class="panel settings-panel admin-only" role="tabpanel" aria-labelledby="cameras-heading" tabindex="0" hidden>
+                <h2 id="cameras-heading">Cameras</h2>
+                <p class="hint">Only the accounts you select see a camera.</p>
+                <div id="cameras-settings-list" class="list-container"></div>
               </section>
 
               <section id="section-tokens" class="panel settings-panel" role="tabpanel" aria-labelledby="tokens-heading" tabindex="0" hidden>

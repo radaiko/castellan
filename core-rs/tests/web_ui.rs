@@ -10,7 +10,7 @@ use http_body_util::BodyExt;
 use serde_json::Value;
 use tower::ServiceExt;
 
-const EXPECTED_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+const EXPECTED_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 struct Harness {
     app: Router,
@@ -142,6 +142,11 @@ async fn static_routes_serve_embedded_assets_with_strict_headers() {
             "text/javascript; charset=utf-8",
             include_str!("../web/app.js"),
         ),
+        (
+            "/cameras.js",
+            "text/javascript; charset=utf-8",
+            include_str!("../web/cameras.js"),
+        ),
     ];
     for (path, content_type, expected_body) in cases {
         let (status, headers, bytes) = get_raw(&h.app, path, None).await;
@@ -207,8 +212,10 @@ fn embedded_ui_has_no_inline_script_or_unsafe_rendering() {
     let html = include_str!("../web/index.html");
     let css = include_str!("../web/app.css");
     let js = include_str!("../web/app.js");
+    let camera_js = include_str!("../web/cameras.js");
 
     assert!(html.contains("<script src=\"/app.js\" defer></script>"));
+    assert!(html.contains("<script src=\"/cameras.js\" defer></script>"));
     assert!(html.contains("<link rel=\"stylesheet\" href=\"/app.css\">"));
     assert!(html.contains("acknowledge"));
     assert!(html.contains("Dashboard HTML (live bindings supported; custom scripts are blocked)"));
@@ -240,8 +247,8 @@ fn embedded_ui_has_no_inline_script_or_unsafe_rendering() {
     }
     let script_open_count = html.matches("<script").count();
     assert_eq!(
-        script_open_count, 1,
-        "only the external app script is allowed"
+        script_open_count, 2,
+        "only the external app and camera scripts are allowed"
     );
     assert!(!html.contains("<script>"));
 
@@ -276,6 +283,41 @@ fn embedded_ui_has_no_inline_script_or_unsafe_rendering() {
     assert!(js.contains("createElement"));
     assert!(js.contains("textContent"));
     assert!(js.contains("appendChild"));
+    for forbidden in [
+        "innerHTML",
+        "outerHTML",
+        "insertAdjacentHTML",
+        "document.write",
+        "document.writeln",
+        "eval(",
+        "new Function",
+        "localStorage",
+        "sessionStorage",
+        "console.",
+        "javascript:",
+        "dangerouslySetInnerHTML",
+        "<script",
+        "<div",
+        "<iframe",
+    ] {
+        assert!(
+            !camera_js.contains(forbidden),
+            "cameras.js must not contain unsafe token: {forbidden}"
+        );
+    }
+    assert!(
+        !camera_js.contains("`"),
+        "cameras.js avoids HTML template literals"
+    );
+    assert!(camera_js.contains("createElement"));
+    assert!(camera_js.contains("textContent"));
+    assert!(camera_js.contains("appendChild"));
+    assert!(camera_js.contains("/api/v1/cameras/permitted"));
+    assert!(camera_js.contains("createObjectURL"));
+    assert!(camera_js.contains("revokeObjectURL"));
+    assert!(camera_js.contains("Picture unavailable"));
+    assert!(camera_js.contains("Updated "));
+    assert!(camera_js.contains("visibilitychange"));
     assert!(js.contains("acknowledge_data_disclosure"));
     assert!(js.contains("navigator.clipboard"));
     assert!(html.contains("id=\"login-form\""));
@@ -384,6 +426,15 @@ fn embedded_ui_has_no_inline_script_or_unsafe_rendering() {
     assert!(!html.contains("Opaque-origin sandboxed iframe"));
     assert!(html.contains("data-castellan-decimals=\"1\""));
     assert!(html.contains("id=\"tab-users\""));
+    assert!(html.contains("id=\"tab-cameras\""));
+    assert!(html.contains("id=\"section-cameras\""));
+    assert!(html.contains("Only the accounts you select see a camera."));
+    assert!(html.contains("id=\"page-cameras\""));
+    assert!(html.contains("id=\"nav-cameras\""));
+    assert!(html.contains("id=\"user-kind\""));
+    assert!(
+        html.contains("Changing an existing account's kind signs that account's API tokens out.")
+    );
     assert!(html.contains("id=\"tab-tokens\""));
     assert!(html.contains("id=\"tab-account\""));
     assert!(html.contains("data-settings-tab=\"sites\""));
