@@ -56,9 +56,11 @@ another feature, this wins. The main problem today is UI/UX.
 | R7 | **Plain UI** | No URLs, token variable names or raw timestamps on everyday screens. A family member needs no instructions to switch a light. | Not met |
 | R8 | **Blinds** (owner decision) | A permitted user can open, close, stop and position window coverings. Proposed: garage doors, gates and doors stay without control. | Missing |
 | R9 | **Phone and wall tablet** (owner decision) | R1 works on a phone and on a permanently mounted tablet, which stays signed in and shows only what its place allows. | Phone layout only partly; no tablet mode |
-| R10 | **Cameras** | A permitted user sees the camera picture in Castellan. For anyone without effective access (a direct or group role; administrators have access), no page, shared dashboard, API or tool returns a picture, stream or name. Tests show this for a child and a guest, including after a sync, rediscovery, group change and revocation. | No picture or stream; camera names and states already appear in entity listings for permitted users |
-| R11 | **Energy overview** (owner decision) | Solar, power usage and similar values are on the home screen for permitted users. Proposed: including grid and battery, view only. | Sensor values readable through API, MCP and hand-written dashboards; no overview |
+| R10 | **Cameras** | The administrator selects which accounts see camera pictures, shown as regularly refreshed stills (owner decision; proposed: selected per camera). For any other account except the administrator managing the list, no page, shared dashboard, API or tool returns a picture, stream or name. Tests show this for a child and a guest, including after a sync, rediscovery, account selection and revocation. | No picture or stream; camera names and states already appear in entity listings for permitted users |
+| R11 | **Energy overview** (owner decision) | Solar, power usage and similar values are on the home screen for every account. Proposed: the administrator chooses which values these are; every signed-in account, including the wall tablet, sees them without a bucket role, including grid and battery, view only. | Sensor values readable through API, MCP and hand-written dashboards; no overview |
 | R12 | **Own section names** (owner decision) | The home screen groups devices under names the administrator chooses during setup, such as family names. No fixed names like "our flat". | Bucket names exist; no home screen |
+| R13 | **Apartments** (owner decision) | The building's apartments can be shown one at a time or all together, limited to what the account may see. | No home screen |
+| R14 | **Gas and water** (owner decision) | Gas and water values can be put on a dashboard with the dashboard generator. | Only by writing dashboard HTML |
 
 Every permission rule is enforced by the server, fails closed and has a test
 that shows the denied case. The audit log (R5) is append-only and also records
@@ -68,15 +70,14 @@ denied attempts with the reason.
 
 Keep buckets: every device is in exactly one bucket (`Unassigned` until moved),
 and a user or group is `viewer` or `interacter` of a bucket. The highest role
-wins. For non-admins, no role means no access. Administrators see and control
+wins. For non-admins, no role means no access, except to the energy values of R11 and cameras, which have their own rules. Administrators see and control
 without bucket roles. Roles are not inherited from parent buckets. A group per household plus buckets for private and shared areas covers the
 purpose above.
 
 A wall tablet signs in with its own login and its own bucket roles (owner
 decision), so no person's rights are left open on a wall.
 
-To hide a family's indoor cameras from its children, put them in a bucket where
-only the adults have a role.
+Cameras are the exception to buckets: see below.
 
 Not planned for version 1: deny rules, schedules, custom roles, per-entity
 grants. Add one only when a real case cannot be expressed with buckets.
@@ -99,14 +100,19 @@ browser never gets the Home Assistant address or token. Castellan stores no
 pictures and records nothing. This relay serves camera pictures only; it is not
 the general Home Assistant proxy listed below.
 
+The administrator selects the accounts that see cameras (owner decision).
 Proposed rules so a camera is never shown by accident:
 
-- Every newly found or returning camera is visible to administrators only until
-  the administrator approves it, even when its device is already shared. R10's
-  tests cover a camera added to a shared device.
-- A camera in `Unassigned` is visible to administrators only, whatever roles
-  that bucket has.
-- A camera without a Home Assistant device is visible to administrators only.
+- Selection is per camera.
+- Each camera is indoor unless the administrator marks it outdoor. An account
+  marked as child or guest can never see an indoor camera, even if selected.
+
+- Bucket roles and groups never give access to a camera.
+- A new camera has no accounts selected. A camera that returns or is found
+  again keeps none until the administrator selects them again.
+- The administrator sees camera names to manage the lists, but sees a picture
+  only when selected. The access preview (R4) lists which cameras an account
+  may see and never shows pictures.
 - R10 is not complete while dashboard HTML, including its fixed text and binding
   IDs, can show a camera's name to someone without access, even though the rest
   of R2 comes later.
@@ -125,7 +131,7 @@ promised.
    R7), agreed with the owner before it is built.
 2. One server-side permission check used by every read and action. Split the web
    UI into modules as the new screens are built.
-3. R10, then R1, R6, R8, R9, R11 and R12.
+3. R10, then R1, R6, R8, R9, R11, R12 and R13. R14 comes with R2.
 4. R3 and R4.
 5. R5 and R2.
 6. Deploy for daily use by one family, then the others.
@@ -146,5 +152,5 @@ that makes the result simpler.
 
 1. What may a guest do, and for how long?
 2. Is access from outside the home needed?
-3. Who sees the energy values: everyone, or per family?
-4. Is a current still picture enough for cameras, or is live video needed?
+3. What is the dashboard generator? Proposed: the administrator picks values and
+   devices and arranges them, without writing HTML.
