@@ -1,6 +1,7 @@
 //! Read-only history for bound dashboard entities: the same per-viewer
-//! visibility rules as live values, one capped GET to Home Assistant and
-//! server-side downsampling. Only timestamps and states leave the server.
+//! visibility rules as live values, Home Assistant statistics over WebSocket
+//! with a capped GET fallback, and server-side downsampling. Only timestamps
+//! and values leave the server.
 //! Source-available, All Rights Reserved (see LICENSE).
 
 use serde_json::{json, Value};
@@ -61,9 +62,27 @@ pub async fn dashboard_history<A: crate::live::ActionPrincipal + ?Sized>(
     };
     let end = OffsetDateTime::now_utc().unix_timestamp();
     let start = end - seconds;
-    let raw = connector::fetch_history(&state.http, &url, token.as_str(), &entity_id, start, end)
-        .await
-        .map_err(|_| AppError::Internal("Home Assistant history request failed".into()))?;
+    let period = match range {
+        "24h" => "5minute",
+        _ => "hour",
+    };
+    let statistics =
+        connector::fetch_statistics(&url, token.as_str(), &entity_id, start, end, period)
+            .await
+            .ok()
+            .and_then(|result| statistics_summary(&result, &entity_id, start, end));
+    let history = match statistics {
+        Some(summary) => summary,
+        None => {
+            let raw =
+                connector::fetch_history(&state.http, &url, token.as_str(), &entity_id, start, end)
+                    .await
+                    .map_err(|_| {
+                        AppError::Internal("Home Assistant history request failed".into())
+                    })?;
+            summarize(&parse_points(&raw), start, end)
+        }
+    };
     // Revalidate the exact session/account after Home Assistant answered, then
     // check current visibility (role, selection, kind) before returning data.
     let fresh_user = crate::live::revalidate_principal(state, actor).await?;
@@ -72,7 +91,7 @@ pub async fn dashboard_history<A: crate::live::ActionPrincipal + ?Sized>(
     {
         return Err(forbidden());
     }
-    Ok(summarize(&parse_points(&raw), start, end))
+    Ok(history)
 }
 
 /// `(unix seconds, state)` in time order.
@@ -98,6 +117,96 @@ fn parse_points(raw: &Value) -> Vec<(i64, String)> {
 
 fn missing(state: &str) -> bool {
     matches!(state, "unavailable" | "unknown" | "")
+}
+
+fn parse_statistics_time(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(number) => match number.as_i64() {
+            Some(ms) => Some(ms.div_euclid(1000)),
+            None => number.as_f64().map(|ms| (ms / 1000.0).floor() as i64),
+        },
+        Value::String(text) => OffsetDateTime::parse(text, &Rfc3339)
+            .ok()
+            .map(|at| at.unix_timestamp()),
+        _ => None,
+    }
+}
+
+fn finite_number(value: Option<&Value>) -> Option<f64> {
+    value.and_then(Value::as_f64).filter(|v| v.is_finite())
+}
+
+/// Time-weighted averages of `(from, to, value)` intervals per bucket, with
+/// `null` where no interval overlaps.
+fn bucket_average(
+    intervals: impl Iterator<Item = (i64, i64, f64)>,
+    start: i64,
+    end: i64,
+) -> Vec<Value> {
+    let width = (end - start) as f64 / BUCKETS as f64;
+    let mut sums = [0f64; BUCKETS];
+    let mut weights = [0f64; BUCKETS];
+    for (from, to, value) in intervals {
+        let first = (((from - start) as f64 / width) as usize).min(BUCKETS - 1);
+        for index in first..BUCKETS {
+            let low = start as f64 + index as f64 * width;
+            let overlap = (to as f64).min(low + width) - (from as f64).max(low);
+            if overlap <= 0.0 {
+                if low >= to as f64 {
+                    break;
+                }
+                continue;
+            }
+            sums[index] += value * overlap;
+            weights[index] += overlap;
+        }
+    }
+    (0..BUCKETS)
+        .map(|i| match weights[i] > 0.0 {
+            true => json!(sums[i] / weights[i]),
+            false => Value::Null,
+        })
+        .collect()
+}
+
+/// Pre-computed statistics rows for one entity as the numeric chart shape.
+/// Only the requested entity key is read; rows without a numeric mean (for
+/// example energy totals that only have `sum`) return `None` for fallback.
+fn statistics_summary(result: &Value, entity_id: &str, start: i64, end: i64) -> Option<Value> {
+    let rows = result.get(entity_id)?.as_array()?;
+    let mut has_rows = false;
+    let mut intervals = Vec::new();
+    let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
+    for row in rows {
+        let Some(mean) = finite_number(row.get("mean")) else {
+            continue;
+        };
+        let (Some(from), Some(to)) = (
+            row.get("start").and_then(parse_statistics_time),
+            row.get("end").and_then(parse_statistics_time),
+        ) else {
+            continue;
+        };
+        has_rows = true;
+        min = min.min(finite_number(row.get("min")).unwrap_or(mean));
+        max = max.max(finite_number(row.get("max")).unwrap_or(mean));
+        let from = from.max(start);
+        let to = to.min(end);
+        if to > from {
+            intervals.push((from, to, mean));
+        }
+    }
+    if !has_rows {
+        return None;
+    }
+    Some(json!({
+        "kind": "number",
+        "start": start,
+        "end": end,
+        "min": min,
+        "max": max,
+        "values": bucket_average(intervals.into_iter(), start, end),
+    }))
 }
 
 /// Numbers become time-weighted averages per bucket (`null` for gaps), other
@@ -137,34 +246,20 @@ fn summarize(points: &[(i64, String)], start: i64, end: i64) -> Value {
                        "segments": segments, "truncated": truncated });
     }
 
-    let width = (end - start) as f64 / BUCKETS as f64;
-    let mut sums = [0f64; BUCKETS];
-    let mut weights = [0f64; BUCKETS];
     let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
-    for (from, to, state) in spans {
-        let Some(value) = number(state) else { continue };
-        min = min.min(value);
-        max = max.max(value);
-        let first = (((from - start) as f64 / width) as usize).min(BUCKETS - 1);
-        for index in first..BUCKETS {
-            let low = start as f64 + index as f64 * width;
-            let overlap = (to as f64).min(low + width) - (from as f64).max(low);
-            if overlap <= 0.0 {
-                if low >= to as f64 {
-                    break;
-                }
-                continue;
-            }
-            sums[index] += value * overlap;
-            weights[index] += overlap;
+    for (_, _, state) in &spans {
+        if let Some(value) = number(state) {
+            min = min.min(value);
+            max = max.max(value);
         }
     }
-    let values: Vec<Value> = (0..BUCKETS)
-        .map(|i| match weights[i] > 0.0 {
-            true => json!(sums[i] / weights[i]),
-            false => Value::Null,
-        })
-        .collect();
+    let values = bucket_average(
+        spans
+            .iter()
+            .filter_map(|(from, to, state)| number(state).map(|value| (*from, *to, value))),
+        start,
+        end,
+    );
     json!({ "kind": "number", "start": start, "end": end,
             "min": min, "max": max, "values": values })
 }
@@ -210,5 +305,26 @@ mod tests {
         let raw = json!([[{"state": "1", "last_changed": "1970-01-01T00:01:00+00:00",
                            "attributes": {"secret": "x"}}, {"state": 5}]]);
         assert_eq!(parse_points(&raw), points(&[(60, "1")]));
+    }
+
+    #[test]
+    fn statistics_use_numeric_means_and_row_extremes() {
+        let result = json!({
+            "other.entity": [{"start": 0, "end": 1_600_000, "mean": 999}],
+            "sensor.temp": [
+                {"start": 0, "end": 400_000, "mean": 10.0, "min": 8.0, "max": 12.0},
+                {"start": "1970-01-01T00:13:20+00:00", "end": "1970-01-01T00:20:00+00:00",
+                 "mean": 20.0, "min": 15.0, "max": 25.0}
+            ]
+        });
+        let out = statistics_summary(&result, "sensor.temp", 0, 1600).unwrap();
+        assert_eq!(out["kind"], "number");
+        assert_eq!(out["min"], 8.0);
+        assert_eq!(out["max"], 25.0);
+        assert_eq!(out["values"].as_array().unwrap().len(), BUCKETS);
+        assert_eq!(out["values"][0], 10.0);
+        assert!(out["values"][45].is_null());
+        assert_eq!(out["values"][100], 20.0);
+        assert!(statistics_summary(&json!({}), "sensor.temp", 0, 1600).is_none());
     }
 }
