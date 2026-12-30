@@ -61,7 +61,7 @@ another feature, this wins. The main problem today is UI/UX.
 | R12 | **Own section names** (owner decision) | The home screen groups devices under names the administrator chooses during setup, such as family names. No fixed names like "our flat". | Bucket names exist; no home screen |
 | R13 | **Apartments** (owner decision) | The building's apartments can be shown one at a time or all together, limited to what the account may see. | No home screen |
 | R14 | **Gas and water** (owner decision) | Gas and water values can be put on a dashboard with the dashboard generator. | Only by writing dashboard HTML |
-| R15 | **Flow diagrams** (owner decision) | Live diagrams show where energy and heat are flowing. Proposed: the administrator defines the boxes and connections and attaches a sensor to each, so the same tool covers water and gas. | Missing |
+| R15 | **Flow diagrams** (owner decision) | Live diagrams show where energy and heat are flowing. Proposed: the administrator defines the boxes and connections and attaches a sensor to each, so the same tool covers water and gas. Missing data is shown as unknown, never estimated: heat per apartment is not measured, the hot water source (gas boiler or heating rod) is known, and only some thermostats report (owner information). | Missing |
 
 Every permission rule is enforced by the server, fails closed and has a test
 that shows the denied case. The audit log (R5) is append-only and also records
