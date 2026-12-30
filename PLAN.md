@@ -30,8 +30,8 @@ Castellan, not separate instances.
   connects instances, assigns devices, manages users, designs dashboards.
 - **Parent / adult**: sees and controls what their family and the shared areas
   allow.
-- **Child**: like an adult of the family, but never indoor cameras (owner
-  decision).
+- **Child**: never indoor cameras (owner decision). Proposed: otherwise what
+  the family's buckets allow.
 - **Guest**: limited access, never indoor cameras (owner decision); the rest is
   to be defined.
 
@@ -56,9 +56,9 @@ another feature, this wins. The main problem today is UI/UX.
 | R7 | **Plain UI** | No URLs, token variable names or raw timestamps on everyday screens. A family member needs no instructions to switch a light. | Not met |
 | R8 | **Blinds** (owner decision) | A permitted user can open, close, stop and position window coverings. Proposed: garage doors, gates and doors stay without control. | Missing |
 | R9 | **Phone and wall tablet** (owner decision) | R1 works on a phone and on a permanently mounted tablet, which stays signed in and shows only what its place allows. | Phone layout only partly; no tablet mode |
-| R10 | **Cameras** | A permitted user sees the camera picture in Castellan. For anyone without a role on the camera's bucket, no page, API or tool returns a picture, stream or name, and tests show this for a child and a guest. | No camera support |
-| R11 | **Energy overview** (owner decision) | Solar production, consumption, grid, battery and similar values are on the home screen for permitted users, view only. | Only through hand-written dashboards |
-| R12 | **Own section names** (owner decision) | The home screen groups devices under names the administrator chooses, such as family names. No fixed names like "our flat". | Bucket names exist; no home screen |
+| R10 | **Cameras** | A permitted user sees the camera picture in Castellan. For anyone without effective access (a direct or group role; administrators have access), no page, shared dashboard, API or tool returns a picture, stream or name. Tests show this for a child and a guest, including after a sync, rediscovery, group change and revocation. | No camera support |
+| R11 | **Energy overview** (owner decision) | Solar, power usage and similar values are on the home screen for permitted users. Proposed: including grid and battery, view only. | Sensor values readable through API, MCP and hand-written dashboards; no overview |
+| R12 | **Own section names** (owner decision) | The home screen groups devices under names the administrator chooses during setup, such as family names. No fixed names like "our flat". | Bucket names exist; no home screen |
 
 Every permission rule is enforced by the server, fails closed and has a test
 that shows the denied case. The audit log (R5) is append-only and also records
@@ -96,7 +96,17 @@ Castellan.
 Castellan fetches pictures from Home Assistant and passes them on only after the
 same server-side permission check as any other read, on every request. The
 browser never gets the Home Assistant address or token. Castellan stores no
-pictures and records nothing.
+pictures and records nothing. This relay serves camera pictures only; it is not
+the general Home Assistant proxy listed below.
+
+Proposed rules so a camera is never shown by accident:
+
+- A camera in `Unassigned`, which includes every newly found or returning
+  device, is visible to administrators only, whatever roles that bucket has.
+- A camera without a Home Assistant device is visible to administrators only.
+- R10 is not complete while dashboard HTML, including its fixed text and binding
+  IDs, can show a camera's name to someone without access, even though the rest
+  of R2 comes later.
 
 ## Not in version 1
 
