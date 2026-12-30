@@ -430,54 +430,64 @@ async fn sync_camera_settings(
     .execute(&mut **tx)
     .await?;
 
-    // Cameras whose device association changed or whose device disappeared
-    // (marked absent/missing): clear selections and outdoor flag before
-    // updating device_id in the upsert below.
+    // Cameras whose device disappeared (marked absent or missing): clear
+    // selections and the outdoor flag.
     sqlx::query(
         "DELETE FROM camera_selected_users \
          WHERE site_id = ? AND EXISTS ( \
            SELECT 1 FROM cameras c \
            WHERE c.site_id = camera_selected_users.site_id \
              AND c.entity_id = camera_selected_users.entity_id \
-             AND ( \
-               EXISTS (SELECT 1 FROM entities e \
-                       WHERE e.site_id = c.site_id AND e.entity_id = c.entity_id \
-                         AND e.domain = 'camera' \
-                         AND c.device_id IS NOT e.device_id) \
-               OR (c.device_id IS NOT NULL AND NOT EXISTS ( \
-                     SELECT 1 FROM devices d \
-                     WHERE d.site_id = c.site_id AND d.device_id = c.device_id \
-                       AND d.absent = 0))))",
+             AND c.device_id IS NOT NULL AND NOT EXISTS ( \
+                   SELECT 1 FROM devices d \
+                   WHERE d.site_id = c.site_id AND d.device_id = c.device_id \
+                     AND d.absent = 0))",
     )
     .bind(site_id)
     .execute(&mut **tx)
     .await?;
     sqlx::query(
         "UPDATE cameras SET outdoor = 0 \
-         WHERE site_id = ? AND ( \
-           EXISTS (SELECT 1 FROM entities e \
-                   WHERE e.site_id = cameras.site_id \
-                     AND e.entity_id = cameras.entity_id \
-                     AND e.domain = 'camera' \
-                     AND cameras.device_id IS NOT e.device_id) \
-           OR (cameras.device_id IS NOT NULL AND NOT EXISTS ( \
-                 SELECT 1 FROM devices d \
-                 WHERE d.site_id = cameras.site_id \
-                   AND d.device_id = cameras.device_id AND d.absent = 0)))",
+         WHERE site_id = ? AND device_id IS NOT NULL AND NOT EXISTS ( \
+               SELECT 1 FROM devices d \
+               WHERE d.site_id = cameras.site_id \
+                 AND d.device_id = cameras.device_id AND d.absent = 0)",
     )
     .bind(site_id)
     .execute(&mut **tx)
     .await?;
 
+    // A camera that moved to another device, or whose registry identity changed
+    // (replaced under the same entity_id), starts again with nobody selected.
     for entity in entities.iter().filter(|entity| entity.domain == "camera") {
         sqlx::query(
-            "INSERT INTO cameras (site_id, entity_id, device_id, outdoor) \
-             VALUES (?, ?, ?, 0) \
-             ON CONFLICT(site_id, entity_id) DO UPDATE SET device_id = excluded.device_id",
+            "DELETE FROM camera_selected_users \
+             WHERE site_id = ? AND entity_id = ? AND EXISTS ( \
+               SELECT 1 FROM cameras c \
+               WHERE c.site_id = camera_selected_users.site_id \
+                 AND c.entity_id = camera_selected_users.entity_id \
+                 AND (c.device_id IS NOT ? OR c.registry_identity IS NOT ?))",
         )
         .bind(site_id)
         .bind(&entity.entity_id)
         .bind(&entity.device_id)
+        .bind(&entity.registry_identity)
+        .execute(&mut **tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO cameras (site_id, entity_id, device_id, registry_identity, outdoor) \
+             VALUES (?, ?, ?, ?, 0) \
+             ON CONFLICT(site_id, entity_id) DO UPDATE SET \
+               outdoor = CASE WHEN cameras.device_id IS excluded.device_id \
+                               AND cameras.registry_identity IS excluded.registry_identity \
+                              THEN cameras.outdoor ELSE 0 END, \
+               device_id = excluded.device_id, \
+               registry_identity = excluded.registry_identity",
+        )
+        .bind(site_id)
+        .bind(&entity.entity_id)
+        .bind(&entity.device_id)
+        .bind(&entity.registry_identity)
         .execute(&mut **tx)
         .await?;
     }

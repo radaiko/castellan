@@ -291,6 +291,10 @@ bindings when they match one entity the viewer can see; if the same entity id
 exists on multiple visible sites they are omitted until you edit the dashboard
 to use a site-qualified binding (`site_id:entity_id`).
 
+Replacing a camera under the same entity name resets its selection at the next
+sync, not sooner. Cameras that Home Assistant does not register (no unique ID)
+cannot be told apart, so review their selection after replacing one.
+
 ## 5. Dashboards
 
 Dashboards are global across all sites and are admin-authored HTML documents,

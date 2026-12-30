@@ -58,6 +58,10 @@ pub struct Entity {
     pub floor_id: Option<String>,
     pub floor_name: Option<String>,
     pub last_updated: Option<String>,
+    /// Who the entity registry says this is (registry id, platform and unique
+    /// id). `None` for entities that are not registered. A change means another
+    /// thing now answers to the same entity_id.
+    pub registry_identity: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -483,7 +487,15 @@ pub async fn fetch_inventory(
             .map(|(d, _)| d.to_string())
             .unwrap_or_else(|| "unknown".to_string());
 
+        let registry_identity = entry.and_then(|e| {
+            let parts = ["id", "platform", "unique_id"].map(|key| str_field(e, key));
+            parts
+                .iter()
+                .any(Option::is_some)
+                .then(|| truncate_chars(&json!(parts).to_string(), 600))
+        });
         entities.push(Entity {
+            registry_identity,
             entity_id,
             domain: truncate_chars(&domain, 64),
             friendly_name: Some(truncate_chars(&friendly_name, 255)),

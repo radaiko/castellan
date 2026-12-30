@@ -12,6 +12,7 @@ CREATE TABLE cameras (
     site_id TEXT NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
     entity_id TEXT NOT NULL CHECK (length(entity_id) BETWEEN 1 AND 255),
     device_id TEXT,
+    registry_identity TEXT,
     outdoor INTEGER NOT NULL DEFAULT 0 CHECK (outdoor IN (0, 1)),
     PRIMARY KEY (site_id, entity_id)
 );

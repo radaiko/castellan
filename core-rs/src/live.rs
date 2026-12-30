@@ -1184,6 +1184,14 @@ pub async fn perform_value_action<A: ActionPrincipal + ?Sized>(
                 "action was sent but state read-back from Home Assistant failed".to_string(),
             )
         })?;
+    // The call and the read-back took time: the caller may have lost access
+    // meanwhile, so authorize again before returning anything about the device.
+    let access = authorize_action(state, actor, site_id, entity_id).await?;
+    if access.level != AccessLevel::Control || !access.has_present_device {
+        return Err(AppError::Forbidden(
+            "action was sent, but access to this device has since been removed".to_string(),
+        ));
+    }
     let (observed_state, attributes) = sanitized_state(&read_back);
     Ok(json!({
         "entity_id": entity_id,

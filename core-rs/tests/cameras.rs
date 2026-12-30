@@ -2841,3 +2841,94 @@ async fn history_revalidates_session_and_permission_after_ha_fetch() {
         }
     }
 }
+
+#[tokio::test]
+async fn replaced_camera_under_the_same_entity_id_loses_access() {
+    let w = setup_world().await;
+    let identify = |unique: &str| {
+        for entry in &mut w.mock.mock.lock().unwrap().entity_registry {
+            if entry["entity_id"] == "camera.front" {
+                entry["id"] = json!("reg1");
+                entry["platform"] = json!("onvif");
+                entry["unique_id"] = json!(unique);
+            }
+        }
+    };
+    let path = format!("/api/v1/sites/{}/sync", w.site_id);
+    let sync = || call(&w.h.app, Method::POST, &path, Some(&w.admin_cookie), None);
+    let selections = || {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM camera_selected_users")
+            .fetch_one(&w.h.pool)
+    };
+
+    identify("serial-old");
+    assert_eq!(sync().await.0, StatusCode::OK);
+    let selected = vec![w.alice_id.clone()];
+    let (status, body) = put_camera(
+        &w.h,
+        &w.admin_cookie,
+        &w.site_id,
+        "camera.front",
+        true,
+        &selected,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(sync().await.0, StatusCode::OK);
+    assert_eq!(selections().await.unwrap(), 1, "same camera keeps access");
+
+    identify("serial-new");
+    assert_eq!(sync().await.0, StatusCode::OK);
+    assert_eq!(selections().await.unwrap(), 0);
+    let outdoor: i64 = sqlx::query_scalar("SELECT outdoor FROM cameras")
+        .fetch_one(&w.h.pool)
+        .await
+        .unwrap();
+    assert_eq!(outdoor, 0);
+}
+
+#[tokio::test]
+async fn action_read_back_rechecks_access() {
+    let w = setup_world().await;
+    set_bucket_role(
+        &w.h,
+        &w.admin_cookie,
+        &w.bucket_id,
+        &w.alice_id,
+        "interacter",
+    )
+    .await;
+    let html = format!(
+        r#"<button data-castellan-entity="{}:switch.cam_light" data-castellan-action="toggle">L</button>"#,
+        w.site_id
+    );
+    let dash_id = create_public_dashboard(&w.h, &w.admin_cookie, "Read back", &html).await;
+    let gate = Arc::new(CameraGate {
+        arrived: Notify::new(),
+        release: Notify::new(),
+    });
+    w.mock.mock.lock().unwrap().state_gate = Some(gate.clone());
+    let app = w.h.app.clone();
+    let cookie = w.alice_cookie.clone();
+    let path = format!("/api/v1/dashboards/{dash_id}/actions");
+    let body = json!({ "site_id": w.site_id, "entity_id": "switch.cam_light", "action": "toggle" });
+    let handle =
+        tokio::spawn(
+            async move { call(&app, Method::POST, &path, Some(&cookie), Some(body)).await },
+        );
+    gate.arrived.notified().await;
+    let (status, body) = put_camera(
+        &w.h,
+        &w.admin_cookie,
+        &w.site_id,
+        "camera.front",
+        false,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    gate.release.notify_one();
+    let (status, _, body) = handle.await.expect("action task");
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.get("state").is_none(), "{body}");
+}
