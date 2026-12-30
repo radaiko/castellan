@@ -1744,3 +1744,13 @@ button:focus-visible {
     max-width: none;
   }
 }
+
+.chip-toggle.chip-inactive {
+  border-style: dashed;
+  color: var(--muted);
+}
+
+.chip-toggle.chip-inactive[aria-pressed="true"] {
+  border-style: solid;
+  color: var(--accent-contrast);
+}

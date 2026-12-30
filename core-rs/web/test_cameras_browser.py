@@ -144,6 +144,40 @@ def camera_proxy_hits(stack: Stack) -> int:
     )
 
 
+def set_document_hidden(page, hidden: bool) -> None:
+    page.evaluate(
+        """(hidden) => {
+          Object.defineProperty(document, 'hidden', {
+            configurable: true,
+            get: () => hidden
+          });
+          document.dispatchEvent(new Event('visibilitychange'));
+        }""",
+        hidden,
+    )
+
+
+def switch_context_account(context, base_url: str, username: str, password: str) -> None:
+    resp = context.request.post(
+        base_url + "/api/v1/auth/login",
+        data=json.dumps({"username": username, "password": password}),
+        headers={"Content-Type": "application/json"},
+    )
+    assert resp.status == 200, resp.text()
+
+
+def select_camera_users(stack: Stack, user_ids: list[str], outdoor: bool = False) -> None:
+    client = stack.admin_client()
+    try:
+        resp = client.put(
+            f"/api/v1/sites/{SITE_ID}/cameras/{ENTITY_ID}",
+            json={"outdoor": outdoor, "selected_user_ids": user_ids},
+        )
+        assert resp.status_code == 200, resp.text
+    finally:
+        client.close()
+
+
 def test_camera_settings_permissions_pictures_revocation_and_logout(camera_stack: Stack):
     stack = camera_stack
     adult_id = create_user(stack, ADULT_USER, ADULT_PASSWORD, ADULT_NAME, "adult")
@@ -431,9 +465,8 @@ def test_failed_and_stale_camera_saves_never_look_saved(camera_stack: Stack):
         assert summary.inner_text() == "Nobody can see it yet"
         page.unroute("**/api/v1/sites/*/cameras/*")
 
-        # Out-of-order responses: the stale first request must never leave the
-        # card marked saved. Let the first PUT's read-back see stale state once,
-        # then the client reconciles and retries the latest draft.
+        # A read-back mismatch must show the server's actual state, not mark
+        # the card saved, and must not automatically replay the selection.
         adult_chip.click()
         assert summary.inner_text() == "1 can see it"
         state = {"puts": 0, "reads": 0}
@@ -471,12 +504,23 @@ def test_failed_and_stale_camera_saves_never_look_saved(camera_stack: Stack):
         page.route("**/api/v1/sites/*/cameras/*", count_put)
         page.route("**/api/v1/cameras", stale_readback)
         card.locator("button.camera-save-btn").click()
+        error.wait_for(state="visible", timeout=10000)
+        assert "not confirmed" in error.inner_text().lower()
+        assert "Indoor; Nobody can see it yet" in error.inner_text()
+        assert card.locator(".camera-save-status").inner_text() == "Not saved"
+        assert adult_chip.get_attribute("aria-pressed") == "false"
+        assert summary.inner_text() == "Nobody can see it yet"
+        assert state == {"puts": 1, "reads": 1}, state
+
+        # The admin must choose accounts and explicitly Save again.
+        adult_chip.click()
+        assert summary.inner_text() == "1 can see it"
+        card.locator("button.camera-save-btn").click()
         page.locator(
             "#cameras-settings-list .camera-save-status",
             has_text="Saved. Server shows: Indoor; 1 can see it.",
         ).wait_for(timeout=10000)
-        assert state["puts"] >= 2, state
-        assert state["reads"] >= 2, state
+        assert state == {"puts": 2, "reads": 2}, state
         assert card.locator(".camera-save-error").is_hidden()
         page.unroute("**/api/v1/cameras")
         page.unroute("**/api/v1/sites/*/cameras/*")
@@ -488,6 +532,302 @@ def test_failed_and_stale_camera_saves_never_look_saved(camera_stack: Stack):
             assert saved["selected_user_ids"] == [adult_id]
         finally:
             client.close()
+        browser.close()
+
+    assert not page_errors, f"unexpected page errors: {page_errors}"
+
+
+def test_hidden_camera_page_removes_names_and_refetches_permitted(camera_stack: Stack):
+    stack = camera_stack
+    adult_id = create_user(stack, ADULT_USER, ADULT_PASSWORD, ADULT_NAME, "adult")
+    select_camera_users(stack, [adult_id])
+    page_errors: list[str] = []
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True, args=["--no-sandbox"])
+        context = browser.new_context()
+        page = context.new_page()
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+        login_app(page, stack.base_url, ADULT_USER, ADULT_PASSWORD)
+        page.locator("#nav-cameras").wait_for(state="visible", timeout=15000)
+        page.locator("#nav-cameras").click()
+        page.wait_for_selector("#page-cameras:not([hidden])", timeout=5000)
+        page.locator("#cameras-grid img.camera-still").wait_for(state="visible", timeout=10000)
+        assert CAMERA_NAME in page.locator("#cameras-grid").inner_text()
+
+        set_document_hidden(page, True)
+        assert page.locator("#cameras-grid .camera-tile").count() == 0
+        assert page.locator("#cameras-grid img").count() == 0
+        assert CAMERA_NAME not in page.locator("#cameras-grid").inner_text()
+        assert page.locator("#nav-cameras").is_hidden()
+
+        permitted = {"calls": 0}
+
+        def empty_permitted(route):
+            permitted["calls"] += 1
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({"total": 0, "cameras": []}),
+            )
+
+        page.route("**/api/v1/cameras/permitted", empty_permitted)
+        set_document_hidden(page, False)
+        page.wait_for_selector("#page-dashboards:not([hidden])", timeout=10000)
+        page.wait_for_timeout(300)
+        assert permitted["calls"] >= 1
+        assert page.locator("#cameras-grid .camera-tile").count() == 0
+        assert CAMERA_NAME not in page.locator("body").inner_text()
+        assert page.locator("#nav-cameras").is_hidden()
+        page.unroute("**/api/v1/cameras/permitted")
+        context.close()
+        browser.close()
+
+    assert not page_errors, f"unexpected page errors: {page_errors}"
+
+
+def test_visibility_and_pageshow_clear_camera_content_on_account_switch(camera_stack: Stack):
+    stack = camera_stack
+    adult_id = create_user(stack, ADULT_USER, ADULT_PASSWORD, ADULT_NAME, "adult")
+    create_user(stack, CHILD_USER, CHILD_PASSWORD, CHILD_NAME, "child")
+    select_camera_users(stack, [adult_id])
+    page_errors: list[str] = []
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True, args=["--no-sandbox"])
+
+        admin_context = browser.new_context()
+        admin_page = admin_context.new_page()
+        admin_page.on("pageerror", lambda err: page_errors.append(str(err)))
+        login_app(admin_page, stack.base_url, ADMIN_USER, ADMIN_PASSWORD)
+        admin_page.locator('.side-nav-item[data-page="settings"]').click()
+        admin_page.locator("#tab-cameras").click()
+        card = admin_page.locator(
+            "#cameras-settings-list .camera-settings-card", has_text=CAMERA_NAME
+        )
+        card.wait_for(timeout=10000)
+        assert CAMERA_NAME in admin_page.locator("#cameras-settings-list").inner_text()
+
+        switch_context_account(admin_context, stack.base_url, CHILD_USER, CHILD_PASSWORD)
+        set_document_hidden(admin_page, True)
+        set_document_hidden(admin_page, False)
+        admin_page.wait_for_function(
+            """() => {
+              const settings = document.querySelector('#cameras-settings-list');
+              const tab = document.querySelector('#tab-cameras');
+              return !!(settings && settings.children.length === 0 && tab && tab.hidden);
+            }""",
+            timeout=10000,
+        )
+        admin_page.wait_for_timeout(300)
+        assert CAMERA_NAME not in admin_page.locator("body").inner_text()
+        assert admin_page.locator("#nav-cameras").is_hidden()
+        assert "Cameras" not in admin_page.locator("#sidebar").inner_text()
+
+        adult_context = browser.new_context()
+        adult_page = adult_context.new_page()
+        adult_page.on("pageerror", lambda err: page_errors.append(str(err)))
+        login_app(adult_page, stack.base_url, ADULT_USER, ADULT_PASSWORD)
+        adult_page.locator("#nav-cameras").wait_for(state="visible", timeout=15000)
+        adult_page.locator("#nav-cameras").click()
+        adult_page.wait_for_selector("#page-cameras:not([hidden])", timeout=5000)
+        adult_page.locator("#cameras-grid img.camera-still").wait_for(state="visible", timeout=10000)
+        assert CAMERA_NAME in adult_page.locator("#cameras-grid").inner_text()
+
+        switch_context_account(adult_context, stack.base_url, CHILD_USER, CHILD_PASSWORD)
+        adult_page.evaluate(
+            "() => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))"
+        )
+        adult_page.wait_for_function(
+            """() => {
+              const nav = document.querySelector('#nav-cameras');
+              const grid = document.querySelector('#cameras-grid');
+              return !!(nav && nav.hidden && grid && grid.children.length === 0);
+            }""",
+            timeout=10000,
+        )
+        adult_page.wait_for_timeout(300)
+        assert CAMERA_NAME not in adult_page.locator("body").inner_text()
+        assert adult_page.locator("#cameras-grid img").count() == 0
+        assert "Cameras" not in adult_page.locator("#sidebar").inner_text()
+
+        adult_context.close()
+        admin_context.close()
+        browser.close()
+
+    assert not page_errors, f"unexpected page errors: {page_errors}"
+
+
+def test_inactive_selected_accounts_are_shown_preserved_and_rejections_reported(
+    camera_stack: Stack,
+):
+    stack = camera_stack
+    adult_id = create_user(stack, ADULT_USER, ADULT_PASSWORD, ADULT_NAME, "adult")
+    inactive_id = create_user(
+        stack, "formerviewer", "former viewer password 42", "Former Viewer", "adult"
+    )
+    client = stack.admin_client()
+    try:
+        resp = client.patch(f"/api/v1/users/{inactive_id}", json={"is_active": False})
+        assert resp.status_code == 200, resp.text
+    finally:
+        client.close()
+    select_camera_users(stack, [adult_id, inactive_id])
+    page_errors: list[str] = []
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True, args=["--no-sandbox"])
+        page = browser.new_page()
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+        login_app(page, stack.base_url, ADMIN_USER, ADMIN_PASSWORD)
+        page.locator('.side-nav-item[data-page="settings"]').click()
+        page.locator("#tab-cameras").click()
+        card = page.locator("#cameras-settings-list .camera-settings-card", has_text=CAMERA_NAME)
+        card.wait_for(timeout=10000)
+        inactive_chip = card.locator(".chip-toggle", has_text="Former Viewer")
+        inactive_chip.wait_for(state="visible", timeout=5000)
+        assert "inactive" in inactive_chip.inner_text().lower()
+        assert inactive_chip.get_attribute("aria-pressed") == "true"
+        assert inactive_chip.is_enabled()
+        assert card.locator(".camera-summary").inner_text() == "1 can see it"
+
+        bodies: list[dict] = []
+
+        def capture_put(route):
+            if route.request.method == "PUT":
+                bodies.append(json.loads(route.request.post_data or "{}"))
+            route.continue_()
+
+        page.route("**/api/v1/sites/*/cameras/*", capture_put)
+        card.locator("button.camera-save-btn").click()
+        page.locator(
+            "#cameras-settings-list .camera-save-status",
+            has_text="Saved. Server shows: Indoor; 1 can see it (1 inactive selected).",
+        ).wait_for(timeout=10000)
+        assert bodies and sorted(bodies[-1]["selected_user_ids"]) == sorted(
+            [adult_id, inactive_id]
+        ), bodies
+        page.unroute("**/api/v1/sites/*/cameras/*")
+
+        client = stack.admin_client()
+        try:
+            cameras = client.get("/api/v1/cameras").json()["cameras"]
+            saved = next(cam for cam in cameras if cam["entity_id"] == ENTITY_ID)
+            assert sorted(saved["selected_user_ids"]) == sorted([adult_id, inactive_id])
+        finally:
+            client.close()
+
+        # An inactive child stored on an outdoor camera is preserved on an
+        # indoor save attempt; the server rejects it and the UI reports that
+        # rejection with the server's actual state instead of hiding it.
+        inactive_child_id = create_user(
+            stack, "inactivekid", "inactive child password 42", "Inactive Kid", "child"
+        )
+        client = stack.admin_client()
+        try:
+            resp = client.patch(f"/api/v1/users/{inactive_child_id}", json={"is_active": False})
+            assert resp.status_code == 200, resp.text
+        finally:
+            client.close()
+        select_camera_users(stack, [inactive_child_id], outdoor=True)
+
+        page.reload()
+        page.locator("#app-shell:not([hidden])").wait_for(timeout=10000)
+        page.locator('.side-nav-item[data-page="settings"]').click()
+        page.locator("#tab-cameras").click()
+        card = page.locator("#cameras-settings-list .camera-settings-card", has_text=CAMERA_NAME)
+        card.wait_for(timeout=10000)
+        inactive_child_chip = card.locator(".chip-toggle", has_text="Inactive Kid")
+        inactive_child_chip.wait_for(state="visible", timeout=5000)
+        assert "inactive" in inactive_child_chip.inner_text().lower()
+        assert card.locator(".camera-mode-btn", has_text="Outdoor").get_attribute(
+            "aria-pressed"
+        ) == "true"
+        card.locator(".camera-mode-btn", has_text="Indoor").click()
+        assert inactive_child_chip.get_attribute("aria-pressed") == "true"
+        card.locator("button.camera-save-btn").click()
+        error = card.locator(".camera-save-error")
+        error.wait_for(state="visible", timeout=10000)
+        assert "child and guest users cannot be selected for an indoor camera" in error.inner_text()
+        assert card.locator(".camera-save-status").inner_text() == "Not saved"
+        assert card.locator(".camera-mode-btn", has_text="Outdoor").get_attribute(
+            "aria-pressed"
+        ) == "true"
+        assert inactive_child_chip.get_attribute("aria-pressed") == "true"
+        assert card.locator(".camera-summary").inner_text() == "Nobody can see it yet"
+
+        client = stack.admin_client()
+        try:
+            cameras = client.get("/api/v1/cameras").json()["cameras"]
+            saved = next(cam for cam in cameras if cam["entity_id"] == ENTITY_ID)
+            assert saved["outdoor"] is True
+            assert saved["selected_user_ids"] == [inactive_child_id]
+        finally:
+            client.close()
+
+        inactive_child_chip.click()
+        card.locator(".camera-mode-btn", has_text="Indoor").click()
+        card.locator("button.camera-save-btn").click()
+        page.locator(
+            "#cameras-settings-list .camera-save-status",
+            has_text="Saved. Server shows: Indoor; Nobody can see it yet.",
+        ).wait_for(timeout=10000)
+        browser.close()
+
+    assert not page_errors, f"unexpected page errors: {page_errors}"
+
+
+def test_persistent_snapshot_404_backs_off_across_tile_recreation(camera_stack: Stack):
+    stack = camera_stack
+    adult_id = create_user(stack, ADULT_USER, ADULT_PASSWORD, ADULT_NAME, "adult")
+    select_camera_users(stack, [adult_id])
+    page_errors: list[str] = []
+    snapshot_requests: list[str] = []
+
+    def not_found(route):
+        if route.request.method == "GET":
+            snapshot_requests.append(route.request.url)
+            route.fulfill(
+                status=404,
+                content_type="application/json",
+                body=json.dumps({"error": "not_found", "message": "camera not found"}),
+            )
+        else:
+            route.continue_()
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True, args=["--no-sandbox"])
+        page = browser.new_page()
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+        login_app(page, stack.base_url, ADULT_USER, ADULT_PASSWORD)
+        page.locator("#nav-cameras").wait_for(state="visible", timeout=15000)
+        page.route("**/api/v1/sites/*/cameras/*/snapshot", not_found)
+        page.locator("#nav-cameras").click()
+        page.wait_for_selector("#page-cameras:not([hidden])", timeout=5000)
+        tile = page.locator("#cameras-grid .camera-tile", has_text=CAMERA_NAME)
+        tile.wait_for(timeout=10000)
+        page.locator("#cameras-grid .camera-tile-status", has_text="Picture unavailable").wait_for(
+            timeout=5000
+        )
+        assert page.locator("#cameras-grid img[src]").count() == 0
+        page.wait_for_timeout(1800)
+        assert len(snapshot_requests) == 1, snapshot_requests
+
+        # Logout clears the per-camera backoff; signing in again retries once.
+        page.locator("#logout-btn").click()
+        page.wait_for_selector("#login-view:not([hidden])", timeout=10000)
+        page.locator("#login-username").fill(ADULT_USER)
+        page.locator("#login-password").fill(ADULT_PASSWORD)
+        page.locator("#login-submit").click()
+        page.locator("#app-shell:not([hidden])").wait_for(timeout=10000)
+        page.locator("#nav-cameras").wait_for(state="visible", timeout=15000)
+        page.locator("#nav-cameras").click()
+        page.locator("#cameras-grid .camera-tile-status", has_text="Picture unavailable").wait_for(
+            timeout=10000
+        )
+        assert len(snapshot_requests) == 2, snapshot_requests
+        page.wait_for_timeout(1200)
+        assert len(snapshot_requests) == 2, snapshot_requests
         browser.close()
 
     assert not page_errors, f"unexpected page errors: {page_errors}"

@@ -1176,6 +1176,34 @@
     return { wasAdmin: wasAdmin, changed: wasAdmin !== nowAdmin };
   }
 
+  async function revalidateUiSession() {
+    try {
+      const user = await api("/api/v1/auth/me");
+      if (!state.user || state.user.id !== user.id) {
+        state.user = user;
+        enterApp();
+        return { user: user, userChanged: true, roleChanged: false };
+      }
+      const result = applySessionUser(user);
+      return { user: user, userChanged: false, roleChanged: result.changed };
+    } catch (err) {
+      if (err && err.status === 401) {
+        enterLoginView("Your session has expired. Please sign in again.", "error");
+        return null;
+      }
+      throw err;
+    }
+  }
+
+  function getCameraUiState() {
+    return {
+      loggedIn: !!state.user,
+      activePage: state.activePage,
+      settingsTab: state.settingsTab,
+      isAdmin: isAdmin()
+    };
+  }
+
   async function handleActionError(err) {
     if (err && err.status === 401) {
       enterLoginView("Your session has expired. Please sign in again.", "error");
@@ -5125,6 +5153,8 @@
         fetchAll: fetchAll,
         notify: notify,
         handleError: handleActionError,
+        revalidateSession: revalidateUiSession,
+        getUiState: getCameraUiState,
         onNoCameras: function () {
           if (state.activePage === "cameras") {
             switchPage("dashboards");

@@ -5,7 +5,6 @@
   const SNAPSHOT_INTERVAL_MS = 3000;
   const TICK_INTERVAL_MS = 500;
   const MAX_BACKOFF_MS = 30000;
-  const MAX_AUTO_RETRIES = 3;
   const KIND_LABELS = {
     adult: "Adult",
     child: "Child",
@@ -15,6 +14,8 @@
   let hooks = null;
   let initialized = false;
   let sessionGen = 0;
+  let recheckSeq = 0;
+  let snapshotBackoff = {};
 
   const permitted = {
     cameras: [],
@@ -98,6 +99,17 @@
       return " (guest)";
     }
     return "";
+  }
+
+  function inactiveSuffix(user) {
+    const parts = [];
+    if (user && user.kind === "child") {
+      parts.push("child");
+    } else if (user && user.kind === "guest") {
+      parts.push("guest");
+    }
+    parts.push("inactive");
+    return " (" + parts.join(", ") + ")";
   }
 
   function accountName(user) {
@@ -218,27 +230,25 @@
     }
   }
 
-  function pausePage() {
-    pageGen += 1;
-    if (tickTimer !== null) {
-      clearInterval(tickTimer);
-      tickTimer = null;
-    }
-    Object.keys(tiles).forEach(function (key) {
-      const tile = tiles[key];
-      abortTile(tile);
-      clearTilePicture(tile);
-      tile.nextAllowedAt = 0;
-      tile.failures = 0;
-      if (tile.statusEl) {
-        tile.statusEl.textContent = "Loading picture\u2026";
-      }
-    });
-  }
-
   function backoffDelay(failures) {
     const exponent = Math.max(1, Math.min(failures, 4));
     return Math.min(MAX_BACKOFF_MS, SNAPSHOT_INTERVAL_MS * Math.pow(2, exponent));
+  }
+
+  function resetSnapshotBackoff() {
+    snapshotBackoff = {};
+  }
+
+  function recordSnapshotFailure(tile) {
+    const previous = snapshotBackoff[tile.key];
+    const failures = (previous && typeof previous.failures === "number" ? previous.failures : 0) + 1;
+    const nextAllowedAt = Date.now() + backoffDelay(failures);
+    snapshotBackoff[tile.key] = {
+      failures: failures,
+      nextAllowedAt: nextAllowedAt
+    };
+    tile.failures = failures;
+    tile.nextAllowedAt = nextAllowedAt;
   }
 
   function handleImageError(tile) {
@@ -246,8 +256,7 @@
       return;
     }
     clearTilePicture(tile);
-    tile.failures += 1;
-    tile.nextAllowedAt = Date.now() + backoffDelay(tile.failures);
+    recordSnapshotFailure(tile);
     if (tile.statusEl) {
       tile.statusEl.textContent = "Picture unavailable";
     }
@@ -255,6 +264,8 @@
 
   function createTile(camera) {
     const key = cameraKey(camera.site_id, camera.entity_id);
+    const backoff = snapshotBackoff[key] || null;
+    const waiting = !!(backoff && backoff.nextAllowedAt > Date.now());
     const tile = {
       key: key,
       camera: camera,
@@ -265,8 +276,8 @@
       objectUrl: null,
       hasPicture: false,
       updatedAt: 0,
-      failures: 0,
-      nextAllowedAt: 0,
+      failures: backoff ? backoff.failures : 0,
+      nextAllowedAt: backoff ? backoff.nextAllowedAt : 0,
       img: null,
       nameEl: null,
       statusEl: null,
@@ -282,7 +293,9 @@
       handleImageError(tile);
     });
     const nameEl = el("h3", { class: "camera-tile-name" }, name);
-    const statusEl = el("p", { class: "camera-tile-status" }, "Loading picture\u2026");
+    const statusEl = el("p", {
+      class: "camera-tile-status"
+    }, waiting ? "Picture unavailable" : "Loading picture\u2026");
     const caption = el("figcaption", { class: "camera-tile-caption" }, nameEl, statusEl);
     const media = el("div", { class: "camera-tile-media" }, img);
     tile.img = img;
@@ -310,6 +323,7 @@
         return null;
       }
       if (response.status === 401 || response.status === 404) {
+        recordSnapshotFailure(tile);
         removeTile(tile);
         refreshPermitted();
         return null;
@@ -338,6 +352,7 @@
       tile.img.hidden = false;
       tile.hasPicture = true;
       tile.updatedAt = Date.now();
+      delete snapshotBackoff[tile.key];
       tile.failures = 0;
       tile.nextAllowedAt = Date.now() + SNAPSHOT_INTERVAL_MS;
       if (tile.statusEl) {
@@ -358,8 +373,7 @@
         return;
       }
       clearTilePicture(tile);
-      tile.failures += 1;
-      tile.nextAllowedAt = Date.now() + backoffDelay(tile.failures);
+      recordSnapshotFailure(tile);
       if (tile.statusEl) {
         tile.statusEl.textContent = "Picture unavailable";
       }
@@ -500,17 +514,17 @@
 
   // --- admin camera settings ----------------------------------------------
 
-  function effectiveStateFromCamera(camera, activeUsers, usersById) {
+  function effectiveStateFromCamera(camera, usersById) {
     const outdoor = !!camera.outdoor;
     const selected = new Set();
     const rawIds = Array.isArray(camera.selected_user_ids) ? camera.selected_user_ids : [];
     rawIds.forEach(function (rawId) {
       const id = String(rawId);
       const user = usersById[id];
-      if (!user || !user.is_active) {
+      if (!user) {
         return;
       }
-      if (!outdoor && user.kind !== "adult") {
+      if (user.is_active && !outdoor && user.kind !== "adult") {
         return;
       }
       selected.add(id);
@@ -538,10 +552,10 @@
     card.draftSelected.forEach(function (rawId) {
       const id = String(rawId);
       const user = card.usersById[id];
-      if (!user || !user.is_active) {
+      if (!user) {
         return;
       }
-      if (!card.draftOutdoor && user.kind !== "adult") {
+      if (user.is_active && !card.draftOutdoor && user.kind !== "adult") {
         return;
       }
       ids.push(id);
@@ -569,23 +583,6 @@
     return equal;
   }
 
-  function sameBody(a, b) {
-    if (!!a.outdoor !== !!b.outdoor) {
-      return false;
-    }
-    const left = a.selected_user_ids.slice().sort();
-    const right = b.selected_user_ids.slice().sort();
-    if (left.length !== right.length) {
-      return false;
-    }
-    for (let i = 0; i < left.length; i += 1) {
-      if (left[i] !== right[i]) {
-        return false;
-      }
-    }
-    return true;
-  }
-
   function sameRawBody(raw, body) {
     if (!!raw.outdoor !== !!body.outdoor) {
       return false;
@@ -603,10 +600,28 @@
     return true;
   }
 
-  function describeRawBody(raw) {
+  function describeRawBody(raw, card) {
     const mode = raw.outdoor ? "Outdoor" : "Indoor";
-    const count = raw.ids.length;
-    const audience = count === 0 ? "Nobody can see it yet" : count + " can see it";
+    let visible = 0;
+    let inactive = 0;
+    raw.ids.forEach(function (id) {
+      const user = card && card.usersById ? card.usersById[id] : null;
+      if (!user) {
+        return;
+      }
+      if (!user.is_active) {
+        inactive += 1;
+        return;
+      }
+      if (!raw.outdoor && user.kind !== "adult") {
+        return;
+      }
+      visible += 1;
+    });
+    let audience = visible === 0 ? "Nobody can see it yet" : visible + " can see it";
+    if (inactive > 0) {
+      audience += " (" + inactive + " inactive selected)";
+    }
     return mode + "; " + audience;
   }
 
@@ -629,7 +644,17 @@
     if (!card || !card.summaryEl) {
       return;
     }
-    const count = card.draftSelected.size;
+    let count = 0;
+    card.draftSelected.forEach(function (id) {
+      const user = card.usersById[id];
+      if (!user || !user.is_active) {
+        return;
+      }
+      if (!card.draftOutdoor && user.kind !== "adult") {
+        return;
+      }
+      count += 1;
+    });
     card.summaryEl.textContent = count === 0 ? "Nobody can see it yet" : count + " can see it";
   }
 
@@ -637,6 +662,13 @@
     card.modeButtons.indoor.setAttribute("aria-pressed", card.draftOutdoor ? "false" : "true");
     card.modeButtons.outdoor.setAttribute("aria-pressed", card.draftOutdoor ? "true" : "false");
     card.chips.forEach(function (entry) {
+      if (entry.inactive) {
+        const selectedInactive = card.draftSelected.has(entry.id);
+        entry.button.disabled = false;
+        entry.button.setAttribute("aria-pressed", selectedInactive ? "true" : "false");
+        entry.reason.hidden = true;
+        return;
+      }
       const disallowed = !card.draftOutdoor && (entry.user.kind === "child" || entry.user.kind === "guest");
       if (disallowed) {
         card.draftSelected.delete(entry.id);
@@ -668,12 +700,9 @@
     }
   }
 
-  function sendSave(card, isAuto) {
+  function sendSave(card) {
     if (!card || card.removed || !hooks) {
       return;
-    }
-    if (!isAuto) {
-      card.autoRetries = 0;
     }
     card.latestSaveSeq += 1;
     const seq = card.latestSaveSeq;
@@ -683,9 +712,7 @@
     card.inFlight += 1;
     card.reconcileToken += 1;
     setCardStatus(card, "Saving\u2026");
-    if (!isAuto) {
-      setCardError(card, "");
-    }
+    setCardError(card, "");
     const path = "/api/v1/sites/" + encodeURIComponent(String(card.camera.site_id)) +
       "/cameras/" + encodeURIComponent(String(card.camera.entity_id));
     hooks.api(path, { method: "PUT", body: body }).then(function () {
@@ -751,26 +778,28 @@
       return;
     }
     const raw = rawStateFromCamera(row);
-    card.serverState = effectiveStateFromCamera(row, card.activeUsers, card.usersById);
+    card.serverState = effectiveStateFromCamera(row, card.usersById);
     const currentBody = buildRequestBody(card);
+    function showServerState() {
+      card.draftOutdoor = card.serverState.outdoor;
+      card.draftSelected = new Set(card.serverState.selected);
+      syncCardControls(card);
+    }
     if (latestOutcome && !latestOutcome.ok) {
-      if (sameBody(latestOutcome.body, currentBody)) {
-        card.draftOutdoor = card.serverState.outdoor;
-        card.draftSelected = new Set(card.serverState.selected);
-        syncCardControls(card);
-      }
+      showServerState();
+      card.confirmedMessage = "";
       setCardStatus(card, "Not saved");
       setCardError(card, "Save failed: " + latestOutcome.error);
       return;
     }
     if (!latestOutcome) {
+      showServerState();
       setCardStatus(card, "Not saved");
       setCardError(card, "Save could not be verified.");
       return;
     }
     if (sameRawBody(raw, currentBody)) {
-      card.autoRetries = 0;
-      card.confirmedMessage = "Saved. Server shows: " + describeRawBody(raw) + ".";
+      card.confirmedMessage = "Saved. Server shows: " + describeRawBody(raw, card) + ".";
       setCardError(card, "");
       setCardStatus(card, card.confirmedMessage);
       if (hooks.notify) {
@@ -779,18 +808,14 @@
       refreshPermitted();
       return;
     }
-    if (sameBody(latestOutcome.body, currentBody) && card.autoRetries < MAX_AUTO_RETRIES) {
-      card.autoRetries += 1;
-      sendSave(card, true);
-      return;
-    }
-    if (!sameBody(latestOutcome.body, currentBody)) {
-      setCardError(card, "");
-      setCardStatus(card, "Unsaved changes");
-      return;
-    }
+    showServerState();
+    card.confirmedMessage = "";
     setCardStatus(card, "Not saved");
-    setCardError(card, "Save was not confirmed by the server. Server state: " + describeRawBody(raw) + ".");
+    setCardError(
+      card,
+      "Save was not confirmed by the server. The card now shows the server's actual state: " +
+        describeRawBody(raw, card) + ". Choose accounts and press Save again."
+    );
   }
 
   function resetSettings() {
@@ -809,7 +834,7 @@
 
   function renderCameraCard(parent, camera, activeUsers, usersById, gen) {
     const name = camera.name || "Camera";
-    const serverState = effectiveStateFromCamera(camera, activeUsers, usersById);
+    const serverState = effectiveStateFromCamera(camera, usersById);
     const card = {
       generation: gen,
       camera: camera,
@@ -826,7 +851,6 @@
       outcomes: {},
       inFlight: 0,
       reconcileToken: 0,
-      autoRetries: 0,
       removed: false,
       confirmedMessage: "",
       chips: [],
@@ -913,14 +937,67 @@
         id: id,
         button: button,
         reason: reason,
-        reasonText: reasonText
+        reasonText: reasonText,
+        inactive: false
+      });
+    });
+
+    const inactiveSelected = [];
+    const seenInactive = {};
+    const storedIds = Array.isArray(camera.selected_user_ids) ? camera.selected_user_ids : [];
+    storedIds.forEach(function (rawId) {
+      const id = String(rawId);
+      if (seenInactive[id]) {
+        return;
+      }
+      const user = usersById[id];
+      if (!user || user.is_active) {
+        return;
+      }
+      seenInactive[id] = true;
+      inactiveSelected.push(user);
+    });
+    inactiveSelected.sort(function (a, b) {
+      return accountName(a).toLowerCase().localeCompare(accountName(b).toLowerCase());
+    });
+    inactiveSelected.forEach(function (user) {
+      const id = String(user.id);
+      const label = accountName(user) + inactiveSuffix(user);
+      const button = el("button", {
+        type: "button",
+        class: "chip-toggle chip-inactive",
+        "aria-pressed": "false",
+        title: "Inactive account; press to remove this stored selection"
+      }, label);
+      const reason = el("span", { class: "chip-reason", hidden: true });
+      const wrap = el("div", { class: "account-chip-wrap" }, button, reason);
+      button.addEventListener("click", function () {
+        if (card.removed) {
+          return;
+        }
+        if (card.draftSelected.has(id)) {
+          card.draftSelected.delete(id);
+        } else {
+          card.draftSelected.add(id);
+        }
+        syncCardControls(card);
+        markCardEdited(card);
+      });
+      chipRow.appendChild(wrap);
+      card.chips.push({
+        user: user,
+        id: id,
+        button: button,
+        reason: reason,
+        reasonText: "",
+        inactive: true
       });
     });
 
     const summary = el("p", { class: "camera-summary", "aria-live": "polite" });
     const saveButton = el("button", { type: "button", class: "btn primary camera-save-btn" }, "Save");
     saveButton.addEventListener("click", function () {
-      sendSave(card, false);
+      sendSave(card);
     });
     const statusEl = el("p", { class: "camera-save-status", role: "status", "aria-live": "polite" });
     const errorEl = el("p", { class: "form-error camera-save-error", role: "alert", hidden: true });
@@ -976,12 +1053,15 @@
       if (!cameraData || !Array.isArray(cameraData.cameras)) {
         throw new Error("Unexpected response from server.");
       }
-      const activeUsers = (Array.isArray(users) ? users : []).filter(function (user) {
+      const allUsers = Array.isArray(users) ? users : [];
+      const activeUsers = allUsers.filter(function (user) {
         return user && user.is_active;
       });
       const usersById = {};
-      activeUsers.forEach(function (user) {
-        usersById[String(user.id)] = user;
+      allUsers.forEach(function (user) {
+        if (user) {
+          usersById[String(user.id)] = user;
+        }
       });
       settings.activeUsers = activeUsers;
       settings.usersById = usersById;
@@ -1016,15 +1096,74 @@
 
   // --- lifecycle -----------------------------------------------------------
 
-  function resetAll() {
-    sessionGen += 1;
+  function getCameraUiState() {
+    if (hooks && typeof hooks.getUiState === "function") {
+      return hooks.getUiState();
+    }
+    return null;
+  }
+
+  function clearPermittedCache() {
     permitted.requestId += 1;
     permitted.cameras = [];
     permitted.loaded = false;
     hideCamerasNav();
+  }
+
+  function clearCameraContent() {
     pageActive = false;
     stopPage(true);
     resetSettings();
+    clearPermittedCache();
+  }
+
+  async function recheckOnVisible() {
+    if (!initialized || !hooks) {
+      return;
+    }
+    const seq = ++recheckSeq;
+    clearCameraContent();
+    const uiBefore = getCameraUiState();
+    if (!uiBefore || !uiBefore.loggedIn) {
+      return;
+    }
+    if (typeof hooks.revalidateSession !== "function") {
+      return;
+    }
+    let result = null;
+    try {
+      result = await hooks.revalidateSession();
+    } catch (err) {
+      if (seq !== recheckSeq) {
+        return;
+      }
+      if (hooks.notify) {
+        hooks.notify("Could not verify camera access: " + errorMessage(err), "error");
+      }
+      return;
+    }
+    if (seq !== recheckSeq || !result) {
+      return;
+    }
+    if (result.userChanged) {
+      return;
+    }
+    const ui = getCameraUiState();
+    if (!ui || !ui.loggedIn) {
+      return;
+    }
+    pageActive = ui.activePage === "cameras";
+    refreshPermitted();
+    if (ui.activePage === "settings" && ui.settingsTab === "cameras" && ui.isAdmin) {
+      loadSettings();
+    }
+  }
+
+  function resetAll() {
+    sessionGen += 1;
+    recheckSeq += 1;
+    resetSnapshotBackoff();
+    clearCameraContent();
   }
 
   function onEnterApp() {
@@ -1037,26 +1176,26 @@
 
   function onLogoutStarted() {
     sessionGen += 1;
-    permitted.requestId += 1;
-    pageActive = false;
-    stopPage(true);
+    recheckSeq += 1;
+    resetSnapshotBackoff();
+    clearCameraContent();
   }
 
   function onPageChange(page) {
+    recheckSeq += 1;
     if (page !== "cameras") {
       pageActive = false;
       stopPage(true);
       return;
     }
-    if (!isPermitted()) {
-      pageActive = false;
-      stopPage(true);
+    if (!hooks) {
       return;
     }
     pageActive = true;
-    syncTiles();
+    stopPage(true);
+    clearPermittedCache();
     if (!document.hidden) {
-      startPage();
+      refreshPermitted();
     }
   }
 
@@ -1067,20 +1206,31 @@
     }
     initialized = true;
     document.addEventListener("visibilitychange", function () {
-      if (!pageActive) {
+      if (!initialized) {
         return;
       }
       if (document.hidden) {
-        pausePage();
+        recheckSeq += 1;
+        clearCameraContent();
       } else {
-        startPage();
+        recheckOnVisible();
+      }
+    });
+    window.addEventListener("pageshow", function () {
+      if (!initialized) {
+        return;
+      }
+      const ui = getCameraUiState();
+      if (ui && ui.loggedIn) {
+        recheckOnVisible();
       }
     });
     window.addEventListener("pagehide", function () {
-      if (pageActive) {
-        pageActive = false;
-        stopPage(true);
+      if (!initialized) {
+        return;
       }
+      recheckSeq += 1;
+      clearCameraContent();
     });
   }
 
