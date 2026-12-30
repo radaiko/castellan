@@ -247,7 +247,7 @@ def test_camera_settings_permissions_pictures_revocation_and_logout(camera_stack
         card.wait_for(timeout=10000)
         card_text = card.inner_text()
         assert SITE_NAME in card_text
-        for forbidden in (ENTITY_ID, SITE_ID, "/api/", "http://", "https://"):
+        for forbidden in (SITE_ID, "/api/", "http://", "https://"):
             assert forbidden not in card_text, (forbidden, card_text)
 
         adult_chip = card.locator(".chip-toggle", has_text=ADULT_NAME)
@@ -1164,16 +1164,16 @@ def test_stored_child_selection_is_announced_before_a_save_removes_it(camera_sta
         browser.close()
 
 
-def test_same_named_accounts_and_cameras_can_be_told_apart(camera_stack: Stack):
+def test_look_alike_accounts_and_cameras_can_be_told_apart(camera_stack: Stack):
     stack = camera_stack
     create_user(stack, "alex.one", ADULT_PASSWORD, "Alex", "adult")
-    create_user(stack, "alex.two", ADULT_PASSWORD, "Alex", "adult")
+    create_user(stack, "alex.two", ADULT_PASSWORD, "Alex ", "adult")
     conn = sqlite3.connect(stack.db_path, timeout=10)
     try:
         conn.execute(
             "INSERT INTO entities (site_id, entity_id, domain, friendly_name, state, device_id) "
             "VALUES (?, 'camera.second', 'camera', ?, 'idle', ?)",
-            (SITE_ID, CAMERA_NAME, DEVICE_ID),
+            (SITE_ID, CAMERA_NAME + " ", DEVICE_ID),
         )
         conn.execute(
             "INSERT INTO cameras (site_id, entity_id, device_id, outdoor) "

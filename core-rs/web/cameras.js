@@ -35,9 +35,7 @@
     generation: 0,
     cards: {},
     activeUsers: [],
-    usersById: {},
-    sharedAccountNames: new Set(),
-    sharedCameraNames: new Set()
+    usersById: {}
   };
 
   function byId(id) {
@@ -125,31 +123,9 @@
     return user && user.username ? String(user.username) : "Account";
   }
 
-  // Names two entries share, ignoring case and surrounding space.
-  function sharedNames(items, nameOf) {
-    const seen = {};
-    const shared = new Set();
-    items.forEach(function (item) {
-      const key = nameOf(item).trim().toLowerCase();
-      if (seen[key]) {
-        shared.add(key);
-      }
-      seen[key] = true;
-    });
-    return shared;
-  }
-
-  // Accounts that would otherwise look the same also show their username.
+  // Display names can look alike, so the unique username is always shown too.
   function accountName(user) {
-    const name = baseAccountName(user);
-    if (settings.sharedAccountNames.has(name.trim().toLowerCase())) {
-      return name + " (@" + String(user.username) + ")";
-    }
-    return name;
-  }
-
-  function cameraTitle(camera) {
-    return String(camera.name || "Camera") + "\u0000" + String(camera.site_name || "");
+    return baseAccountName(user) + " (@" + String(user.username) + ")";
   }
 
   function reportActionError(err) {
@@ -969,10 +945,8 @@
     const li = el("li", { class: "card camera-settings-card" });
     li.appendChild(el("h3", null, name));
     li.appendChild(el("p", { class: "meta" }, "Site: " + (camera.site_name ? String(camera.site_name) : "Unknown site")));
-    // Cameras with the same name on the same site need their ID to be told apart.
-    if (settings.sharedCameraNames.has(cameraTitle(camera).trim().toLowerCase())) {
-      li.appendChild(el("p", { class: "meta" }, "ID: " + String(camera.entity_id)));
-    }
+    // Camera names can look alike; the ID tells them apart before access is given.
+    li.appendChild(el("p", { class: "meta" }, "ID: " + String(camera.entity_id)));
 
     const modeLabel = el("p", { class: "camera-field-label" }, "Camera location");
     const modeGroup = el("div", {
@@ -1183,8 +1157,6 @@
       settings.activeUsers = activeUsers;
       settings.usersById = usersById;
       const cameras = cameraData.cameras;
-      settings.sharedAccountNames = sharedNames(allUsers.filter(Boolean), baseAccountName);
-      settings.sharedCameraNames = sharedNames(cameras, cameraTitle);
       clearNode(container);
       if (!cameras.length) {
         container.appendChild(el("p", { class: "status" }, "No cameras found. Run a site sync to load cameras."));
