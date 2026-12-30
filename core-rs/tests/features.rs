@@ -1192,6 +1192,18 @@ async fn bucket_roles_are_explicit_no_inheritance_and_removal_hides() {
     std::env::set_var(ENV_NAME, HA_TOKEN);
     let w = setup_world().await;
 
+    // Bucket roles control device visibility, but a device carrying a camera
+    // also needs a camera selection; select Alice for dev3's camera first.
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::PUT,
+        &format!("/api/v1/sites/{}/cameras/camera.garage", w.site1),
+        Some(&w.admin_cookie),
+        Some(json!({ "outdoor": false, "selected_user_ids": [w.alice_id] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
     let parent = create_bucket(&w.h, &w.admin_cookie, "Radlingmayr", None).await;
     let child = create_bucket(&w.h, &w.admin_cookie, "Camera", Some(&parent)).await;
     let (status, body) = set_device_bucket(&w.h, &w.admin_cookie, &w.site1, "dev3", &child).await;
@@ -1314,6 +1326,35 @@ async fn bucket_roles_are_explicit_no_inheritance_and_removal_hides() {
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, _, alice_devs) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/devices", w.site1),
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(alice_devs["total"], 0);
+    // The selected camera entity is still visible without a bucket role, so
+    // its site remains listed until the camera selection is also removed.
+    let (_, _, alice_sites) = call(
+        &w.h.app,
+        Method::GET,
+        "/api/v1/sites",
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(alice_sites["total"], 1);
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::PUT,
+        &format!("/api/v1/sites/{}/cameras/camera.garage", w.site1),
+        Some(&w.admin_cookie),
+        Some(json!({ "outdoor": false, "selected_user_ids": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     let (_, _, alice_sites) = call(
         &w.h.app,
         Method::GET,
@@ -7297,6 +7338,18 @@ async fn bucket_group_roles_do_not_inherit_parent_child_and_delete_reads_back() 
     let _env = ENV_LOCK.lock().await;
     std::env::set_var(ENV_NAME, HA_TOKEN);
     let w = setup_world().await;
+
+    // Select Alice for dev3's camera so only bucket roles determine whether
+    // dev3 is visible in this test.
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::PUT,
+        &format!("/api/v1/sites/{}/cameras/camera.garage", w.site1),
+        Some(&w.admin_cookie),
+        Some(json!({ "outdoor": false, "selected_user_ids": [w.alice_id] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 
     let parent = create_bucket(&w.h, &w.admin_cookie, "Group Parent", None).await;
     let child = create_bucket(&w.h, &w.admin_cookie, "Group Child", Some(&parent)).await;

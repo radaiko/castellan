@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
-use sqlx::Row;
+use sqlx::{QueryBuilder, Row, Sqlite};
 
 use crate::connector;
 use crate::dashboards::DashboardScope;
@@ -117,25 +117,19 @@ async fn visible_entities(
     user: &UserView,
     domain: &str,
 ) -> Result<Vec<(String, String, String)>, AppError> {
-    // Same rule as single bindings: admins see everything present; others need
-    // a direct or group role on the bucket of a present device.
-    let rows = sqlx::query(
+    // Same shared visibility rule as REST/MCP/live: camera entities follow the
+    // camera rule only; other entities need a present visible device.
+    let mut qb = QueryBuilder::<Sqlite>::new(
         "SELECT e.site_id AS site_id, e.entity_id AS entity_id, \
-                COALESCE(e.friendly_name, e.entity_id) AS name \
-         FROM entities e \
-         LEFT JOIN devices d ON d.site_id = e.site_id AND d.device_id = e.device_id \
-         WHERE e.domain = ?1 AND COALESCE(d.absent, 0) = 0 AND (?2 OR (d.device_id IS NOT NULL AND ( \
-             EXISTS (SELECT 1 FROM bucket_user_roles r \
-                     WHERE r.bucket_id = d.bucket_id AND r.user_id = ?3) \
-             OR EXISTS (SELECT 1 FROM bucket_group_roles g \
-                        JOIN group_members m ON m.group_id = g.group_id \
-                        WHERE g.bucket_id = d.bucket_id AND m.user_id = ?3))))",
-    )
-    .bind(domain)
-    .bind(user.is_admin)
-    .bind(&user.id)
-    .fetch_all(&state.pool)
-    .await?;
+         COALESCE(e.friendly_name, e.entity_id) AS name \
+         FROM entities e WHERE e.domain = ",
+    );
+    qb.push_bind(domain).push(
+        " AND NOT EXISTS (SELECT 1 FROM devices d \
+             WHERE d.site_id = e.site_id AND d.device_id = e.device_id AND d.absent = 1) AND ",
+    );
+    crate::visibility::push_entity_visible(&mut qb, user.is_admin, &user.id);
+    let rows = qb.build().fetch_all(&state.pool).await?;
     rows.iter()
         .map(|row| {
             Ok((

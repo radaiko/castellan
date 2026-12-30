@@ -3,6 +3,7 @@
 pub mod api_tokens;
 pub mod auth;
 pub mod buckets;
+pub mod cameras;
 pub mod dashboards;
 pub mod groups;
 pub mod mcp;
@@ -187,6 +188,19 @@ pub fn router(state: AppState) -> Router {
                 .delete(sites::delete_site),
         )
         .route("/api/v1/sites/{id}/sync", post(sites::trigger_sync))
+        .route("/api/v1/cameras", get(cameras::list_all_cameras))
+        .route(
+            "/api/v1/cameras/permitted",
+            get(cameras::list_permitted_cameras),
+        )
+        .route(
+            "/api/v1/sites/{id}/cameras/{entity_id}",
+            put(cameras::update_camera),
+        )
+        .route(
+            "/api/v1/sites/{id}/cameras/{entity_id}/snapshot",
+            get(cameras::camera_snapshot),
+        )
         .route("/api/v1/sites/{id}/entities", get(sites::list_entities))
         .route("/api/v1/sites/{id}/areas", get(sites::list_areas))
         .route("/api/v1/sites/{id}/devices", get(sites::list_devices))

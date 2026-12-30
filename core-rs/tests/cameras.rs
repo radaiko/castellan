@@ -1,0 +1,1766 @@
+//! End-to-end camera access tests: user kinds, per-camera selection, sync
+//! resets, every read path and the permission-checked snapshot relay.
+//! Source-available, All Rights Reserved (see LICENSE).
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+
+use axum::body::Body;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path as AxumPath, State};
+use axum::http::header::{self, HeaderMap};
+use axum::http::{Method, Request, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::Router;
+use castellan_core::{auth, config::Config, db, routes, state::AppState};
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use sqlx::SqlitePool;
+use tempfile::TempDir;
+use tokio::sync::Notify;
+use tower::ServiceExt;
+
+const ADMIN_USER: &str = "owner";
+const ADMIN_PASSWORD: &str = "correct horse battery staple";
+const USER_PASSWORD: &str = "another long password 42";
+const HA_TOKEN: &str = "ha-camera-test-token-81c2";
+
+struct CameraGate {
+    arrived: Notify,
+    release: Notify,
+}
+
+// --- mock Home Assistant ---------------------------------------------------
+
+struct MockHa {
+    token: String,
+    states: Vec<Value>,
+    entity_registry: Vec<Value>,
+    device_registry: Vec<Value>,
+    area_registry: Vec<Value>,
+    floor_registry: Vec<Value>,
+    camera_status: u16,
+    camera_content_type: String,
+    camera_body: Vec<u8>,
+    camera_redirect: Option<String>,
+    camera_gate: Option<Arc<CameraGate>>,
+    camera_hits: usize,
+    history_hits: usize,
+    service_calls: Vec<Value>,
+}
+
+impl MockHa {
+    fn new() -> Self {
+        Self {
+            token: HA_TOKEN.to_string(),
+            states: vec![
+                json!({ "entity_id": "camera.front", "state": "idle",
+                    "attributes": { "friendly_name": "Front Door Cam" },
+                    "last_updated": "2026-12-22T10:00:00+00:00" }),
+                json!({ "entity_id": "sensor.motion", "state": "on",
+                    "attributes": { "friendly_name": "Front Motion" },
+                    "last_updated": "2026-12-22T10:00:01+00:00" }),
+                json!({ "entity_id": "switch.cam_light", "state": "off",
+                    "attributes": { "friendly_name": "Camera Light" },
+                    "last_updated": "2026-12-22T10:00:02+00:00" }),
+                json!({ "entity_id": "light.hall", "state": "on",
+                    "attributes": { "friendly_name": "Kitchen Light" },
+                    "last_updated": "2026-12-22T10:00:03+00:00" }),
+            ],
+            entity_registry: vec![
+                json!({ "entity_id": "camera.front", "device_id": "dev1" }),
+                json!({ "entity_id": "sensor.motion", "device_id": "dev1" }),
+                json!({ "entity_id": "switch.cam_light", "device_id": "dev1" }),
+                json!({ "entity_id": "light.hall", "device_id": "dev2" }),
+            ],
+            device_registry: vec![
+                json!({ "id": "dev1", "name": "Front Camera Device", "area_id": "hall" }),
+                json!({ "id": "dev2", "name": "Kitchen Light", "area_id": "kitchen" }),
+            ],
+            area_registry: vec![
+                json!({ "area_id": "hall", "name": "Hall", "floor_id": "ground" }),
+                json!({ "area_id": "kitchen", "name": "Kitchen", "floor_id": "ground" }),
+            ],
+            floor_registry: vec![json!({ "floor_id": "ground", "name": "Ground floor" })],
+            camera_status: 200,
+            camera_content_type: "image/png".to_string(),
+            camera_body: b"test-png-still-bytes".to_vec(),
+            camera_redirect: None,
+            camera_gate: None,
+            camera_hits: 0,
+            history_hits: 0,
+            service_calls: Vec::new(),
+        }
+    }
+
+    fn remove_camera(&mut self) {
+        self.states.retain(|s| s["entity_id"] != "camera.front");
+        self.entity_registry
+            .retain(|e| e["entity_id"] != "camera.front");
+    }
+
+    fn restore_camera(&mut self, device_id: &str) {
+        if !self.states.iter().any(|s| s["entity_id"] == "camera.front") {
+            self.states.push(json!({
+                "entity_id": "camera.front", "state": "idle",
+                "attributes": { "friendly_name": "Front Door Cam" },
+                "last_updated": "2026-12-22T10:00:00+00:00"
+            }));
+        }
+        if !self
+            .entity_registry
+            .iter()
+            .any(|e| e["entity_id"] == "camera.front")
+        {
+            self.entity_registry
+                .push(json!({ "entity_id": "camera.front", "device_id": device_id }));
+        }
+        if !self.device_registry.iter().any(|d| d["id"] == device_id) {
+            self.device_registry
+                .push(json!({ "id": device_id, "name": "Replaced Camera Device" }));
+        }
+    }
+
+    fn change_camera_device(&mut self, device_id: &str) {
+        for entry in &mut self.entity_registry {
+            if entry["entity_id"] == "camera.front" {
+                entry["device_id"] = json!(device_id);
+            }
+        }
+        if !self.device_registry.iter().any(|d| d["id"] == device_id) {
+            self.device_registry
+                .push(json!({ "id": device_id, "name": "Replaced Camera Device" }));
+        }
+    }
+}
+
+fn text_response(message: Value) -> Message {
+    Message::Text(message.to_string().into())
+}
+
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    State(mock): State<Arc<Mutex<MockHa>>>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_ws(socket, mock))
+}
+
+async fn handle_ws(mut socket: WebSocket, mock: Arc<Mutex<MockHa>>) {
+    let token = { mock.lock().unwrap().token.clone() };
+    if socket
+        .send(text_response(json!({ "type": "auth_required" })))
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let mut authed = false;
+    while let Some(Ok(msg)) = socket.recv().await {
+        let Message::Text(text) = msg else { continue };
+        let Ok(value) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        match value.get("type").and_then(Value::as_str) {
+            Some("auth") => {
+                if value.get("access_token").and_then(Value::as_str) == Some(token.as_str()) {
+                    authed = true;
+                    if socket
+                        .send(text_response(json!({ "type": "auth_ok" })))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                } else {
+                    let _ = socket
+                        .send(text_response(json!({ "type": "auth_invalid" })))
+                        .await;
+                    return;
+                }
+            }
+            Some(cmd) if authed => {
+                let id = value.get("id").and_then(Value::as_u64).unwrap_or(0);
+                let result = {
+                    let m = mock.lock().unwrap();
+                    match cmd {
+                        "config/entity_registry/list" => json!(m.entity_registry.clone()),
+                        "config/device_registry/list" => json!(m.device_registry.clone()),
+                        "config/area_registry/list" => json!(m.area_registry.clone()),
+                        "config/floor_registry/list" => json!(m.floor_registry.clone()),
+                        _ => json!([]),
+                    }
+                };
+                let reply =
+                    json!({ "id": id, "type": "result", "success": true, "result": result });
+                if socket.send(text_response(reply)).await.is_err() {
+                    return;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn authorized(headers: &HeaderMap, token: &str) -> bool {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        == Some(format!("Bearer {token}").as_str())
+}
+
+async fn config_handler(State(mock): State<Arc<Mutex<MockHa>>>, headers: HeaderMap) -> Response {
+    let ok = {
+        let m = mock.lock().unwrap();
+        authorized(&headers, &m.token)
+    };
+    if !ok {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let body = json!({ "version": "2026.12.3", "location_name": "Camera Home" });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+async fn states_handler(State(mock): State<Arc<Mutex<MockHa>>>, headers: HeaderMap) -> Response {
+    let (ok, states) = {
+        let m = mock.lock().unwrap();
+        (authorized(&headers, &m.token), json!(m.states.clone()))
+    };
+    if !ok {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(states.to_string()))
+        .unwrap()
+}
+
+async fn state_handler(
+    State(mock): State<Arc<Mutex<MockHa>>>,
+    AxumPath(entity_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let (ok, state) = {
+        let m = mock.lock().unwrap();
+        (
+            authorized(&headers, &m.token),
+            m.states
+                .iter()
+                .find(|s| s["entity_id"] == entity_id.as_str())
+                .cloned(),
+        )
+    };
+    if !ok {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match state {
+        Some(state) => axum::Json(state).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn history_handler(State(mock): State<Arc<Mutex<MockHa>>>, headers: HeaderMap) -> Response {
+    let ok = {
+        let mut m = mock.lock().unwrap();
+        if authorized(&headers, &m.token) {
+            m.history_hits += 1;
+            true
+        } else {
+            false
+        }
+    };
+    if !ok {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    axum::Json(json!([[
+        { "state": "on", "last_changed": "2000-01-01T00:00:00+00:00" }
+    ]]))
+    .into_response()
+}
+
+async fn service_handler(
+    State(mock): State<Arc<Mutex<MockHa>>>,
+    AxumPath((domain, service)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> Response {
+    {
+        let mut m = mock.lock().unwrap();
+        if !authorized(&headers, &m.token) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        m.service_calls.push(json!({
+            "domain": domain,
+            "service": service,
+            "body": body,
+        }));
+    }
+    axum::Json(json!([])).into_response()
+}
+
+async fn camera_proxy_handler(
+    State(mock): State<Arc<Mutex<MockHa>>>,
+    AxumPath(entity_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let (ok, gate, status, content_type, body, redirect) = {
+        let mut m = mock.lock().unwrap();
+        let ok = authorized(&headers, &m.token) && entity_id == "camera.front";
+        if ok {
+            m.camera_hits += 1;
+        }
+        (
+            ok,
+            m.camera_gate.clone(),
+            m.camera_status,
+            m.camera_content_type.clone(),
+            m.camera_body.clone(),
+            m.camera_redirect.clone(),
+        )
+    };
+    if !ok {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if let Some(gate) = gate {
+        gate.arrived.notify_one();
+        gate.release.notified().await;
+    }
+    if let Some(location) = redirect {
+        return Response::builder()
+            .status(StatusCode::FOUND)
+            .header(header::LOCATION, location)
+            .body(Body::empty())
+            .unwrap();
+    }
+    Response::builder()
+        .status(StatusCode::from_u16(status).unwrap())
+        .header(header::CONTENT_TYPE, content_type)
+        .body(Body::from(body))
+        .unwrap()
+}
+
+struct MockServer {
+    addr: SocketAddr,
+    mock: Arc<Mutex<MockHa>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for MockServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl MockServer {
+    fn base_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+}
+
+async fn start_mock() -> MockServer {
+    let mock = Arc::new(Mutex::new(MockHa::new()));
+    let app = Router::new()
+        .route("/api/config", get(config_handler))
+        .route("/api/states", get(states_handler))
+        .route("/api/states/{entity_id}", get(state_handler))
+        .route("/api/history/period/{start}", get(history_handler))
+        .route("/api/services/{domain}/{service}", post(service_handler))
+        .route("/api/camera_proxy/{entity_id}", get(camera_proxy_handler))
+        .route("/api/websocket", get(ws_handler))
+        .with_state(mock.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    MockServer { addr, mock, task }
+}
+
+// --- app harness -----------------------------------------------------------
+
+struct Harness {
+    app: Router,
+    pool: SqlitePool,
+    _dir: TempDir,
+}
+
+async fn harness() -> Harness {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = Config::for_tests(dir.path().join("castellan-cameras.db"));
+    let pool = db::connect(&config.db_path).await.expect("db connect");
+    let app = routes::router(AppState::new(pool.clone(), config));
+    Harness {
+        app,
+        pool,
+        _dir: dir,
+    }
+}
+
+async fn call(
+    app: &Router,
+    method: Method,
+    path: &str,
+    cookie: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, HeaderMap, Value) {
+    let (status, headers, bytes) = call_bytes(app, method, path, cookie, body).await;
+    let value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).to_string()))
+    };
+    (status, headers, value)
+}
+
+async fn call_bytes(
+    app: &Router,
+    method: Method,
+    path: &str,
+    cookie: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let mut builder = Request::builder().method(method).uri(path);
+    if let Some(token) = cookie {
+        builder = builder.header(header::COOKIE, format!("__Host-castellan_session={token}"));
+    }
+    let request = match body {
+        Some(value) => builder
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(value.to_string()))
+            .expect("request"),
+        None => builder.body(Body::empty()).expect("request"),
+    };
+    let response = app.clone().oneshot(request).await.expect("response");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body")
+        .to_bytes()
+        .to_vec();
+    (status, headers, bytes)
+}
+
+async fn call_bearer_raw(
+    app: &Router,
+    method: Method,
+    path: &str,
+    bearer: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let mut builder = Request::builder().method(method).uri(path);
+    if let Some(token) = bearer {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let request = match body {
+        Some(value) => builder
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(value.to_string()))
+            .expect("request"),
+        None => builder.body(Body::empty()).expect("request"),
+    };
+    let response = app.clone().oneshot(request).await.expect("response");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body")
+        .to_bytes()
+        .to_vec();
+    (status, headers, bytes)
+}
+
+fn session_token(headers: &HeaderMap) -> String {
+    headers
+        .get(header::SET_COOKIE)
+        .expect("Set-Cookie")
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .split_once('=')
+        .unwrap()
+        .1
+        .to_string()
+}
+
+async fn login(app: &Router, username: &str, password: &str) -> String {
+    let (status, headers, body) = call(
+        app,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        Some(json!({ "username": username, "password": password })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "login failed: {body}");
+    session_token(&headers)
+}
+
+async fn bootstrap_admin(h: &Harness) -> String {
+    auth::bootstrap_admin(&h.pool, ADMIN_USER, ADMIN_PASSWORD)
+        .await
+        .expect("bootstrap");
+    login(&h.app, ADMIN_USER, ADMIN_PASSWORD).await
+}
+
+async fn create_user_with_kind(
+    h: &Harness,
+    admin: &str,
+    username: &str,
+    kind: &str,
+) -> (String, String) {
+    let (status, _, body) = call(
+        &h.app,
+        Method::POST,
+        "/api/v1/users",
+        Some(admin),
+        Some(json!({
+            "username": username,
+            "password": USER_PASSWORD,
+            "kind": kind
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create user failed: {body}");
+    assert_eq!(body["kind"], json!(kind));
+    let id = body["id"].as_str().unwrap().to_string();
+    let cookie = login(&h.app, username, USER_PASSWORD).await;
+    (id, cookie)
+}
+
+async fn patch_user(h: &Harness, admin: &str, user_id: &str, body: Value) -> (StatusCode, Value) {
+    let (status, _, value) = call(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/users/{user_id}"),
+        Some(admin),
+        Some(body),
+    )
+    .await;
+    (status, value)
+}
+
+async fn create_bucket(h: &Harness, admin: &str, name: &str) -> String {
+    let (status, _, body) = call(
+        &h.app,
+        Method::POST,
+        "/api/v1/buckets",
+        Some(admin),
+        Some(json!({ "name": name })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    body["id"].as_str().unwrap().to_string()
+}
+
+async fn set_device_bucket(h: &Harness, admin: &str, site: &str, device: &str, bucket: &str) {
+    let (status, _, body) = call(
+        &h.app,
+        Method::PUT,
+        &format!("/api/v1/sites/{site}/devices/{device}/bucket"),
+        Some(admin),
+        Some(json!({ "bucket_id": bucket })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+async fn set_bucket_role(h: &Harness, admin: &str, bucket: &str, user: &str, role: &str) {
+    let (status, _, body) = call(
+        &h.app,
+        Method::PUT,
+        &format!("/api/v1/buckets/{bucket}/users/{user}"),
+        Some(admin),
+        Some(json!({ "role": role })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+async fn create_group(h: &Harness, admin: &str, name: &str) -> String {
+    let (status, _, body) = call(
+        &h.app,
+        Method::POST,
+        "/api/v1/groups",
+        Some(admin),
+        Some(json!({ "name": name })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    body["id"].as_str().unwrap().to_string()
+}
+
+async fn add_group_member(h: &Harness, admin: &str, group: &str, user: &str) {
+    let (status, _, body) = call(
+        &h.app,
+        Method::PUT,
+        &format!("/api/v1/groups/{group}/members/{user}"),
+        Some(admin),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+}
+
+async fn set_group_bucket_role(h: &Harness, admin: &str, bucket: &str, group: &str, role: &str) {
+    let (status, _, body) = call(
+        &h.app,
+        Method::PUT,
+        &format!("/api/v1/buckets/{bucket}/groups/{group}"),
+        Some(admin),
+        Some(json!({ "role": role })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+async fn put_camera(
+    h: &Harness,
+    admin: &str,
+    site: &str,
+    entity_id: &str,
+    outdoor: bool,
+    selected: &[String],
+) -> (StatusCode, Value) {
+    let (status, _, body) = call(
+        &h.app,
+        Method::PUT,
+        &format!("/api/v1/sites/{site}/cameras/{entity_id}"),
+        Some(admin),
+        Some(json!({ "outdoor": outdoor, "selected_user_ids": selected })),
+    )
+    .await;
+    (status, body)
+}
+
+async fn create_token(h: &Harness, admin: &str, user_id: &str, scopes: &[&str]) -> String {
+    let (status, _, body) = call(
+        &h.app,
+        Method::POST,
+        "/api/v1/api-tokens",
+        Some(admin),
+        Some(json!({
+            "user_id": user_id,
+            "name": "camera-test",
+            "scopes": scopes
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    body["token"].as_str().unwrap().to_string()
+}
+
+async fn mcp_tool(app: &Router, token: &str, tool: &str, args: Value) -> Value {
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": tool, "arguments": args }
+    });
+    let (status, _, bytes) =
+        call_bearer_raw(app, Method::POST, "/mcp", Some(token), Some(payload)).await;
+    assert_eq!(status, StatusCode::OK);
+    let response: Value = serde_json::from_slice(&bytes).expect("rpc response");
+    let text = response["result"]["content"][0]["text"]
+        .as_str()
+        .expect("tool text");
+    serde_json::from_str(text).expect("tool json")
+}
+
+struct World {
+    h: Harness,
+    mock: MockServer,
+    admin_id: String,
+    admin_cookie: String,
+    site_id: String,
+    alice_id: String,
+    alice_cookie: String,
+    child_id: String,
+    child_cookie: String,
+    guest_id: String,
+    guest_cookie: String,
+    bob_cookie: String,
+}
+
+async fn setup_world() -> World {
+    let mock = start_mock().await;
+    let h = harness().await;
+    let admin_cookie = bootstrap_admin(&h).await;
+    let (_, _, me) = call(
+        &h.app,
+        Method::GET,
+        "/api/v1/auth/me",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    let admin_id = me["id"].as_str().unwrap().to_string();
+
+    let (status, _, site) = call(
+        &h.app,
+        Method::POST,
+        "/api/v1/sites",
+        Some(&admin_cookie),
+        Some(json!({
+            "name": "Camera Home",
+            "url": mock.base_url(),
+            "token": HA_TOKEN
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{site}");
+    assert_eq!(site["ok"], json!(true), "{site}");
+    let site_id = site["id"].as_str().unwrap().to_string();
+
+    let bucket_id = create_bucket(&h, &admin_cookie, "Family").await;
+    set_device_bucket(&h, &admin_cookie, &site_id, "dev1", &bucket_id).await;
+    set_device_bucket(&h, &admin_cookie, &site_id, "dev2", &bucket_id).await;
+
+    let (alice_id, alice_cookie) = create_user_with_kind(&h, &admin_cookie, "alice", "adult").await;
+    let (child_id, child_cookie) = create_user_with_kind(&h, &admin_cookie, "child", "adult").await;
+    let (guest_id, guest_cookie) = create_user_with_kind(&h, &admin_cookie, "guest", "adult").await;
+    let (bob_id, bob_cookie) = create_user_with_kind(&h, &admin_cookie, "bob", "adult").await;
+
+    set_bucket_role(&h, &admin_cookie, &bucket_id, &alice_id, "viewer").await;
+    set_bucket_role(&h, &admin_cookie, &bucket_id, &child_id, "interacter").await;
+    set_bucket_role(&h, &admin_cookie, &bucket_id, &guest_id, "viewer").await;
+    let group = create_group(&h, &admin_cookie, "Camera Watchers").await;
+    add_group_member(&h, &admin_cookie, &group, &bob_id).await;
+    set_group_bucket_role(&h, &admin_cookie, &bucket_id, &group, "interacter").await;
+
+    // All four are adults now, so selecting child/guest succeeds. Their kind
+    // changes afterwards leave the selection rows in place while rule 2 must
+    // still deny indoor access.
+    let selected = vec![alice_id.clone(), child_id.clone(), guest_id.clone()];
+    let (status, body) = put_camera(
+        &h,
+        &admin_cookie,
+        &site_id,
+        "camera.front",
+        false,
+        &selected,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    for (id, kind) in [(&child_id, "child"), (&guest_id, "guest")] {
+        let (status, body) = patch_user(&h, &admin_cookie, id, json!({ "kind": kind })).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["kind"], json!(kind));
+    }
+
+    World {
+        h,
+        mock,
+        admin_id,
+        admin_cookie,
+        site_id,
+        alice_id,
+        alice_cookie,
+        child_id,
+        child_cookie,
+        guest_id,
+        guest_cookie,
+        bob_cookie,
+    }
+}
+
+// --- tests -----------------------------------------------------------------
+
+#[tokio::test]
+async fn child_and_guest_see_no_camera_name_on_any_read_path() {
+    let w = setup_world().await;
+    let site_prefix = format!("{}:", w.site_id);
+
+    // REST entity listing: only the non-camera device remains visible to the
+    // child; hidden camera entities are excluded from totals, search, domain
+    // and area filters.
+    let entities_path = format!("/api/v1/sites/{}/entities", w.site_id);
+    let (status, _, entities) = call(
+        &w.h.app,
+        Method::GET,
+        &entities_path,
+        Some(&w.child_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{entities}");
+    assert_eq!(entities["total"], 1, "{entities}");
+    assert_eq!(entities["entities"][0]["entity_id"], "light.hall");
+    for query in [
+        "?domain=camera",
+        "?q=front",
+        "?q=camera",
+        "?area_id=hall",
+        "?q=motion",
+        "?q=cam_light",
+    ] {
+        let (status, _, body) = call(
+            &w.h.app,
+            Method::GET,
+            &format!("{entities_path}{query}"),
+            Some(&w.child_cookie),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{query}: {body}");
+        assert_eq!(body["total"], 0, "{query}: {body}");
+    }
+
+    // REST device listing: dev1 carries a camera the child may not see, so
+    // neither dev1 nor any of its entities appear, including in search/totals.
+    let devices_path = format!("/api/v1/sites/{}/devices", w.site_id);
+    let (status, _, devices) = call(
+        &w.h.app,
+        Method::GET,
+        &devices_path,
+        Some(&w.child_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{devices}");
+    assert_eq!(devices["total"], 1, "{devices}");
+    assert_eq!(devices["devices"][0]["device_id"], "dev2");
+    for query in [
+        "?q=front",
+        "?q=diff",
+        "?q=motion",
+        "?area_id=hall",
+        "?bucket_id=00000000-0000-0000-0000-000000000001",
+    ] {
+        let (status, _, body) = call(
+            &w.h.app,
+            Method::GET,
+            &format!("{devices_path}{query}"),
+            Some(&w.child_cookie),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{query}: {body}");
+        assert_eq!(body["total"], 0, "{query}: {body}");
+    }
+
+    // Areas/floors are scoped through the same visible devices.
+    let (status, _, areas) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/areas", w.site_id),
+        Some(&w.child_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{areas}");
+    assert_eq!(areas["total_areas"], 1, "{areas}");
+    assert_eq!(areas["areas"][0]["area_id"], "kitchen");
+    assert_eq!(areas["total_floors"], 1, "{areas}");
+
+    // Guest has the same indoor denial.
+    let (_, _, guest_entities) = call(
+        &w.h.app,
+        Method::GET,
+        &entities_path,
+        Some(&w.guest_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(guest_entities["total"], 1, "{guest_entities}");
+    assert!(!guest_entities.to_string().contains("camera"));
+
+    // Unselected admin still sees camera names/settings for management.
+    let (status, _, admin_entities) = call(
+        &w.h.app,
+        Method::GET,
+        &entities_path,
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(admin_entities["total"], 4);
+    assert!(admin_entities.to_string().contains("Front Door Cam"));
+
+    // MCP reuses the same visibility helpers.
+    let child_token = create_token(&w.h, &w.admin_cookie, &w.child_id, &["read:inventory"]).await;
+    let mcp_devices = mcp_tool(
+        &w.h.app,
+        &child_token,
+        "list_devices",
+        json!({ "site_id": w.site_id }),
+    )
+    .await;
+    assert_eq!(mcp_devices["total"], 1, "{mcp_devices}");
+    assert_eq!(mcp_devices["devices"][0]["device_id"], "dev2");
+    let mcp_entities = mcp_tool(
+        &w.h.app,
+        &child_token,
+        "list_entities",
+        json!({ "site_id": w.site_id }),
+    )
+    .await;
+    assert_eq!(mcp_entities["total"], 1, "{mcp_entities}");
+    assert_eq!(mcp_entities["entities"][0]["entity_id"], "light.hall");
+    let mcp_search = mcp_tool(
+        &w.h.app,
+        &child_token,
+        "list_entities",
+        json!({ "site_id": w.site_id, "q": "front" }),
+    )
+    .await;
+    assert_eq!(mcp_search["total"], 0, "{mcp_search}");
+
+    // Public dashboard with live bindings, self-filling lists and history.
+    let html = format!(
+        r#"<h1>Cameras</h1>
+        <span data-castellan-entity="{site_prefix}camera.front"></span>
+        <span data-castellan-entity="{site_prefix}sensor.motion"></span>
+        <span data-castellan-entity="{site_prefix}switch.cam_light"></span>
+        <span data-castellan-entity="{site_prefix}light.hall"></span>
+        <button data-castellan-entity="{site_prefix}switch.cam_light" data-castellan-action="toggle">L</button>
+        <div data-castellan-widget="list" data-castellan-list="domain=camera"></div>
+        <div data-castellan-widget="list" data-castellan-list="domain=switch"></div>
+        <div data-castellan-widget="list" data-castellan-list="domain=light"></div>"#
+    );
+    let (status, _, dash) = call(
+        &w.h.app,
+        Method::POST,
+        "/api/v1/dashboards",
+        Some(&w.admin_cookie),
+        Some(json!({
+            "name": "Camera board",
+            "html": html,
+            "is_public": true,
+            "acknowledge_data_disclosure": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{dash}");
+    let dash_id = dash["id"].as_str().unwrap().to_string();
+
+    let (status, _, live) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/dashboards/{dash_id}/live"),
+        Some(&w.child_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{live}");
+    let live_entities = live["entities"].as_object().unwrap();
+    assert_eq!(live_entities.len(), 1, "{live}");
+    assert!(live_entities.contains_key(&format!("{site_prefix}light.hall")));
+    assert_eq!(live["lists"]["domain=camera"]["total"], 0, "{live}");
+    assert!(live["lists"]["domain=camera"]["items"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert_eq!(live["lists"]["domain=switch"]["total"], 0, "{live}");
+    assert_eq!(live["lists"]["domain=light"]["total"], 1, "{live}");
+
+    // History for hidden camera entities is refused before contacting HA.
+    let history_before = w.mock.mock.lock().unwrap().history_hits;
+    for binding in [
+        format!("{site_prefix}camera.front"),
+        format!("{site_prefix}sensor.motion"),
+    ] {
+        let (status, _, body) = call(
+            &w.h.app,
+            Method::GET,
+            &format!(
+                "/api/v1/dashboards/{dash_id}/history?entity={}&range=24h",
+                binding.replace(':', "%3A")
+            ),
+            Some(&w.child_cookie),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{binding}: {body}");
+    }
+    assert_eq!(w.mock.mock.lock().unwrap().history_hits, history_before);
+
+    // A live action on an entity of the hidden camera device is refused in the
+    // existing live re-authorization, even though the child has interacter on
+    // the bucket. No HA service call is sent.
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::POST,
+        &format!("/api/v1/dashboards/{dash_id}/actions"),
+        Some(&w.child_cookie),
+        Some(json!({ "entity_id": "switch.cam_light", "action": "toggle" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(w.mock.mock.lock().unwrap().service_calls.is_empty());
+
+    // Bucket/group role only (bob) also gets no camera name anywhere.
+    let (_, _, bob_entities) = call(
+        &w.h.app,
+        Method::GET,
+        &entities_path,
+        Some(&w.bob_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(bob_entities["total"], 1, "{bob_entities}");
+    assert!(!bob_entities.to_string().contains("camera"));
+}
+
+#[tokio::test]
+async fn snapshot_requires_selection_kind_and_active_session() {
+    let w = setup_world().await;
+    let snapshot_path = format!("/api/v1/sites/{}/cameras/camera.front/snapshot", w.site_id);
+
+    let hit_count = || w.mock.mock.lock().unwrap().camera_hits;
+    let assert_denied = |status: StatusCode, body: &[u8]| {
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "{}",
+            String::from_utf8_lossy(body)
+        );
+    };
+
+    // Selected active adult (alice) gets the still with hardened headers.
+    let before = hit_count();
+    let (status, headers, bytes) = call_bytes(
+        &w.h.app,
+        Method::GET,
+        &snapshot_path,
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, b"test-png-still-bytes");
+    assert_eq!(headers[header::CONTENT_TYPE], "image/png");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    assert_eq!(hit_count(), before + 1);
+
+    // JPEG is also accepted.
+    w.mock.mock.lock().unwrap().camera_content_type = "image/jpeg".to_string();
+    w.mock.mock.lock().unwrap().camera_body = b"jpeg-bytes".to_vec();
+    let (status, headers, bytes) = call_bytes(
+        &w.h.app,
+        Method::GET,
+        &snapshot_path,
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_TYPE], "image/jpeg");
+    assert_eq!(bytes, b"jpeg-bytes");
+    w.mock.mock.lock().unwrap().camera_content_type = "image/png".to_string();
+    w.mock.mock.lock().unwrap().camera_body = b"test-png-still-bytes".to_vec();
+
+    // Unsupported image type and redirects are rejected, never relayed.
+    let before = hit_count();
+    w.mock.mock.lock().unwrap().camera_content_type = "text/html".to_string();
+    let (status, _, bytes) = call_bytes(
+        &w.h.app,
+        Method::GET,
+        &snapshot_path,
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK);
+    assert!(!bytes.starts_with(b"test-png"));
+    w.mock.mock.lock().unwrap().camera_content_type = "image/png".to_string();
+    w.mock.mock.lock().unwrap().camera_redirect = Some(w.mock.base_url());
+    let (status, _, bytes) = call_bytes(
+        &w.h.app,
+        Method::GET,
+        &snapshot_path,
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK);
+    assert!(!bytes.starts_with(b"test-png"));
+    w.mock.mock.lock().unwrap().camera_redirect = None;
+    assert!(hit_count() >= before);
+
+    // Child and guest have selection rows for this indoor camera, but their
+    // kind changed after selection: still denied with no HA fetch.
+    let before = hit_count();
+    for cookie in [&w.child_cookie, &w.guest_cookie] {
+        let (status, _, bytes) =
+            call_bytes(&w.h.app, Method::GET, &snapshot_path, Some(cookie), None).await;
+        assert_denied(status, &bytes);
+    }
+    // Unselected admin: no picture without selection.
+    let (status, _, bytes) = call_bytes(
+        &w.h.app,
+        Method::GET,
+        &snapshot_path,
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_denied(status, &bytes);
+    // Group/bucket role only (bob): never grants camera access.
+    let (status, _, bytes) = call_bytes(
+        &w.h.app,
+        Method::GET,
+        &snapshot_path,
+        Some(&w.bob_cookie),
+        None,
+    )
+    .await;
+    assert_denied(status, &bytes);
+    // Nonexistent camera is the same 404.
+    let (status, _, bytes) = call_bytes(
+        &w.h.app,
+        Method::GET,
+        &format!(
+            "/api/v1/sites/{}/cameras/camera.missing/snapshot",
+            w.site_id
+        ),
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_denied(status, &bytes);
+    assert_eq!(hit_count(), before, "denied requests must not call HA");
+
+    // API token cannot reach the picture route.
+    let admin_token = create_token(&w.h, &w.admin_cookie, &w.admin_id, &["read:inventory"]).await;
+    let before = hit_count();
+    let (status, _, _) = call_bearer_raw(
+        &w.h.app,
+        Method::GET,
+        &snapshot_path,
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // API token also cannot change camera access.
+    let (status, _, _) = call_bearer_raw(
+        &w.h.app,
+        Method::PUT,
+        &format!("/api/v1/sites/{}/cameras/camera.front", w.site_id),
+        Some(&admin_token),
+        Some(json!({ "outdoor": false, "selected_user_ids": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(hit_count(), before);
+
+    // Revoked selection denies the next snapshot.
+    let (status, body) = put_camera(
+        &w.h,
+        &w.admin_cookie,
+        &w.site_id,
+        "camera.front",
+        false,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, bytes) = call_bytes(
+        &w.h.app,
+        Method::GET,
+        &snapshot_path,
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_denied(status, &bytes);
+    // Permitted camera list is empty for everyone when nobody is selected,
+    // including the unselected admin.
+    for cookie in [&w.alice_cookie, &w.admin_cookie, &w.child_cookie] {
+        let (status, _, body) = call(
+            &w.h.app,
+            Method::GET,
+            "/api/v1/cameras/permitted",
+            Some(cookie),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"], 0, "{body}");
+    }
+    // The admin management list still includes the camera and shows no
+    // selections; non-admins cannot read it.
+    let (status, _, all) = call(
+        &w.h.app,
+        Method::GET,
+        "/api/v1/cameras",
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    assert_eq!(all["total"], 1, "{all}");
+    assert_eq!(all["cameras"][0]["entity_id"], "camera.front");
+    assert_eq!(all["cameras"][0]["site_id"], w.site_id);
+    assert_eq!(all["cameras"][0]["name"], "Front Door Cam");
+    assert_eq!(all["cameras"][0]["outdoor"], false);
+    assert_eq!(all["cameras"][0]["selected_user_ids"], json!([]));
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::GET,
+        "/api/v1/cameras",
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Selected permitted list includes the camera for alice.
+    let (status, body) = put_camera(
+        &w.h,
+        &w.admin_cookie,
+        &w.site_id,
+        "camera.front",
+        false,
+        std::slice::from_ref(&w.alice_id),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, permitted) = call(
+        &w.h.app,
+        Method::GET,
+        "/api/v1/cameras/permitted",
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{permitted}");
+    assert_eq!(permitted["total"], 1, "{permitted}");
+    assert_eq!(permitted["cameras"][0]["entity_id"], "camera.front");
+    // Admin still gets no permitted picture/list entry without selection.
+    let (status, _, admin_permitted) = call(
+        &w.h.app,
+        Method::GET,
+        "/api/v1/cameras/permitted",
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{admin_permitted}");
+    assert_eq!(admin_permitted["total"], 0);
+
+    // Deactivated user is rejected (existing session is revoked/inactive).
+    let (status, body) = patch_user(
+        &w.h,
+        &w.admin_cookie,
+        &w.alice_id,
+        json!({ "is_active": false }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let before = hit_count();
+    let (status, _, _) = call_bytes(
+        &w.h.app,
+        Method::GET,
+        &snapshot_path,
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(hit_count(), before);
+}
+
+#[tokio::test]
+async fn camera_admin_validation_and_outdoor_rule() {
+    let w = setup_world().await;
+    // Unknown user id is rejected with 422.
+    let (status, body) = put_camera(
+        &w.h,
+        &w.admin_cookie,
+        &w.site_id,
+        "camera.front",
+        false,
+        &["missing-user".to_string()],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    // Child and guest on an indoor camera are rejected even if previously
+    // selected rows exist from before the kind change.
+    for id in [&w.child_id, &w.guest_id] {
+        let (status, body) = put_camera(
+            &w.h,
+            &w.admin_cookie,
+            &w.site_id,
+            "camera.front",
+            false,
+            std::slice::from_ref(id),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    }
+
+    // Marking the camera outdoor allows selecting a child, and the child may
+    // then fetch that outdoor still.
+    let (status, body) = put_camera(
+        &w.h,
+        &w.admin_cookie,
+        &w.site_id,
+        "camera.front",
+        true,
+        std::slice::from_ref(&w.child_id),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["outdoor"], true);
+    assert_eq!(body["selected_user_ids"], json!([w.child_id]));
+    let snapshot_path = format!("/api/v1/sites/{}/cameras/camera.front/snapshot", w.site_id);
+    let (status, _, bytes) = call_bytes(
+        &w.h.app,
+        Method::GET,
+        &snapshot_path,
+        Some(&w.child_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, b"test-png-still-bytes");
+
+    // Unknown camera is 404.
+    let (status, body) = put_camera(
+        &w.h,
+        &w.admin_cookie,
+        &w.site_id,
+        "camera.missing",
+        false,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    // Kind changes bump the security version and revoke the user's API tokens.
+    let token = create_token(&w.h, &w.admin_cookie, &w.guest_id, &["read:inventory"]).await;
+    let version_before: i64 = sqlx::query_scalar("SELECT security_version FROM users WHERE id = ?")
+        .bind(&w.guest_id)
+        .fetch_one(&w.h.pool)
+        .await
+        .unwrap();
+    let (status, body) = patch_user(
+        &w.h,
+        &w.admin_cookie,
+        &w.guest_id,
+        json!({ "kind": "adult" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["kind"], "adult");
+    let version_after: i64 = sqlx::query_scalar("SELECT security_version FROM users WHERE id = ?")
+        .bind(&w.guest_id)
+        .fetch_one(&w.h.pool)
+        .await
+        .unwrap();
+    assert_eq!(version_after, version_before + 1);
+    let (status, _, _) = mcp_tool_raw(&w.h.app, &token, "list_sites", json!({})).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Invalid kind is rejected by create and update.
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::POST,
+        "/api/v1/users",
+        Some(&w.admin_cookie),
+        Some(json!({
+            "username": "weird",
+            "password": USER_PASSWORD,
+            "kind": "robot"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (status, body) = patch_user(
+        &w.h,
+        &w.admin_cookie,
+        &w.guest_id,
+        json!({ "kind": "robot" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+}
+
+async fn mcp_tool_raw(
+    app: &Router,
+    token: &str,
+    tool: &str,
+    args: Value,
+) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": tool, "arguments": args }
+    });
+    call_bearer_raw(app, Method::POST, "/mcp", Some(token), Some(payload)).await
+}
+
+#[tokio::test]
+async fn snapshot_rechecks_permission_after_ha_fetch() {
+    let w = setup_world().await;
+    // Alice is selected from setup_world; make sure of it.
+    let (status, body) = put_camera(
+        &w.h,
+        &w.admin_cookie,
+        &w.site_id,
+        "camera.front",
+        false,
+        std::slice::from_ref(&w.alice_id),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let gate = Arc::new(CameraGate {
+        arrived: Notify::new(),
+        release: Notify::new(),
+    });
+    w.mock.mock.lock().unwrap().camera_gate = Some(gate.clone());
+    let app = w.h.app.clone();
+    let cookie = w.alice_cookie.clone();
+    let path = format!("/api/v1/sites/{}/cameras/camera.front/snapshot", w.site_id);
+    let handle =
+        tokio::spawn(
+            async move { call_bytes(&app, Method::GET, &path, Some(&cookie), None).await },
+        );
+    gate.arrived.notified().await;
+    // Revoke the selection while the Home Assistant request is in flight.
+    let (status, body) = put_camera(
+        &w.h,
+        &w.admin_cookie,
+        &w.site_id,
+        "camera.front",
+        false,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    gate.release.notify_one();
+    let (status, _, bytes) = handle.await.expect("snapshot task");
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(!bytes.starts_with(b"test-png"));
+}
+
+#[tokio::test]
+async fn sync_resets_camera_settings_and_clears_on_site_change() {
+    let w = setup_world().await;
+    // Select alice, mark outdoor, and verify settings before sync mutations.
+    let selected = vec![w.alice_id.clone()];
+    let (status, body) = put_camera(
+        &w.h,
+        &w.admin_cookie,
+        &w.site_id,
+        "camera.front",
+        true,
+        &selected,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let cameras_after_sync = |pool: SqlitePool, site: String| async move {
+        let row = sqlx::query(
+            "SELECT device_id, outdoor FROM cameras WHERE site_id = ? AND entity_id = 'camera.front'",
+        )
+        .bind(&site)
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+        row
+    };
+
+    // Camera removed by sync: row, selection and outdoor flag disappear.
+    w.mock.mock.lock().unwrap().remove_camera();
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::POST,
+        &format!("/api/v1/sites/{}/sync", w.site_id),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    let gone: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM cameras WHERE site_id = ? AND entity_id = 'camera.front'",
+    )
+    .bind(&w.site_id)
+    .fetch_one(&w.h.pool)
+    .await
+    .unwrap();
+    assert_eq!(gone, 0);
+    let selections_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM camera_selected_users WHERE site_id = ?")
+            .bind(&w.site_id)
+            .fetch_one(&w.h.pool)
+            .await
+            .unwrap();
+    assert_eq!(selections_count, 0);
+    let (status, body) = put_camera(
+        &w.h,
+        &w.admin_cookie,
+        &w.site_id,
+        "camera.front",
+        false,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    // Camera returns (same entity_id): starts indoor with nobody selected.
+    w.mock.mock.lock().unwrap().restore_camera("dev1");
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::POST,
+        &format!("/api/v1/sites/{}/sync", w.site_id),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let row = cameras_after_sync(w.h.pool.clone(), w.site_id.clone())
+        .await
+        .expect("camera row returned");
+    use sqlx::Row;
+    assert_eq!(
+        row.try_get::<Option<String>, _>("device_id").unwrap(),
+        Some("dev1".to_string())
+    );
+    assert_eq!(row.try_get::<i64, _>("outdoor").unwrap(), 0);
+    let selected_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM camera_selected_users WHERE site_id = ? AND entity_id = 'camera.front'",
+    )
+    .bind(&w.site_id)
+    .fetch_one(&w.h.pool)
+    .await
+    .unwrap();
+    assert_eq!(selected_count, 0);
+    // Snapshot is denied after return until selected again.
+    let (status, _, _) = call_bytes(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/sites/{}/cameras/camera.front/snapshot", w.site_id),
+        Some(&w.alice_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Device_id change resets selections and outdoor flag.
+    let (status, body) = put_camera(
+        &w.h,
+        &w.admin_cookie,
+        &w.site_id,
+        "camera.front",
+        true,
+        &selected,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    w.mock.mock.lock().unwrap().change_camera_device("dev1b");
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::POST,
+        &format!("/api/v1/sites/{}/sync", w.site_id),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    let row = cameras_after_sync(w.h.pool.clone(), w.site_id.clone())
+        .await
+        .expect("camera row after device change");
+    assert_eq!(
+        row.try_get::<Option<String>, _>("device_id").unwrap(),
+        Some("dev1b".to_string())
+    );
+    assert_eq!(row.try_get::<i64, _>("outdoor").unwrap(), 0);
+    let selected_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM camera_selected_users WHERE site_id = ? AND entity_id = 'camera.front'",
+    )
+    .bind(&w.site_id)
+    .fetch_one(&w.h.pool)
+    .await
+    .unwrap();
+    assert_eq!(selected_count, 0);
+
+    // User deletion cascades camera selections.
+    let (status, body) = put_camera(
+        &w.h,
+        &w.admin_cookie,
+        &w.site_id,
+        "camera.front",
+        false,
+        &selected,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::DELETE,
+        &format!("/api/v1/users/{}", w.alice_id),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let selected_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM camera_selected_users WHERE user_id = ?")
+            .bind(&w.alice_id)
+            .fetch_one(&w.h.pool)
+            .await
+            .unwrap();
+    assert_eq!(selected_count, 0);
+
+    // Changing the site URL clears inventory and camera settings.
+    let (status, body) = put_camera(
+        &w.h,
+        &w.admin_cookie,
+        &w.site_id,
+        "camera.front",
+        true,
+        std::slice::from_ref(&w.child_id),
+    )
+    .await;
+    // Child selection on outdoor camera succeeds; make it indoor-free reset by
+    // changing URL, which must remove cameras and selections entirely.
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, body) = call(
+        &w.h.app,
+        Method::PATCH,
+        &format!("/api/v1/sites/{}", w.site_id),
+        Some(&w.admin_cookie),
+        Some(json!({ "url": format!("{}/other", w.mock.base_url()) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let cameras: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cameras WHERE site_id = ?")
+        .bind(&w.site_id)
+        .fetch_one(&w.h.pool)
+        .await
+        .unwrap();
+    assert_eq!(cameras, 0);
+    let selections_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM camera_selected_users WHERE site_id = ?")
+            .bind(&w.site_id)
+            .fetch_one(&w.h.pool)
+            .await
+            .unwrap();
+    assert_eq!(selections_count, 0);
+
+    // Site deletion cascades anything remaining.
+    let (status, _, _) = call(
+        &w.h.app,
+        Method::DELETE,
+        &format!("/api/v1/sites/{}", w.site_id),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let cameras: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cameras WHERE site_id = ?")
+        .bind(&w.site_id)
+        .fetch_one(&w.h.pool)
+        .await
+        .unwrap();
+    assert_eq!(cameras, 0);
+}
+
+#[tokio::test]
+async fn migration_0010_preserves_existing_database_fail_closed() {
+    use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+    use sqlx::Row;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pre-0010.db");
+    let options = SqliteConnectOptions::new()
+        .filename(&path)
+        .create_if_missing(true)
+        .journal_mode(SqliteJournalMode::Wal)
+        .foreign_keys(true)
+        .busy_timeout(std::time::Duration::from_secs(10));
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    sqlx::migrate!("./migrations")
+        .run_to(9, &pool)
+        .await
+        .unwrap();
+    let now = "2026-01-01T00:00:00Z";
+    sqlx::query(
+        "INSERT INTO users (id, username, password_hash, is_admin, created_at, updated_at) \
+         VALUES ('u-adult', 'adult', 'x', 0, ?, ?)",
+    )
+    .bind(now)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO sites (id, name, url, token_env, created_at, updated_at) \
+         VALUES ('s1', 'Home', 'http://127.0.0.1:1', 'HA', ?, ?)",
+    )
+    .bind(now)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO devices (site_id, device_id, name, bucket_id) \
+         VALUES ('s1', 'dev1', 'Cam', '00000000-0000-0000-0000-000000000001')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO entities (site_id, entity_id, domain, device_id) \
+         VALUES ('s1', 'camera.front', 'camera', 'dev1')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO entities (site_id, entity_id, domain, device_id) \
+         VALUES ('s1', 'light.hall', 'light', 'dev1')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    let upgraded = db::connect(&path).await.unwrap();
+    let kind: String = sqlx::query_scalar("SELECT kind FROM users WHERE id = 'u-adult'")
+        .fetch_one(&upgraded)
+        .await
+        .unwrap();
+    assert_eq!(kind, "adult");
+    let camera = sqlx::query(
+        "SELECT device_id, outdoor FROM cameras WHERE site_id = 's1' AND entity_id = 'camera.front'",
+    )
+    .fetch_one(&upgraded)
+    .await
+    .unwrap();
+    assert_eq!(
+        camera.try_get::<Option<String>, _>("device_id").unwrap(),
+        Some("dev1".to_string())
+    );
+    assert_eq!(camera.try_get::<i64, _>("outdoor").unwrap(), 0);
+    let selected: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM camera_selected_users")
+        .fetch_one(&upgraded)
+        .await
+        .unwrap();
+    assert_eq!(selected, 0);
+}

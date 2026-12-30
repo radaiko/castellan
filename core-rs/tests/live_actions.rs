@@ -232,7 +232,7 @@ async fn stored_session(pool: &SqlitePool, token: &str) -> StoredSession {
             .await
             .unwrap();
     let row = sqlx::query(
-        "SELECT id, username, display_name, is_admin, is_active, created_at, updated_at, last_login_at \
+        "SELECT id, username, display_name, is_admin, is_active, kind, created_at, updated_at, last_login_at \
          FROM users WHERE id = ?",
     )
     .bind(USER_ID)

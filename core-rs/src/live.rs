@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 
 use futures_util::future::join_all;
 use serde_json::{json, Map, Value};
-use sqlx::{Row, SqliteConnection};
+use sqlx::{QueryBuilder, Row, Sqlite, SqliteConnection};
 use zeroize::Zeroizing;
 
 use crate::auth;
@@ -228,29 +228,38 @@ fn access_from_row(
     user: &UserView,
 ) -> Result<Option<EntityAccess>, sqlx::Error> {
     let absent: Option<i64> = row.try_get("absent")?;
-    if absent == Some(1) {
-        return Ok(None);
-    }
     let present_device_id: Option<String> = row.try_get("present_device_id")?;
     let has_present_device = present_device_id.is_some() && absent == Some(0);
     let role: Option<String> = row.try_get("role")?;
+    let domain: String = row.try_get("domain")?;
+    let visible_non_admin: i64 = row.try_get("visible_non_admin")?;
     let level = if user.is_admin {
-        AccessLevel::Control
-    } else if has_present_device {
-        match role.as_deref() {
-            Some("interacter") => AccessLevel::Control,
-            Some("viewer") => AccessLevel::View,
-            _ => AccessLevel::Hidden,
+        if absent == Some(1) {
+            return Ok(None);
         }
+        AccessLevel::Control
     } else {
-        AccessLevel::Hidden
+        if visible_non_admin == 0 {
+            return Ok(None);
+        }
+        if domain == "camera" {
+            // Permitted cameras are readable in live views but are never
+            // controllable; the snapshot endpoint is the only picture path.
+            AccessLevel::View
+        } else {
+            match role.as_deref() {
+                Some("interacter") => AccessLevel::Control,
+                Some("viewer") => AccessLevel::View,
+                _ => AccessLevel::Hidden,
+            }
+        }
     };
     if level == AccessLevel::Hidden {
         return Ok(None);
     }
     Ok(Some(EntityAccess {
         level,
-        domain: row.try_get("domain")?,
+        domain,
         cached_state: row.try_get("cached_state")?,
         friendly_name: row.try_get("friendly_name")?,
         last_updated: row.try_get("last_updated")?,
@@ -264,56 +273,29 @@ async fn entity_accesses(
     site_id: Option<&str>,
     entity_id: &str,
 ) -> Result<Vec<ResolvedAccess>, AppError> {
-    let role_case = "CASE \
-        WHEN EXISTS (SELECT 1 FROM bucket_user_roles bur \
-                     WHERE bur.bucket_id = d.bucket_id AND bur.user_id = ? AND bur.role = 'interacter') \
-          OR EXISTS (SELECT 1 FROM bucket_group_roles bgr \
-                     JOIN group_members gm ON gm.group_id = bgr.group_id \
-                     WHERE bgr.bucket_id = d.bucket_id AND gm.user_id = ? AND bgr.role = 'interacter') \
-        THEN 'interacter' \
-        WHEN EXISTS (SELECT 1 FROM bucket_user_roles bur \
-                     WHERE bur.bucket_id = d.bucket_id AND bur.user_id = ?) \
-          OR EXISTS (SELECT 1 FROM bucket_group_roles bgr \
-                     JOIN group_members gm ON gm.group_id = bgr.group_id \
-                     WHERE bgr.bucket_id = d.bucket_id AND gm.user_id = ?) \
-        THEN 'viewer' \
-        ELSE NULL END AS role";
-    let rows = if let Some(site_id) = site_id {
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT e.site_id AS site_id, e.entity_id AS entity_id, e.domain AS domain, \
-                    e.friendly_name AS friendly_name, e.state AS cached_state, \
-                    e.last_updated AS last_updated, d.device_id AS present_device_id, \
-                    d.absent AS absent, {role_case} \
-             FROM entities e \
-             LEFT JOIN devices d ON d.site_id = e.site_id AND d.device_id = e.device_id \
-             WHERE e.site_id = ? AND e.entity_id = ?"
-        )))
-        .bind(&user.id)
-        .bind(&user.id)
-        .bind(&user.id)
-        .bind(&user.id)
-        .bind(site_id)
-        .bind(entity_id)
-        .fetch_all(&mut *conn)
-        .await?
-    } else {
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT e.site_id AS site_id, e.entity_id AS entity_id, e.domain AS domain, \
-                    e.friendly_name AS friendly_name, e.state AS cached_state, \
-                    e.last_updated AS last_updated, d.device_id AS present_device_id, \
-                    d.absent AS absent, {role_case} \
-             FROM entities e \
-             LEFT JOIN devices d ON d.site_id = e.site_id AND d.device_id = e.device_id \
-             WHERE e.entity_id = ? ORDER BY e.site_id"
-        )))
-        .bind(&user.id)
-        .bind(&user.id)
-        .bind(&user.id)
-        .bind(&user.id)
-        .bind(entity_id)
-        .fetch_all(&mut *conn)
-        .await?
-    };
+    let mut qb = QueryBuilder::<Sqlite>::new(
+        "SELECT e.site_id AS site_id, e.entity_id AS entity_id, e.domain AS domain, \
+         e.friendly_name AS friendly_name, e.state AS cached_state, \
+         e.last_updated AS last_updated, dev.device_id AS present_device_id, \
+         dev.absent AS absent, ",
+    );
+    crate::visibility::push_device_role_case(&mut qb, "dev", &user.id);
+    qb.push(" AS role, (");
+    crate::visibility::push_entity_visible_non_admin(&mut qb, &user.id);
+    qb.push(
+        ") AS visible_non_admin \
+         FROM entities e \
+         LEFT JOIN devices dev ON dev.site_id = e.site_id AND dev.device_id = e.device_id \
+         WHERE ",
+    );
+    if let Some(site_id) = site_id {
+        qb.push("e.site_id = ").push_bind(site_id).push(" AND ");
+    }
+    qb.push("e.entity_id = ").push_bind(entity_id);
+    if site_id.is_none() {
+        qb.push(" ORDER BY e.site_id");
+    }
+    let rows = qb.build().fetch_all(&mut *conn).await?;
     let mut found = Vec::new();
     for row in rows {
         if let Some(access) = access_from_row(&row, user)? {

@@ -304,6 +304,10 @@ pub async fn update_site(
         // devices. Clear everything transactionally; the revision bump above
         // also causes any in-flight sync for the old configuration to discard
         // its result.
+        sqlx::query("DELETE FROM cameras WHERE site_id = ?")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("DELETE FROM entities WHERE site_id = ?")
             .bind(&id)
             .execute(&mut *tx)

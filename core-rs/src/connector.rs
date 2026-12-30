@@ -17,6 +17,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// Upper bound for any single HA response or WebSocket message.
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Upper bound for a single camera still relayed to a browser.
+const MAX_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct Floor {
@@ -519,6 +521,73 @@ pub async fn fetch_state(
     let body = read_capped(response, 256 * 1024).await?;
     serde_json::from_slice(&body)
         .map_err(|_| "invalid JSON from Home Assistant for entity state".to_string())
+}
+
+/// A camera still fetched from Home Assistant. Only JPEG and PNG are accepted;
+/// the bytes are returned to the caller and never stored or logged.
+pub struct CameraSnapshot {
+    pub content_type: &'static str,
+    pub bytes: Vec<u8>,
+}
+
+/// Fetch one camera still with the shared hardened client settings: GET only,
+/// redirects disabled, bounded timeout and an 8 MiB body cap. Errors contain no
+/// URL or token.
+pub async fn fetch_camera_snapshot(
+    client: &Client,
+    base_url: &str,
+    token: &str,
+    entity_id: &str,
+) -> Result<CameraSnapshot, String> {
+    if entity_id.is_empty()
+        || entity_id.len() > 255
+        || !entity_id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '.')
+    {
+        return Err("invalid camera entity".to_string());
+    }
+    let base = normalize_base_url(base_url)?;
+    let url = base
+        .join(&format!("api/camera_proxy/{entity_id}"))
+        .map_err(|_| "invalid site URL".to_string())?;
+    let response = client
+        .get(url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|err| {
+            format!(
+                "Home Assistant camera snapshot request failed: {}",
+                safe_reqwest_error(&err)
+            )
+        })?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!(
+            "Home Assistant returned HTTP {} for camera snapshot",
+            status.as_u16()
+        ));
+    }
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .map(|value| value.trim().to_ascii_lowercase());
+    let content_type = match content_type.as_deref() {
+        Some("image/jpeg") => "image/jpeg",
+        Some("image/png") => "image/png",
+        _ => return Err("Home Assistant returned an unsupported camera image type".to_string()),
+    };
+    let bytes = read_capped(response, MAX_SNAPSHOT_BYTES).await?;
+    if bytes.is_empty() {
+        return Err("Home Assistant returned an empty camera image".to_string());
+    }
+    Ok(CameraSnapshot {
+        content_type,
+        bytes,
+    })
 }
 
 /// Read one entity's state changes (GET only). The body is capped; a very

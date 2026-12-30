@@ -56,10 +56,12 @@ The core is a Rust service (axum + sqlx/SQLite).
   (named `__Host-castellan_session` when Secure, `castellan_session` when
   `CASTELLAN_COOKIE_SECURE=false` for local plain HTTP only).
 - **Users** (`/api/v1/users`): create, list/search, get, patch (display name,
-  admin flag, active flag), delete, admin password reset. Guards: no
-  self-delete, no self-deactivate, the last active admin cannot be removed or
-  demoted (read-check-write in a `BEGIN IMMEDIATE` transaction, so concurrent
-  admins cannot race it or overwrite each other's changes).
+  admin flag, active flag, `kind`: `adult`/`child`/`guest`), delete, admin
+  password reset. Guards: no self-delete, no self-deactivate, the last active
+  admin cannot be removed or demoted (read-check-write in a `BEGIN IMMEDIATE`
+  transaction, so concurrent admins cannot race it or overwrite each other's
+  changes). Changing `kind` bumps the security version and revokes API tokens
+  immediately, like role changes.
 - **Groups** (`/api/v1/groups`): CRUD plus `PUT/DELETE /{id}/members/{user_id}`;
   deleting a user or group cascades membership. Groups are used for dashboard
   sharing; they no longer grant device visibility (see Buckets below). `PUT` on
@@ -170,6 +172,34 @@ The core is a Rust service (axum + sqlx/SQLite).
     `offset`; counts and rows are read in one transaction for
     snapshot-consistent pages. Group membership by itself grants no device
     access; a group grants access only through an explicit bucket group role.
+- **Cameras** (server-side access; no camera UI yet): migration 0010 adds
+  account kinds and per-camera settings (`cameras`, `camera_selected_users`).
+  Camera access is per camera and deliberately independent of buckets: a user
+  sees a camera only when individually selected for it, the user is active,
+  and the camera is outdoor or the user is an adult (`child`/`guest` can never
+  see an indoor camera even if selected). Bucket and group roles never grant
+  camera access. For non-admins, a device carrying any camera (and all its
+  entities) is visible only with the normal bucket role **and** a permitted
+  camera on that device; camera entities themselves follow only the camera
+  rule. Admins see camera names/settings for management but get no picture or
+  permitted-camera entry unless selected. Sync removes a disappeared camera's
+  row/selections/outdoor flag, resets selections and outdoor when a camera's
+  `device_id` changes, and a site URL/token change clears camera settings; site
+  and user deletion cascade. Camera snapshots are cookie-session only (API
+  tokens and MCP cannot fetch pictures or change access); static dashboard HTML
+  is still not permission-filtered. Endpoints:
+  `GET /api/v1/cameras` (admin: all cameras with site, name, `outdoor` and
+  `selected_user_ids`),
+  `PUT /api/v1/sites/{id}/cameras/{entity_id}` (admin: replace
+  `{outdoor, selected_user_ids}`; unknown users and `child`/`guest` users on an
+  indoor camera are 422),
+  `GET /api/v1/cameras/permitted` (any signed-in user: cameras they may see),
+  and `GET /api/v1/sites/{id}/cameras/{entity_id}/snapshot` (cookie session,
+  re-checks permission before and after fetching HA
+  `/api/camera_proxy/{entity_id}` through the hardened no-redirect client with
+  an 8 MiB cap; only `image/jpeg`/`image/png`, `Cache-Control: no-store` and
+  `nosniff`; denied and nonexistent are both 404; pictures are never stored or
+  logged).
 - **Dashboards** (`/api/v1/dashboards`): global across sites; admin-only
   authoring, editing, deletion and sharing. Non-admins see a dashboard when a
   group they belong to is granted it, or when it is free-for-all

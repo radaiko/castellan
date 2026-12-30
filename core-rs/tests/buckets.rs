@@ -206,6 +206,7 @@ fn user(id: &str, is_admin: bool) -> UserView {
         display_name: None,
         is_admin,
         is_active: true,
+        kind: "adult".to_string(),
         created_at: PRE_UPGRADE_TIMESTAMP.to_string(),
         updated_at: PRE_UPGRADE_TIMESTAMP.to_string(),
         last_login_at: None,
@@ -257,7 +258,8 @@ async fn populated_pre_0006_upgrade_assigns_every_device_to_unassigned_and_drops
             (6, 1),
             (7, 1),
             (8, 1),
-            (9, 1)
+            (9, 1),
+            (10, 1)
         ],
         "upgrade must preserve migration history and apply remaining migrations exactly once"
     );
@@ -643,6 +645,7 @@ async fn effective_access_helper_is_hidden_view_control_without_inheritance() {
         display_name: None,
         is_admin: admin,
         is_active: true,
+        kind: "adult".to_string(),
         created_at: now.to_string(),
         updated_at: now.to_string(),
         last_login_at: None,

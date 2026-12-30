@@ -4,10 +4,15 @@
 //! when they hold an effective viewer/interacter role on that device's bucket
 //! (the highest of any direct bucket_user_roles row and any bucket_group_roles
 //! row for a group they belong to) and the device is currently present (not
-//! marked absent). Bucket roles never inherit from ancestor buckets. Entities
-//! without a device_id are admin-only. Sites are visible only when they contain
-//! at least one visible present device. Source-available, All Rights Reserved
-//! (see LICENSE).
+//! marked absent). A device carrying any camera additionally requires rule 2
+//! permission for at least one of its cameras; camera entities themselves
+//! follow only rule 2 (explicit per-camera selection, active user, and never an
+//! indoor camera for a child/guest). Bucket roles never inherit from ancestor
+//! buckets. Entities without a device_id are admin-only. Sites are visible when
+//! they contain at least one visible present device or permitted camera.
+//! All permission SQL is composed here and reused by REST, MCP, live,
+//! history, self-filling lists and actions. Source-available, All Rights
+//! Reserved (see LICENSE).
 
 use std::collections::HashSet;
 
@@ -29,42 +34,220 @@ pub enum AccessLevel {
     Control,
 }
 
+/// Shared SQL rule for camera access (rule 2). Expects the cameras row to be
+/// aliased `c` and binds the user id once. A camera is permitted only when the
+/// user is active, individually selected for that camera, and either the
+/// camera is outdoor or the user is an adult. Bucket and group roles never
+/// appear here.
+pub(crate) fn push_camera_rule(qb: &mut QueryBuilder<Sqlite>, user_id: &str) {
+    qb.push(
+        "EXISTS (SELECT 1 FROM camera_selected_users csu \
+         JOIN users cu ON cu.id = csu.user_id \
+         WHERE csu.site_id = c.site_id AND csu.entity_id = c.entity_id \
+           AND csu.user_id = ",
+    )
+    .push_bind(user_id)
+    .push(" AND cu.is_active = 1 AND (c.outdoor = 1 OR cu.kind = 'adult'))");
+}
+
+/// Rule 2 applied to an entity row aliased `e`: only camera-domain entities
+/// match. Binds the user id once.
+pub(crate) fn push_camera_entity_access(qb: &mut QueryBuilder<Sqlite>, user_id: &str) {
+    qb.push(
+        "(e.domain = 'camera' AND EXISTS (SELECT 1 FROM cameras c \
+         WHERE c.site_id = e.site_id AND c.entity_id = e.entity_id AND ",
+    );
+    push_camera_rule(qb, user_id);
+    qb.push("))");
+}
+
+/// Effective bucket `interacter` role for a device table alias (direct or group).
+fn push_device_interacter(qb: &mut QueryBuilder<Sqlite>, device_alias: &str, user_id: &str) {
+    qb.push(format!(
+        "(EXISTS (SELECT 1 FROM bucket_user_roles bur WHERE bur.bucket_id = {device_alias}.bucket_id AND bur.user_id = "
+    ))
+    .push_bind(user_id)
+    .push(format!(
+        " AND bur.role = 'interacter') OR EXISTS (SELECT 1 FROM bucket_group_roles bgr JOIN group_members gm ON gm.group_id = bgr.group_id WHERE bgr.bucket_id = {device_alias}.bucket_id AND gm.user_id = "
+    ))
+    .push_bind(user_id)
+    .push(" AND bgr.role = 'interacter'))");
+}
+
+/// Effective bucket role (viewer or interacter) for a device table alias.
+fn push_device_bucket_role(qb: &mut QueryBuilder<Sqlite>, device_alias: &str, user_id: &str) {
+    qb.push(format!(
+        "(EXISTS (SELECT 1 FROM bucket_user_roles bur WHERE bur.bucket_id = {device_alias}.bucket_id AND bur.user_id = "
+    ))
+    .push_bind(user_id)
+    .push(format!(
+        ") OR EXISTS (SELECT 1 FROM bucket_group_roles bgr JOIN group_members gm ON gm.group_id = bgr.group_id WHERE bgr.bucket_id = {device_alias}.bucket_id AND gm.user_id = "
+    ))
+    .push_bind(user_id)
+    .push("))");
+}
+
+/// Effective bucket role CASE expression for a device alias (4 user-id binds).
+/// Kept in one place so REST, live and action checks agree.
+pub(crate) fn push_device_role_case(
+    qb: &mut QueryBuilder<Sqlite>,
+    device_alias: &str,
+    user_id: &str,
+) {
+    qb.push("CASE WHEN ");
+    push_device_interacter(qb, device_alias, user_id);
+    qb.push(" THEN 'interacter' WHEN ");
+    push_device_bucket_role(qb, device_alias, user_id);
+    qb.push(" THEN 'viewer' ELSE NULL END");
+}
+
+/// True when device alias `d` carries at least one camera entity.
+fn push_device_carries_camera(qb: &mut QueryBuilder<Sqlite>) {
+    qb.push(
+        "EXISTS (SELECT 1 FROM entities ce \
+         WHERE ce.site_id = d.site_id AND ce.device_id = d.device_id \
+           AND ce.domain = 'camera')",
+    );
+}
+
+/// True when the user is permitted for at least one camera on device `d`
+/// (rule 2, one user-id bind).
+fn push_device_camera_permitted(qb: &mut QueryBuilder<Sqlite>, user_id: &str) {
+    qb.push(
+        "EXISTS (SELECT 1 FROM entities ce \
+         JOIN cameras c ON c.site_id = ce.site_id AND c.entity_id = ce.entity_id \
+         WHERE ce.site_id = d.site_id AND ce.device_id = d.device_id \
+           AND ce.domain = 'camera' AND ",
+    );
+    push_camera_rule(qb, user_id);
+    qb.push(")");
+}
+
+/// Device rule for a non-admin with alias `d`, ignoring presence: a device
+/// that carries any camera is allowed only with a normal bucket role AND rule
+/// 2 permission for at least one of its cameras. Other devices need only the
+/// bucket role. Binds the user id three times (bucket role twice, camera once).
+fn push_device_allowed_non_admin(qb: &mut QueryBuilder<Sqlite>, user_id: &str) {
+    qb.push("(");
+    push_device_bucket_role(qb, "d", user_id);
+    qb.push(" AND (NOT ");
+    push_device_carries_camera(qb);
+    qb.push(" OR ");
+    push_device_camera_permitted(qb, user_id);
+    qb.push("))");
+}
+
+/// Present, visible device for a non-admin (alias `d`).
+fn push_device_visible_non_admin(qb: &mut QueryBuilder<Sqlite>, user_id: &str) {
+    qb.push("(d.absent = 0 AND ");
+    push_device_allowed_non_admin(qb, user_id);
+    qb.push(")");
+}
+
+/// Present, visible device for either admin (all present devices) or a
+/// non-admin (normal bucket rule plus the camera-device restriction).
+pub(crate) fn push_device_visible(qb: &mut QueryBuilder<Sqlite>, admin: bool, user_id: &str) {
+    qb.push("(d.absent = 0 AND (")
+        .push_bind(admin as i64)
+        .push(" = 1 OR ");
+    push_device_allowed_non_admin(qb, user_id);
+    qb.push("))");
+}
+
+/// Entity visibility for a non-admin, entity alias `e`: camera entities follow
+/// only rule 2 (no bucket role needed); every other entity must belong to a
+/// present visible device (which includes the camera-device restriction).
+pub(crate) fn push_entity_visible_non_admin(qb: &mut QueryBuilder<Sqlite>, user_id: &str) {
+    qb.push("(");
+    push_camera_entity_access(qb, user_id);
+    qb.push(
+        " OR (e.domain <> 'camera' AND e.device_id IS NOT NULL AND EXISTS ( \
+            SELECT 1 FROM devices d \
+            WHERE d.site_id = e.site_id AND d.device_id = e.device_id AND ",
+    );
+    push_device_visible_non_admin(qb, user_id);
+    qb.push(")))");
+}
+
+/// Entity visibility for admins (everything) or non-admins (shared rule).
+pub(crate) fn push_entity_visible(qb: &mut QueryBuilder<Sqlite>, admin: bool, user_id: &str) {
+    qb.push("(").push_bind(admin as i64).push(" = 1 OR ");
+    push_entity_visible_non_admin(qb, user_id);
+    qb.push(")");
+}
+
+/// Site visibility for a non-admin: at least one visible present device or at
+/// least one permitted camera entity (even without a bucket role).
+fn push_site_visible_non_admin(qb: &mut QueryBuilder<Sqlite>, user_id: &str) {
+    qb.push("(EXISTS (SELECT 1 FROM devices d WHERE d.site_id = s.id AND ");
+    push_device_visible_non_admin(qb, user_id);
+    qb.push(") OR EXISTS (SELECT 1 FROM entities e WHERE e.site_id = s.id AND ");
+    push_camera_entity_access(qb, user_id);
+    qb.push(
+        " AND NOT EXISTS (SELECT 1 FROM devices d \
+         WHERE d.site_id = e.site_id AND d.device_id = e.device_id AND d.absent = 1)))",
+    );
+}
+
+/// Site visibility for admins (all sites) or non-admins (shared rule).
+fn push_site_visible(qb: &mut QueryBuilder<Sqlite>, admin: bool, user_id: &str) {
+    qb.push("(").push_bind(admin as i64).push(" = 1 OR ");
+    push_site_visible_non_admin(qb, user_id);
+    qb.push(")");
+}
+
+/// Rule 2 check for one existing camera entity. Applies to every user,
+/// including administrators: a picture requires an explicit selection. Missing
+/// entities, non-camera entities and absent camera devices all fail closed.
+pub async fn camera_permitted(
+    conn: &mut SqliteConnection,
+    user: &UserView,
+    site_id: &str,
+    entity_id: &str,
+) -> Result<bool, AppError> {
+    let mut qb = QueryBuilder::<Sqlite>::new(
+        "SELECT 1 FROM entities e \
+         JOIN cameras c ON c.site_id = e.site_id AND c.entity_id = e.entity_id \
+         WHERE e.site_id = ",
+    );
+    qb.push_bind(site_id)
+        .push(" AND e.entity_id = ")
+        .push_bind(entity_id)
+        .push(
+            " AND e.domain = 'camera' \
+             AND NOT EXISTS (SELECT 1 FROM devices d \
+                 WHERE d.site_id = e.site_id AND d.device_id = e.device_id \
+                   AND d.absent = 1) \
+             AND ",
+        );
+    push_camera_rule(&mut qb, &user.id);
+    qb.push(" LIMIT 1");
+    let found: Option<i64> = qb.build_query_scalar().fetch_optional(&mut *conn).await?;
+    Ok(found.is_some())
+}
+
 /// Effective access to one present device: the highest of the user's direct
 /// bucket role and roles granted by any group the user belongs to
 /// (`interacter` > `viewer` > none). `None` means the device does not exist
 /// (or is absent); `Some(Hidden)` means it exists but this user has no role on
-/// its bucket. Admins control everything.
+/// its bucket, or it carries a camera the user is not permitted to see.
+/// Admins control everything.
 pub async fn device_access(
     conn: &mut SqliteConnection,
     user: &UserView,
     site_id: &str,
     device_id: &str,
 ) -> Result<Option<AccessLevel>, AppError> {
-    let row = sqlx::query(
-        "SELECT d.absent AS absent, CASE \
-           WHEN EXISTS (SELECT 1 FROM bucket_user_roles bur \
-                        WHERE bur.bucket_id = d.bucket_id AND bur.user_id = ? AND bur.role = 'interacter') \
-             OR EXISTS (SELECT 1 FROM bucket_group_roles bgr \
-                        JOIN group_members gm ON gm.group_id = bgr.group_id \
-                        WHERE bgr.bucket_id = d.bucket_id AND gm.user_id = ? AND bgr.role = 'interacter') \
-           THEN 'interacter' \
-           WHEN EXISTS (SELECT 1 FROM bucket_user_roles bur \
-                        WHERE bur.bucket_id = d.bucket_id AND bur.user_id = ?) \
-             OR EXISTS (SELECT 1 FROM bucket_group_roles bgr \
-                        JOIN group_members gm ON gm.group_id = bgr.group_id \
-                        WHERE bgr.bucket_id = d.bucket_id AND gm.user_id = ?) \
-           THEN 'viewer' \
-           ELSE NULL END AS role \
-         FROM devices d WHERE d.site_id = ? AND d.device_id = ?",
-    )
-    .bind(&user.id)
-    .bind(&user.id)
-    .bind(&user.id)
-    .bind(&user.id)
-    .bind(site_id)
-    .bind(device_id)
-    .fetch_optional(&mut *conn)
-    .await?;
+    let mut qb = QueryBuilder::<Sqlite>::new("SELECT d.absent AS absent, ");
+    push_device_role_case(&mut qb, "d", &user.id);
+    qb.push(" AS role, ");
+    qb.push("(");
+    push_device_visible_non_admin(&mut qb, &user.id);
+    qb.push(") AS visible FROM devices d WHERE d.site_id = ")
+        .push_bind(site_id)
+        .push(" AND d.device_id = ")
+        .push_bind(device_id);
+    let row = qb.build().fetch_optional(&mut *conn).await?;
     let Some(row) = row else {
         return Ok(None);
     };
@@ -74,6 +257,10 @@ pub async fn device_access(
     }
     if user.is_admin {
         return Ok(Some(AccessLevel::Control));
+    }
+    let visible: i64 = row.try_get("visible")?;
+    if visible == 0 {
+        return Ok(Some(AccessLevel::Hidden));
     }
     let role: Option<String> = row.try_get("role")?;
     Ok(Some(match role.as_deref() {
@@ -292,21 +479,11 @@ async fn site_visible_in(
     if user.is_admin {
         return Ok(true);
     }
-    let granted: Option<i64> = sqlx::query_scalar(
-        "SELECT 1 FROM devices d \
-         WHERE d.site_id = ? AND d.absent = 0 AND ( \
-           EXISTS (SELECT 1 FROM bucket_user_roles bur \
-                   WHERE bur.bucket_id = d.bucket_id AND bur.user_id = ?) \
-           OR EXISTS (SELECT 1 FROM bucket_group_roles bgr \
-                      JOIN group_members gm ON gm.group_id = bgr.group_id \
-                      WHERE bgr.bucket_id = d.bucket_id AND gm.user_id = ?)) \
-         LIMIT 1",
-    )
-    .bind(site_id)
-    .bind(&user.id)
-    .bind(&user.id)
-    .fetch_optional(&mut *conn)
-    .await?;
+    let mut qb = QueryBuilder::<Sqlite>::new("SELECT 1 FROM sites s WHERE s.id = ");
+    qb.push_bind(site_id).push(" AND ");
+    push_site_visible_non_admin(&mut qb, &user.id);
+    qb.push(" LIMIT 1");
+    let granted: Option<i64> = qb.build_query_scalar().fetch_optional(&mut *conn).await?;
     Ok(granted.is_some())
 }
 
@@ -328,35 +505,20 @@ pub async fn list_visible_sites_page(
     limit: i64,
     offset: i64,
 ) -> Result<(i64, Vec<SiteView>), AppError> {
-    let admin = user.is_admin as i64;
-    let visible = "? = 1 OR EXISTS ( \
-        SELECT 1 FROM devices d \
-        WHERE d.site_id = s.id AND d.absent = 0 AND ( \
-          EXISTS (SELECT 1 FROM bucket_user_roles bur \
-                  WHERE bur.bucket_id = d.bucket_id AND bur.user_id = ?) \
-          OR EXISTS (SELECT 1 FROM bucket_group_roles bgr \
-                     JOIN group_members gm ON gm.group_id = bgr.group_id \
-                     WHERE bgr.bucket_id = d.bucket_id AND gm.user_id = ?)))";
     let mut tx = state.pool.begin().await?;
-    let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT COUNT(*) FROM sites s WHERE {visible}"
-    )))
-    .bind(admin)
-    .bind(&user.id)
-    .bind(&user.id)
-    .fetch_one(&mut *tx)
-    .await?;
-    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT {SITE_COLUMNS} FROM sites s LEFT JOIN site_status st ON st.site_id = s.id \
-         WHERE {visible} ORDER BY s.created_at, s.name LIMIT ? OFFSET ?"
-    )))
-    .bind(admin)
-    .bind(&user.id)
-    .bind(&user.id)
-    .bind(limit)
-    .bind(offset)
-    .fetch_all(&mut *tx)
-    .await?;
+    let mut count_qb = QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM sites s WHERE ");
+    push_site_visible(&mut count_qb, user.is_admin, &user.id);
+    let total: i64 = count_qb.build_query_scalar().fetch_one(&mut *tx).await?;
+    let mut rows_qb = QueryBuilder::<Sqlite>::new(format!(
+        "SELECT {SITE_COLUMNS} FROM sites s LEFT JOIN site_status st ON st.site_id = s.id WHERE "
+    ));
+    push_site_visible(&mut rows_qb, user.is_admin, &user.id);
+    rows_qb
+        .push(" ORDER BY s.created_at, s.name LIMIT ")
+        .push_bind(limit)
+        .push(" OFFSET ")
+        .push_bind(offset);
+    let rows = rows_qb.build().fetch_all(&mut *tx).await?;
     tx.commit().await?;
     let sites = rows
         .iter()
@@ -372,24 +534,13 @@ pub async fn get_visible_site(
     site_id: &str,
     user: &UserView,
 ) -> Result<Option<SiteView>, AppError> {
-    let admin = user.is_admin as i64;
-    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+    let mut qb = QueryBuilder::<Sqlite>::new(format!(
         "SELECT {SITE_COLUMNS} FROM sites s LEFT JOIN site_status st ON st.site_id = s.id \
-         WHERE s.id = ? AND (? = 1 OR EXISTS ( \
-           SELECT 1 FROM devices d \
-           WHERE d.site_id = s.id AND d.absent = 0 AND ( \
-             EXISTS (SELECT 1 FROM bucket_user_roles bur \
-                     WHERE bur.bucket_id = d.bucket_id AND bur.user_id = ?) \
-             OR EXISTS (SELECT 1 FROM bucket_group_roles bgr \
-                        JOIN group_members gm ON gm.group_id = bgr.group_id \
-                        WHERE bgr.bucket_id = d.bucket_id AND gm.user_id = ?))))"
-    )))
-    .bind(site_id)
-    .bind(admin)
-    .bind(&user.id)
-    .bind(&user.id)
-    .fetch_optional(&state.pool)
-    .await?;
+         WHERE s.id = "
+    ));
+    qb.push_bind(site_id).push(" AND ");
+    push_site_visible(&mut qb, user.is_admin, &user.id);
+    let row = qb.build().fetch_optional(&state.pool).await?;
     row.as_ref()
         .map(SiteView::from_row)
         .transpose()
@@ -403,13 +554,8 @@ fn push_device_scope(
     filters: &DeviceFilters,
 ) {
     qb.push(" WHERE d.site_id = ").push_bind(site_id);
-    qb.push(" AND d.absent = 0 AND (")
-        .push_bind(user.is_admin as i64)
-        .push(" = 1 OR EXISTS (SELECT 1 FROM bucket_user_roles bur WHERE bur.bucket_id = d.bucket_id AND bur.user_id = ")
-        .push_bind(user.id.as_str())
-        .push(") OR EXISTS (SELECT 1 FROM bucket_group_roles bgr JOIN group_members gm ON gm.group_id = bgr.group_id WHERE bgr.bucket_id = d.bucket_id AND gm.user_id = ")
-        .push_bind(user.id.as_str())
-        .push("))");
+    qb.push(" AND ");
+    push_device_visible(qb, user.is_admin, &user.id);
     if let Some(q) = filters.q.as_deref() {
         qb.push(" AND (instr(lower(coalesce(d.name, '')), ")
             .push_bind(q);
@@ -422,11 +568,17 @@ fn push_device_scope(
             .push_bind(q);
         qb.push(") > 0 OR instr(lower(coalesce(a.floor_name, '')), ")
             .push_bind(q);
-        qb.push(") > 0 OR EXISTS (SELECT 1 FROM entities e WHERE e.site_id = d.site_id AND e.device_id = d.device_id AND (instr(lower(e.entity_id), ")
-            .push_bind(q);
+        qb.push(
+            ") > 0 OR EXISTS (SELECT 1 FROM entities e \
+             WHERE e.site_id = d.site_id AND e.device_id = d.device_id \
+               AND (instr(lower(e.entity_id), ",
+        )
+        .push_bind(q);
         qb.push(") > 0 OR instr(lower(coalesce(e.friendly_name, '')), ")
             .push_bind(q);
-        qb.push(") > 0)))");
+        qb.push(") > 0) AND ");
+        push_entity_visible(qb, user.is_admin, &user.id);
+        qb.push("))");
     }
     if let Some(area_id) = filters.area_id.as_deref() {
         qb.push(" AND d.area_id = ").push_bind(area_id);
@@ -514,64 +666,28 @@ pub async fn list_visible_entities(
         tx.rollback().await?;
         return Ok(None);
     }
-    let admin = user.is_admin as i64;
-    let visible_clause = "? = 1 OR (entities.device_id IS NOT NULL AND EXISTS ( \
-        SELECT 1 FROM devices d \
-        WHERE d.site_id = entities.site_id AND d.device_id = entities.device_id \
-          AND d.absent = 0 AND ( \
-            EXISTS (SELECT 1 FROM bucket_user_roles bur \
-                    WHERE bur.bucket_id = d.bucket_id AND bur.user_id = ?) \
-            OR EXISTS (SELECT 1 FROM bucket_group_roles bgr \
-                       JOIN group_members gm ON gm.group_id = bgr.group_id \
-                       WHERE bgr.bucket_id = d.bucket_id AND gm.user_id = ?))))";
-    let filter_clause = "AND (? IS NULL OR domain = ?) \
-        AND (? IS NULL OR area_id = ?) \
-        AND (? IS NULL OR instr(lower(entity_id), ?) > 0 \
-             OR instr(lower(coalesce(friendly_name, '')), ?) > 0) \
-        AND NOT EXISTS (SELECT 1 FROM devices d \
-             WHERE d.site_id = entities.site_id AND d.device_id = entities.device_id \
-               AND d.absent = 1)";
-
-    let count_sql = format!(
-        "SELECT COUNT(*) FROM entities WHERE site_id = ? AND ({visible_clause}) {filter_clause}"
+    let mut count_qb =
+        QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM entities e WHERE e.site_id = ");
+    count_qb.push_bind(site_id).push(" AND ");
+    push_entity_visible(&mut count_qb, user.is_admin, &user.id);
+    push_entity_filters(&mut count_qb, filters);
+    let total: i64 = count_qb.build_query_scalar().fetch_one(&mut *tx).await?;
+    let mut rows_qb = QueryBuilder::<Sqlite>::new(
+        "SELECT e.entity_id AS entity_id, e.domain AS domain, \
+         e.friendly_name AS friendly_name, e.state AS state, e.device_id AS device_id, \
+         e.area_id AS area_id, e.area_name AS area_name, e.floor_id AS floor_id, \
+         e.floor_name AS floor_name, e.last_updated AS last_updated FROM entities e \
+         WHERE e.site_id = ",
     );
-    let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(count_sql))
-        .bind(site_id)
-        .bind(admin)
-        .bind(&user.id)
-        .bind(&user.id)
-        .bind(filters.domain.as_deref())
-        .bind(filters.domain.as_deref())
-        .bind(filters.area_id.as_deref())
-        .bind(filters.area_id.as_deref())
-        .bind(filters.q.as_deref())
-        .bind(filters.q.as_deref())
-        .bind(filters.q.as_deref())
-        .fetch_one(&mut *tx)
-        .await?;
-
-    let rows_sql = format!(
-        "SELECT entity_id, domain, friendly_name, state, device_id, area_id, area_name, \
-         floor_id, floor_name, last_updated FROM entities \
-         WHERE site_id = ? AND ({visible_clause}) {filter_clause} \
-         ORDER BY entity_id LIMIT ? OFFSET ?"
-    );
-    let rows = sqlx::query(sqlx::AssertSqlSafe(rows_sql))
-        .bind(site_id)
-        .bind(admin)
-        .bind(&user.id)
-        .bind(&user.id)
-        .bind(filters.domain.as_deref())
-        .bind(filters.domain.as_deref())
-        .bind(filters.area_id.as_deref())
-        .bind(filters.area_id.as_deref())
-        .bind(filters.q.as_deref())
-        .bind(filters.q.as_deref())
-        .bind(filters.q.as_deref())
-        .bind(filters.limit)
-        .bind(filters.offset)
-        .fetch_all(&mut *tx)
-        .await?;
+    rows_qb.push_bind(site_id).push(" AND ");
+    push_entity_visible(&mut rows_qb, user.is_admin, &user.id);
+    push_entity_filters(&mut rows_qb, filters);
+    rows_qb
+        .push(" ORDER BY e.entity_id LIMIT ")
+        .push_bind(filters.limit)
+        .push(" OFFSET ")
+        .push_bind(filters.offset);
+    let rows = rows_qb.build().fetch_all(&mut *tx).await?;
     tx.commit().await?;
     let entities = rows
         .iter()
@@ -598,6 +714,25 @@ pub async fn list_visible_entities(
     }))
 }
 
+fn push_entity_filters(qb: &mut QueryBuilder<Sqlite>, filters: &EntityFilters) {
+    qb.push(" AND (")
+        .push_bind(filters.domain.as_deref())
+        .push(" IS NULL OR e.domain = ")
+        .push_bind(filters.domain.as_deref())
+        .push(") AND (")
+        .push_bind(filters.area_id.as_deref())
+        .push(" IS NULL OR e.area_id = ")
+        .push_bind(filters.area_id.as_deref())
+        .push(") AND (")
+        .push_bind(filters.q.as_deref())
+        .push(" IS NULL OR instr(lower(e.entity_id), ")
+        .push_bind(filters.q.as_deref())
+        .push(") > 0 OR instr(lower(coalesce(e.friendly_name, '')), ")
+        .push_bind(filters.q.as_deref())
+        .push(") > 0) AND NOT EXISTS (SELECT 1 FROM devices d ")
+        .push("WHERE d.site_id = e.site_id AND d.device_id = e.device_id AND d.absent = 1)");
+}
+
 /// Areas (and floors) visible to the user for a site, paginated with a
 /// snapshot-consistent total. Non-admin areas are those containing at least
 /// one visible present device; floors are restricted to floors referenced by
@@ -617,37 +752,37 @@ pub async fn list_visible_areas_page(
         return Ok(None);
     }
     let admin = user.is_admin as i64;
-    let area_visible = "? = 1 OR EXISTS ( \
-        SELECT 1 FROM devices d \
-        WHERE d.site_id = a.site_id AND d.area_id = a.area_id \
-          AND d.area_id IS NOT NULL AND d.absent = 0 AND ( \
-            EXISTS (SELECT 1 FROM bucket_user_roles bur \
-                    WHERE bur.bucket_id = d.bucket_id AND bur.user_id = ?) \
-            OR EXISTS (SELECT 1 FROM bucket_group_roles bgr \
-                       JOIN group_members gm ON gm.group_id = bgr.group_id \
-                       WHERE bgr.bucket_id = d.bucket_id AND gm.user_id = ?)))";
-    let total_areas: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT COUNT(*) FROM areas a WHERE a.site_id = ? AND ({area_visible})"
-    )))
-    .bind(site_id)
-    .bind(admin)
-    .bind(&user.id)
-    .bind(&user.id)
-    .fetch_one(&mut *tx)
-    .await?;
-    let area_rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+    let mut total_areas_qb =
+        QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM areas a WHERE a.site_id = ");
+    total_areas_qb.push_bind(site_id).push(" AND (");
+    total_areas_qb.push_bind(admin).push(
+        " = 1 OR EXISTS (SELECT 1 FROM devices d \
+         WHERE d.site_id = a.site_id AND d.area_id = a.area_id \
+           AND d.area_id IS NOT NULL AND ",
+    );
+    push_device_visible_non_admin(&mut total_areas_qb, &user.id);
+    total_areas_qb.push("))");
+    let total_areas: i64 = total_areas_qb
+        .build_query_scalar()
+        .fetch_one(&mut *tx)
+        .await?;
+    let mut area_rows_qb = QueryBuilder::<Sqlite>::new(
         "SELECT a.area_id AS area_id, a.name AS name, a.floor_id AS floor_id, \
-         a.floor_name AS floor_name FROM areas a \
-         WHERE a.site_id = ? AND ({area_visible}) ORDER BY a.area_id LIMIT ? OFFSET ?"
-    )))
-    .bind(site_id)
-    .bind(admin)
-    .bind(&user.id)
-    .bind(&user.id)
-    .bind(area_limit)
-    .bind(area_offset)
-    .fetch_all(&mut *tx)
-    .await?;
+         a.floor_name AS floor_name FROM areas a WHERE a.site_id = ",
+    );
+    area_rows_qb.push_bind(site_id).push(" AND (");
+    area_rows_qb.push_bind(admin).push(
+        " = 1 OR EXISTS (SELECT 1 FROM devices d \
+         WHERE d.site_id = a.site_id AND d.area_id = a.area_id \
+           AND d.area_id IS NOT NULL AND ",
+    );
+    push_device_visible_non_admin(&mut area_rows_qb, &user.id);
+    area_rows_qb
+        .push(")) ORDER BY a.area_id LIMIT ")
+        .push_bind(area_limit)
+        .push(" OFFSET ")
+        .push_bind(area_offset);
+    let area_rows = area_rows_qb.build().fetch_all(&mut *tx).await?;
     let areas = area_rows
         .iter()
         .map(|row| {
@@ -660,37 +795,36 @@ pub async fn list_visible_areas_page(
         })
         .collect::<Result<Vec<_>, sqlx::Error>>()?;
 
-    let floor_visible = "? = 1 OR EXISTS ( \
-        SELECT 1 FROM areas a \
-        JOIN devices d ON d.site_id = a.site_id AND d.area_id = a.area_id \
-        WHERE a.site_id = f.site_id AND a.floor_id = f.floor_id \
-          AND d.absent = 0 AND ( \
-            EXISTS (SELECT 1 FROM bucket_user_roles bur \
-                    WHERE bur.bucket_id = d.bucket_id AND bur.user_id = ?) \
-            OR EXISTS (SELECT 1 FROM bucket_group_roles bgr \
-                       JOIN group_members gm ON gm.group_id = bgr.group_id \
-                       WHERE bgr.bucket_id = d.bucket_id AND gm.user_id = ?)))";
-    let total_floors: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT COUNT(*) FROM floors f WHERE f.site_id = ? AND ({floor_visible})"
-    )))
-    .bind(site_id)
-    .bind(admin)
-    .bind(&user.id)
-    .bind(&user.id)
-    .fetch_one(&mut *tx)
-    .await?;
-    let floor_rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT f.floor_id AS floor_id, f.name AS name FROM floors f \
-         WHERE f.site_id = ? AND ({floor_visible}) ORDER BY f.floor_id LIMIT ? OFFSET ?"
-    )))
-    .bind(site_id)
-    .bind(admin)
-    .bind(&user.id)
-    .bind(&user.id)
-    .bind(floor_limit)
-    .bind(floor_offset)
-    .fetch_all(&mut *tx)
-    .await?;
+    let mut total_floors_qb =
+        QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM floors f WHERE f.site_id = ");
+    total_floors_qb.push_bind(site_id).push(" AND (");
+    total_floors_qb.push_bind(admin).push(
+        " = 1 OR EXISTS (SELECT 1 FROM areas a \
+         JOIN devices d ON d.site_id = a.site_id AND d.area_id = a.area_id \
+         WHERE a.site_id = f.site_id AND a.floor_id = f.floor_id AND ",
+    );
+    push_device_visible_non_admin(&mut total_floors_qb, &user.id);
+    total_floors_qb.push("))");
+    let total_floors: i64 = total_floors_qb
+        .build_query_scalar()
+        .fetch_one(&mut *tx)
+        .await?;
+    let mut floor_rows_qb = QueryBuilder::<Sqlite>::new(
+        "SELECT f.floor_id AS floor_id, f.name AS name FROM floors f WHERE f.site_id = ",
+    );
+    floor_rows_qb.push_bind(site_id).push(" AND (");
+    floor_rows_qb.push_bind(admin).push(
+        " = 1 OR EXISTS (SELECT 1 FROM areas a \
+         JOIN devices d ON d.site_id = a.site_id AND d.area_id = a.area_id \
+         WHERE a.site_id = f.site_id AND a.floor_id = f.floor_id AND ",
+    );
+    push_device_visible_non_admin(&mut floor_rows_qb, &user.id);
+    floor_rows_qb
+        .push(")) ORDER BY f.floor_id LIMIT ")
+        .push_bind(floor_limit)
+        .push(" OFFSET ")
+        .push_bind(floor_offset);
+    let floor_rows = floor_rows_qb.build().fetch_all(&mut *tx).await?;
     let floors = floor_rows
         .iter()
         .map(|row| {

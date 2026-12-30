@@ -455,6 +455,7 @@ fn admin_view(user_id: &str) -> UserView {
         display_name: None,
         is_admin: true,
         is_active: true,
+        kind: "adult".to_string(),
         created_at: String::new(),
         updated_at: String::new(),
         last_login_at: None,

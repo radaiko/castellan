@@ -356,6 +356,73 @@ async fn insert_entities(
     Ok(())
 }
 
+/// Keep per-camera settings fail closed across syncs: a camera that disappears
+/// from the inventory loses its row, selections and outdoor flag (so a returning
+/// camera starts with nobody selected); a camera whose device_id changes also
+/// loses selections and its outdoor flag before the new association is stored.
+async fn sync_camera_settings(
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    site_id: &str,
+    entities: &[connector::Entity],
+) -> Result<(), sqlx::Error> {
+    let camera_ids: Vec<&str> = entities
+        .iter()
+        .filter(|entity| entity.domain == "camera")
+        .map(|entity| entity.entity_id.as_str())
+        .collect();
+    let ids_json = serde_json::to_string(&camera_ids).unwrap_or_else(|_| "[]".to_string());
+
+    // Cameras no longer present: drop the row (selections cascade) and its
+    // outdoor flag. A future camera with the same entity_id starts fresh.
+    sqlx::query(
+        "DELETE FROM cameras WHERE site_id = ? \
+           AND entity_id NOT IN (SELECT value FROM json_each(?))",
+    )
+    .bind(site_id)
+    .bind(&ids_json)
+    .execute(&mut **tx)
+    .await?;
+
+    // Cameras whose device association changed: clear selections and outdoor
+    // flag before updating device_id in the upsert below.
+    sqlx::query(
+        "DELETE FROM camera_selected_users \
+         WHERE site_id = ? AND EXISTS ( \
+           SELECT 1 FROM cameras c \
+           JOIN entities e ON e.site_id = c.site_id AND e.entity_id = c.entity_id \
+           WHERE c.site_id = camera_selected_users.site_id \
+             AND c.entity_id = camera_selected_users.entity_id \
+             AND e.domain = 'camera' AND c.device_id IS NOT e.device_id)",
+    )
+    .bind(site_id)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "UPDATE cameras SET outdoor = 0 \
+         WHERE site_id = ? AND EXISTS ( \
+           SELECT 1 FROM entities e \
+           WHERE e.site_id = cameras.site_id AND e.entity_id = cameras.entity_id \
+             AND e.domain = 'camera' AND cameras.device_id IS NOT e.device_id)",
+    )
+    .bind(site_id)
+    .execute(&mut **tx)
+    .await?;
+
+    for entity in entities.iter().filter(|entity| entity.domain == "camera") {
+        sqlx::query(
+            "INSERT INTO cameras (site_id, entity_id, device_id, outdoor) \
+             VALUES (?, ?, ?, 0) \
+             ON CONFLICT(site_id, entity_id) DO UPDATE SET device_id = excluded.device_id",
+        )
+        .bind(site_id)
+        .bind(&entity.entity_id)
+        .bind(&entity.device_id)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
 /// Atomically replace a site's inventory. Returns `false` (and writes nothing)
 /// when the site's revision changed since the sync started, so an older sync
 /// cannot overwrite newer configuration or status.
@@ -399,6 +466,7 @@ async fn replace_inventory(
     insert_devices(&mut tx, site_id, &inventory.devices).await?;
     mark_missing_devices_absent(&mut tx, site_id, &inventory.devices).await?;
     insert_entities(&mut tx, site_id, &inventory.entities).await?;
+    sync_camera_settings(&mut tx, site_id, &inventory.entities).await?;
 
     let unavailable = inventory
         .entities

@@ -12,6 +12,8 @@ pub struct UserView {
     pub display_name: Option<String>,
     pub is_admin: bool,
     pub is_active: bool,
+    /// Account kind: `adult`, `child` or `guest`.
+    pub kind: String,
     pub created_at: String,
     pub updated_at: String,
     pub last_login_at: Option<String>,
@@ -25,6 +27,7 @@ impl UserView {
             display_name: row.try_get("display_name")?,
             is_admin: row.try_get::<i64, _>("is_admin")? != 0,
             is_active: row.try_get::<i64, _>("is_active")? != 0,
+            kind: row.try_get("kind")?,
             created_at: row.try_get("created_at")?,
             updated_at: row.try_get("updated_at")?,
             last_login_at: row.try_get("last_login_at")?,
@@ -175,9 +178,10 @@ pub struct SiteRecord {
 
 /// Column list shared by user queries (no password_hash).
 pub const USER_COLUMNS: &str =
-    "id, username, display_name, is_admin, is_active, created_at, updated_at, last_login_at";
+    "id, username, display_name, is_admin, is_active, kind, created_at, updated_at, last_login_at";
 
 /// Column list for `users` aliased as `u` in joins (no password_hash).
 pub const USER_COLUMNS_ALIASED: &str = "u.id AS id, u.username AS username, \
     u.display_name AS display_name, u.is_admin AS is_admin, u.is_active AS is_active, \
+    u.kind AS kind, \
     u.created_at AS created_at, u.updated_at AS updated_at, u.last_login_at AS last_login_at";

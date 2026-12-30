@@ -199,6 +199,53 @@ bucket role and their related site/area metadata; bucket roles, group roles and
 membership changes take effect immediately, and admin endpoints remain hidden
 and server-enforced. Entities without a device are admin-only.
 
+### Cameras (server-side access; no UI yet)
+
+Camera access is server-side only for now: the built-in web UI does not yet
+show camera settings or pictures, and static dashboard HTML is still not
+filtered (copied camera names or text in a shared dashboard remain visible; see
+section 5). The API and server-side live/history/list filtering enforce these
+rules:
+
+- Every account has a `kind`: `adult` (default), `child` or `guest` (accepted
+  and returned by the user create/update/list APIs). A user sees a camera only
+  when individually selected for that camera, the account is active, and either
+  the camera is marked outdoor or the account is an adult. A `child` or `guest`
+  never sees an indoor camera, even if a selection row exists (for example
+  after changing their kind); changing `kind` takes effect immediately and
+  revokes the account's API tokens like a role change.
+- Bucket roles and group roles never grant camera access. For non-admins, a
+  device that carries any camera (and all of its entities) is visible only when
+  they have the normal bucket role **and** are permitted for at least one of
+  its cameras. Camera entities themselves follow only the camera rule, so a
+  permitted user sees them without a bucket role.
+- New cameras start indoor with nobody selected. When a camera disappears from
+  a site's inventory, or its HA `device_id` changes, sync deletes its selections
+  and outdoor flag; a site connection change clears all camera settings and
+  deleting a site or user cascades. Re-select accounts after a camera returns or
+  is reassigned.
+- Admins see camera names and settings for management, but get no picture or
+  permitted-camera list entry unless selected themselves.
+- Endpoints (cookie sessions only; API tokens and MCP cannot fetch pictures or
+  change access):
+  - `GET /api/v1/cameras` (admin): all cameras with site, name, `outdoor` and
+    `selected_user_ids`.
+  - `PUT /api/v1/sites/{id}/cameras/{entity_id}` (admin): replace
+    `{"outdoor": bool, "selected_user_ids": [...]}`. Unknown users and
+    `child`/`guest` users on an indoor camera return 422. You can mark a camera
+    outdoor to allow selecting a child or guest.
+  - `GET /api/v1/cameras/permitted` (any signed-in user): cameras the caller is
+    permitted to see, empty if none.
+  - `GET /api/v1/sites/{id}/cameras/{entity_id}/snapshot` (cookie session):
+    returns a current JPEG or PNG still fetched server-side from Home Assistant
+    after checking permission before and after the fetch. Responses are
+    `no-store`/`nosniff`; pictures are never stored or logged. Not permitted and
+    nonexistent both return 404.
+
+Migration 0010 adds account kinds and camera settings and preserves existing
+databases: existing users become `adult`, and existing camera entities get
+indoor settings with nobody selected.
+
 ### Upgrading an existing database to buckets
 
 When the Rust core opens a pre-bucket database it applies migration 0006. **This
