@@ -1,5 +1,6 @@
-//! Home Assistant connector: read-only REST config/states plus WebSocket
-//! registry reads for sync. The allowlisted dashboard action path is the only
+//! Home Assistant connector: read-only REST config/states/history plus
+//! WebSocket registry reads for sync and `recorder/statistics_during_period`
+//! for dashboard history. The allowlisted dashboard action path is the only
 //! place that calls HA services; sync never sends writes.
 //! Source-available, All Rights Reserved (see LICENSE).
 
@@ -15,6 +16,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const STATISTICS_TIMEOUT: Duration = Duration::from_secs(10);
 /// Upper bound for any single HA response or WebSocket message.
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// Upper bound for a single camera still relayed to a browser.
@@ -187,13 +189,7 @@ fn ws_url(base: &Url) -> Result<String, String> {
     Ok(url.to_string())
 }
 
-async fn registry_calls(base: &Url, token: &str) -> Result<HashMap<String, Vec<Value>>, String> {
-    const COMMANDS: [&str; 4] = [
-        "config/entity_registry/list",
-        "config/device_registry/list",
-        "config/area_registry/list",
-        "config/floor_registry/list",
-    ];
+async fn ws_connect(base: &Url, token: &str) -> Result<WsStream, String> {
     let url = ws_url(base)?;
     let request = url
         .into_client_request()
@@ -218,6 +214,23 @@ async fn registry_calls(base: &Url, token: &str) -> Result<HashMap<String, Vec<V
         if auth.get("type").and_then(Value::as_str) != Some("auth_ok") {
             return Err("Home Assistant websocket authentication failed".to_string());
         }
+        Ok(())
+    };
+    tokio::time::timeout(REQUEST_TIMEOUT, work)
+        .await
+        .map_err(|_| "Home Assistant websocket timeout".to_string())??;
+    Ok(ws)
+}
+
+async fn registry_calls(base: &Url, token: &str) -> Result<HashMap<String, Vec<Value>>, String> {
+    const COMMANDS: [&str; 4] = [
+        "config/entity_registry/list",
+        "config/device_registry/list",
+        "config/area_registry/list",
+        "config/floor_registry/list",
+    ];
+    let work = async {
+        let mut ws = ws_connect(base, token).await?;
         for (idx, cmd) in COMMANDS.iter().enumerate() {
             send_json(&mut ws, json!({ "id": idx + 1, "type": cmd })).await?;
         }
@@ -635,6 +648,66 @@ pub async fn fetch_camera_snapshot(
     })
 }
 
+fn rfc3339(unix: i64) -> Result<String, String> {
+    time::OffsetDateTime::from_unix_timestamp(unix)
+        .ok()
+        .and_then(|at| {
+            at.format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        })
+        .ok_or_else(|| "invalid timestamp".to_string())
+}
+
+/// Read one entity's pre-computed statistics over the read-only WebSocket.
+/// The raw `result` object is returned; callers keep only the requested key.
+pub async fn fetch_statistics(
+    base_url: &str,
+    token: &str,
+    entity_id: &str,
+    start: i64,
+    end: i64,
+    period: &str,
+) -> Result<Value, String> {
+    let base = normalize_base_url(base_url)?;
+    let start_time = rfc3339(start)?;
+    let end_time = rfc3339(end)?;
+    let work = async {
+        let mut ws = ws_connect(&base, token).await?;
+        send_json(
+            &mut ws,
+            json!({
+                "id": 1,
+                "type": "recorder/statistics_during_period",
+                "start_time": start_time,
+                "end_time": end_time,
+                "statistic_ids": [entity_id],
+                "period": period,
+                "types": ["mean", "min", "max"]
+            }),
+        )
+        .await?;
+        loop {
+            let msg = recv_json(&mut ws).await?;
+            if msg.get("id").and_then(Value::as_u64) != Some(1) {
+                continue;
+            }
+            if msg.get("type").and_then(Value::as_str) != Some("result") {
+                return Err("invalid Home Assistant statistics response".to_string());
+            }
+            if msg.get("success").and_then(Value::as_bool) != Some(true) {
+                return Err("Home Assistant denied statistics".to_string());
+            }
+            return msg
+                .get("result")
+                .cloned()
+                .ok_or_else(|| "missing Home Assistant statistics result".to_string());
+        }
+    };
+    tokio::time::timeout(STATISTICS_TIMEOUT, work)
+        .await
+        .map_err(|_| "Home Assistant statistics timeout".to_string())?
+}
+
 /// Read one entity's state changes (GET only). The body is capped; a very
 /// chatty entity over a long range fails instead of exhausting memory.
 pub async fn fetch_history(
@@ -645,22 +718,13 @@ pub async fn fetch_history(
     start: i64,
     end: i64,
 ) -> Result<Value, String> {
-    let stamp = |unix: i64| {
-        time::OffsetDateTime::from_unix_timestamp(unix)
-            .ok()
-            .and_then(|at| {
-                at.format(&time::format_description::well_known::Rfc3339)
-                    .ok()
-            })
-            .ok_or_else(|| "invalid history range".to_string())
-    };
     let base = normalize_base_url(base_url)?;
     let mut url = base
-        .join(&format!("api/history/period/{}", stamp(start)?))
+        .join(&format!("api/history/period/{}", rfc3339(start)?))
         .map_err(|_| "invalid site URL".to_string())?;
     url.query_pairs_mut()
         .append_pair("filter_entity_id", entity_id)
-        .append_pair("end_time", &stamp(end)?)
+        .append_pair("end_time", &rfc3339(end)?)
         .append_key_only("minimal_response")
         .append_key_only("no_attributes");
     let response = client
