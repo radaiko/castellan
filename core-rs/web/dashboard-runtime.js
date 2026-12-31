@@ -127,6 +127,34 @@
     return formatValue(value);
   }
 
+  function parseMultiply(node) {
+    return numericValue(node.getAttribute("data-castellan-multiply"));
+  }
+
+  function multiplyText(value, factor, decimals) {
+    var numeric = numericValue(value);
+    if (numeric === null) {
+      return null;
+    }
+    var result = numeric * factor;
+    if (!isFinite(result)) {
+      return null;
+    }
+    if (decimals !== null) {
+      return result.toFixed(decimals);
+    }
+    // Trim binary floating point noise (e.g. 16.069499999999998).
+    return String(Number(result.toPrecision(15)));
+  }
+
+  function parseUnit(node) {
+    var raw = node.getAttribute("data-castellan-unit");
+    if (raw === null) {
+      return "";
+    }
+    return String(raw).trim();
+  }
+
   var ENERGY_UNITS = ["Wh", "kWh", "MWh"];
 
   // Energy values step up one unit per 1000; null means unchanged.
@@ -644,15 +672,29 @@
     var label = node.getAttribute("data-castellan-label") ||
       (info && info.friendly_name) || node.getAttribute("data-castellan-entity");
     parts.label.textContent = String(label);
-    var raw = info ? getField(info, node.getAttribute("data-castellan-field"), null) : "";
-    var text = status === "unavailable"
-      ? "Unavailable"
-      : getField(info, node.getAttribute("data-castellan-field"), parseDecimals(node));
-    var unit = info && info.attributes && !node.getAttribute("data-castellan-field")
+    var field = node.getAttribute("data-castellan-field");
+    var decimals = parseDecimals(node);
+    var readout = (parts.kind === "tile" || parts.kind === "gauge") && !field;
+    var multiply = readout ? parseMultiply(node) : null;
+    var raw = info ? getField(info, field, null) : "";
+    var text;
+    if (status === "unavailable") {
+      text = "Unavailable";
+    } else if (multiply !== null) {
+      var scaled = multiplyText(info ? info.state : null, multiply, decimals);
+      text = scaled !== null ? scaled : getField(info, field, decimals);
+    } else {
+      text = getField(info, field, decimals);
+    }
+    var unit = info && info.attributes && !field
       ? info.attributes.unit_of_measurement
       : "";
+    var unitOverride = readout ? parseUnit(node) : "";
+    if (unitOverride) {
+      unit = unitOverride;
+    }
     if (status !== "unavailable" && typeof unit === "string" && unit) {
-      var energy = (parts.kind === "tile" || parts.kind === "gauge") && !node.getAttribute("data-castellan-field")
+      var energy = readout && multiply === null && !unitOverride
         ? energyText(info.state, unit)
         : null;
       text = energy !== null ? energy : text + " " + unit;
@@ -754,7 +796,15 @@
         continue;
       }
       var field = String(node.getAttribute("data-castellan-field") || "state");
-      var text = info ? getField(info, field, parseDecimals(node)) : "Unavailable";
+      var decimals = parseDecimals(node);
+      var multiply = field === "state" ? parseMultiply(node) : null;
+      var text = info ? getField(info, field, decimals) : "Unavailable";
+      if (info && multiply !== null) {
+        var scaled = multiplyText(info.state, multiply, decimals);
+        if (scaled !== null) {
+          text = scaled;
+        }
+      }
       if (node.textContent !== text) {
         node.textContent = text;
       }

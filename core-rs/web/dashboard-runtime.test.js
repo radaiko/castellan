@@ -530,6 +530,76 @@ test("tile, gauge and list rows show energy values in readable units", () => {
   assert.equal(rows[2].children[1].textContent, " 989.4 kWh");
 });
 
+test("tile, gauge and plain bindings multiply state and override the unit", () => {
+  const tile = (id, attrs) => makeElement("div", Object.assign({
+    "data-castellan-widget": "tile",
+    "data-castellan-entity": id,
+    "data-castellan-history": "off"
+  }, attrs || {}));
+  const gasTile = tile("sensor.gas", {
+    "data-castellan-multiply": "10.713",
+    "data-castellan-unit": "kWh",
+    "data-castellan-decimals": "2"
+  });
+  const noDecimals = tile("sensor.gas", {
+    "data-castellan-multiply": "10.713"
+  });
+  const gauge = makeElement("div", {
+    "data-castellan-widget": "gauge",
+    "data-castellan-entity": "sensor.gas",
+    "data-castellan-history": "off",
+    "data-castellan-multiply": "10.713",
+    "data-castellan-unit": "kWh",
+    "data-castellan-decimals": "1",
+    "data-castellan-min": "0",
+    "data-castellan-max": "100"
+  });
+  const unitOnly = tile("sensor.gas", {
+    "data-castellan-unit": "kWh",
+    "data-castellan-decimals": "1"
+  });
+  const plain = makeElement("span", {
+    "data-castellan-entity": "sensor.gas",
+    "data-castellan-multiply": "10.713",
+    "data-castellan-unit": "kWh",
+    "data-castellan-decimals": "2"
+  }, "loading");
+  const invalid = tile("sensor.energy", { "data-castellan-multiply": "abc" });
+  const nonFinite = tile("sensor.energy", { "data-castellan-multiply": "Infinity" });
+  const empty = tile("sensor.energy", { "data-castellan-multiply": "" });
+  const skippedEnergy = tile("sensor.energy", { "data-castellan-multiply": "1" });
+  const warnRaw = tile("sensor.gas", {
+    "data-castellan-multiply": "10.713",
+    "data-castellan-warn-above": "20"
+  });
+  const env = createRuntime({
+    "sensor.gas": { state: "12.3", attributes: { unit_of_measurement: "m\u00b3" } },
+    "sensor.energy": { state: "1256186", attributes: { unit_of_measurement: "Wh" } }
+  }, [gasTile, noDecimals, gauge, unitOnly, plain, invalid, nonFinite, empty, skippedEnergy, warnRaw]);
+  assert.equal(gasTile.castellanParts.value.textContent, "131.77 kWh");
+  assert.equal(noDecimals.castellanParts.value.textContent, "131.7699 m\u00b3");
+  assert.equal(gauge.castellanParts.value.textContent, "131.8 kWh");
+  assert.equal(gauge.castellanParts.fill.style.width, "12.3%");
+  assert.equal(unitOnly.castellanParts.value.textContent, "12.3 kWh");
+  assert.equal(plain.textContent, "131.77");
+  assert.equal(invalid.castellanParts.value.textContent, "1.26 MWh");
+  assert.equal(nonFinite.castellanParts.value.textContent, "1.26 MWh");
+  assert.equal(empty.castellanParts.value.textContent, "1.26 MWh");
+  assert.equal(skippedEnergy.castellanParts.value.textContent, "1256186 Wh");
+  assert.equal(warnRaw.hasAttribute("data-castellan-alert"), false, "warn threshold compares the raw state");
+
+  env.sendUpdate({
+    type: "castellan:update",
+    entities: {
+      "sensor.gas": { state: "21", attributes: { unit_of_measurement: "m\u00b3" } },
+      "sensor.energy": { state: "2000", attributes: { unit_of_measurement: "Wh" } }
+    }
+  });
+  assert.equal(gasTile.castellanParts.value.textContent, "224.97 kWh");
+  assert.equal(plain.textContent, "224.97");
+  assert.equal(warnRaw.getAttribute("data-castellan-alert"), "true");
+});
+
 test("history stays in raw energy units and names the unit in its summary", () => {
   const history = makeElement("div", {
     "data-castellan-widget": "history",
