@@ -3,7 +3,7 @@
 //! their rows never make an entity controllable or give it history.
 //! Source-available, All Rights Reserved (see LICENSE).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -81,6 +81,23 @@ fn matches(spec: &Spec<'_>, live: &Value) -> bool {
     })
 }
 
+async fn fetch_site_states(
+    state: &AppState,
+    url: &str,
+    token: &str,
+) -> Option<Arc<HashMap<String, Value>>> {
+    let permit = state.acquire_live_fetch_slot().await;
+    let raw = connector::fetch_states(&state.http, url, token).await;
+    drop(permit);
+    raw.ok().map(|items| {
+        let states: HashMap<String, Value> = items
+            .into_iter()
+            .filter_map(|item| Some((item.get("entity_id")?.as_str()?.to_string(), item)))
+            .collect();
+        Arc::new(states)
+    })
+}
+
 async fn site_states(state: &AppState, site_id: &str) -> Option<Arc<HashMap<String, Value>>> {
     let (url, token) = crate::live::load_connection(state, site_id).await.ok()??;
     let slot = state
@@ -97,18 +114,17 @@ async fn site_states(state: &AppState, site_id: &str) -> Option<Arc<HashMap<Stri
             return states.clone();
         }
     }
-    let permit = state.acquire_live_fetch_slot().await;
-    let raw = connector::fetch_states(&state.http, &url, token.as_str()).await;
-    drop(permit);
-    let states = raw.ok().map(|items| {
-        let states: HashMap<String, Value> = items
-            .into_iter()
-            .filter_map(|item| Some((item.get("entity_id")?.as_str()?.to_string(), item)))
-            .collect();
-        Arc::new(states)
-    });
+    let states = fetch_site_states(state, &url, token.as_str()).await;
     *cached = Some((Instant::now(), url, states.clone()));
     states
+}
+
+/// Fetch a site's states without reading or writing the list cache. Used for
+/// sites with permitted live bindings so every live refresh is fresh and a
+/// failure is not retained for the next refresh.
+async fn site_states_fresh(state: &AppState, site_id: &str) -> Option<Arc<HashMap<String, Value>>> {
+    let (url, token) = crate::live::load_connection(state, site_id).await.ok()??;
+    fetch_site_states(state, &url, token.as_str()).await
 }
 
 /// `(site_id, entity_id, name)` of every entity in `domain` the user may see.
@@ -147,7 +163,8 @@ async fn visible_entities(
 /// this performs all outbound Home Assistant reads before permissions are
 /// revalidated and results are finalized. Live bindings can reuse these
 /// per-refresh results (including recorded failures) instead of fetching a
-/// list-managed site again.
+/// list-managed site again; sites with permitted live bindings bypass the list
+/// cache so every live refresh is fresh.
 pub(crate) struct ListPrefetch {
     sites: HashMap<String, Option<Arc<HashMap<String, Value>>>>,
 }
@@ -164,12 +181,15 @@ impl ListPrefetch {
 }
 
 /// Complete all outbound HA state fetches needed by `specs` for the initial
-/// viewer. No response items are produced here.
+/// viewer. `fresh_sites` are sites with permitted live bindings: they bypass
+/// the list cache and their result is not cached. No response items are
+/// produced here.
 pub(crate) async fn prefetch_dashboard_lists(
     state: &AppState,
     user: &UserView,
     specs: &[String],
     scope: &DashboardScope,
+    fresh_sites: &HashSet<String>,
 ) -> Result<ListPrefetch, AppError> {
     let mut sites: HashMap<String, Option<Arc<HashMap<String, Value>>>> = HashMap::new();
     for raw in specs.iter().take(MAX_LISTS) {
@@ -189,7 +209,11 @@ pub(crate) async fn prefetch_dashboard_lists(
                 continue;
             }
             if !sites.contains_key(site_id) {
-                let states = site_states(state, site_id).await;
+                let states = if fresh_sites.contains(site_id) {
+                    site_states_fresh(state, site_id).await
+                } else {
+                    site_states(state, site_id).await
+                };
                 sites.insert(site_id.clone(), states);
             }
         }

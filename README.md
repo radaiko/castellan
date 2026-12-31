@@ -292,8 +292,9 @@ The core is a Rust service (axum + sqlx/SQLite).
     are bounded and sanitized; failed fetches degrade to cached state. Global
     admission caps live requests at 8 and outbound HA state fetches at 16, with
     429 backpressure, to bound fan-out; live bindings and self-filling lists
-    share one `GET /api/states` batch per involved site and refresh, and
-    binding-only batches keep only the bound entities. The built-in UI polls
+    share one `GET /api/states` batch per involved site and refresh; sites
+    with permitted live bindings bypass the list cache so every refresh is
+    fresh, and binding-only batches keep only the bound entities. The built-in UI polls
     `/live` every 10 seconds only while the viewer is open and document
     visible, updating values in place without reloading the iframe. The runtime and parent establish a
     per-load handshake carrying a one-shot channel value and transfer a

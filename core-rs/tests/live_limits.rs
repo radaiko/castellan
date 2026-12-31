@@ -5,7 +5,7 @@
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
 use axum::extract::State;
@@ -40,7 +40,7 @@ static SET_ENV: Once = Once::new();
 
 struct MockHa {
     token: String,
-    states: Vec<Value>,
+    states: Mutex<Vec<Value>>,
     fail_states: AtomicUsize,
     total_fetches: AtomicUsize,
     in_flight: AtomicUsize,
@@ -65,6 +65,14 @@ impl MockHa {
     fn release_all(&self) {
         self.release_tx.send_replace(true);
     }
+
+    fn set_state(&self, entity_id: &str, state: &str) {
+        for item in self.states.lock().unwrap().iter_mut() {
+            if item["entity_id"].as_str() == Some(entity_id) {
+                item["state"] = json!(state);
+            }
+        }
+    }
 }
 
 async fn states_handler(State(mock): State<Arc<MockHa>>, headers: HeaderMap) -> Response {
@@ -83,7 +91,8 @@ async fn states_handler(State(mock): State<Arc<MockHa>>, headers: HeaderMap) -> 
     if mock.fail_states.load(Ordering::SeqCst) != 0 {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    Json(json!(mock.states)).into_response()
+    let states = mock.states.lock().unwrap().clone();
+    Json(json!(states)).into_response()
 }
 
 fn authorized(headers: &HeaderMap, mock: &MockHa) -> bool {
@@ -146,7 +155,7 @@ async fn start_mock(entity_ids: &[String]) -> MockServer {
         .collect();
     let mock = Arc::new(MockHa {
         token: HA_TOKEN.to_string(),
-        states,
+        states: Mutex::new(states),
         fail_states: AtomicUsize::new(0),
         total_fetches: AtomicUsize::new(0),
         in_flight: AtomicUsize::new(0),
@@ -531,6 +540,76 @@ async fn failed_prefetched_site_is_reused_by_bindings_without_retry() {
         assert_eq!(entry["state"], "1");
     }
     assert_eq!(config["lists"][&list_key]["offline"], true);
+}
+
+#[tokio::test]
+async fn mixed_dashboard_fetches_fresh_each_refresh_past_list_cache() {
+    let f = fixture(&[]).await;
+    f.mock.mock.release_all();
+    let list_key = format!("domain=sensor site={SITE_ID}");
+    let html = format!(
+        r#"<span data-castellan-entity="{SITE_ID}:sensor.visible"></span>
+           <div data-castellan-widget="list" data-castellan-list="{list_key}"></div>"#
+    );
+    let entity_key = format!("{SITE_ID}:sensor.visible");
+    f.mock.mock.set_state("sensor.visible", "on");
+    let first = live_config_global(&f.state, &f.admin, &html, &DashboardScope::Global)
+        .await
+        .expect("first mixed refresh");
+    assert_eq!(f.mock.mock.total_fetches(), 1);
+    assert_eq!(first["entities"][&entity_key]["state"], "on");
+    assert_eq!(first["entities"][&entity_key]["live"], true);
+
+    // Second refresh occurs inside the 10-second list cache window; a site
+    // with a permitted live binding must still fetch fresh.
+    f.mock.mock.set_state("sensor.visible", "off");
+    let second = live_config_global(&f.state, &f.admin, &html, &DashboardScope::Global)
+        .await
+        .expect("second mixed refresh");
+    assert_eq!(
+        f.mock.mock.total_fetches(),
+        2,
+        "each mixed refresh must issue one fresh GET for the site"
+    );
+    assert_eq!(second["entities"][&entity_key]["state"], "off");
+    assert_eq!(second["entities"][&entity_key]["live"], true);
+    let items = second["lists"][&list_key]["items"].as_array().unwrap();
+    let listed = items
+        .iter()
+        .find(|item| item["name"] == "sensor.visible")
+        .expect("bound entity appears in list");
+    assert_eq!(listed["state"], "off");
+}
+
+#[tokio::test]
+async fn mixed_dashboard_recovers_from_failed_refresh_on_next_poll() {
+    let f = fixture(&[]).await;
+    f.mock.mock.release_all();
+    f.mock.mock.fail_states.store(1, Ordering::SeqCst);
+    let list_key = format!("domain=sensor site={SITE_ID}");
+    let html = format!(
+        r#"<span data-castellan-entity="{SITE_ID}:sensor.visible"></span>
+           <div data-castellan-widget="list" data-castellan-list="{list_key}"></div>"#
+    );
+    let entity_key = format!("{SITE_ID}:sensor.visible");
+    let failed = live_config_global(&f.state, &f.admin, &html, &DashboardScope::Global)
+        .await
+        .expect("failed mixed refresh");
+    assert_eq!(f.mock.mock.total_fetches(), 1);
+    assert_eq!(failed["entities"][&entity_key]["live"], false);
+    assert_eq!(failed["entities"][&entity_key]["state"], "1");
+    assert_eq!(failed["lists"][&list_key]["offline"], true);
+
+    // The next refresh must not reuse the failed attempt from a list cache.
+    f.mock.mock.fail_states.store(0, Ordering::SeqCst);
+    f.mock.mock.set_state("sensor.visible", "on");
+    let recovered = live_config_global(&f.state, &f.admin, &html, &DashboardScope::Global)
+        .await
+        .expect("recovered mixed refresh");
+    assert_eq!(f.mock.mock.total_fetches(), 2);
+    assert_eq!(recovered["entities"][&entity_key]["live"], true);
+    assert_eq!(recovered["entities"][&entity_key]["state"], "on");
+    assert_eq!(recovered["lists"][&list_key]["offline"], false);
 }
 
 #[tokio::test]

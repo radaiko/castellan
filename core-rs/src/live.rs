@@ -630,20 +630,24 @@ pub(crate) async fn live_config_global_sanitized<A: ActionPrincipal + ?Sized>(
     }
     drop(conn);
 
-    // Complete outbound list reads first (DB planning + one states fetch per
-    // involved site). Binding lookups reuse those results, including failures.
-    let list_prefetch =
-        crate::lists::prefetch_dashboard_lists(state, initial_user, &lists, scope).await?;
-
     let mut binding_needs: HashMap<String, HashSet<String>> = HashMap::new();
     for (_, site_id, entity_id, access) in &allowed {
-        if access.live_data_allowed() && list_prefetch.prefetched_site(site_id).is_none() {
+        if access.live_data_allowed() {
             binding_needs
                 .entry(site_id.clone())
                 .or_default()
                 .insert(entity_id.clone());
         }
     }
+    let fresh_sites: HashSet<String> = binding_needs.keys().cloned().collect();
+    // Complete outbound list reads first (DB planning + one states fetch per
+    // involved site). Sites with permitted live bindings bypass the list cache
+    // and are not cached, so binding lookups always share a fresh result
+    // (including a failure for this refresh only).
+    let list_prefetch =
+        crate::lists::prefetch_dashboard_lists(state, initial_user, &lists, scope, &fresh_sites)
+            .await?;
+    binding_needs.retain(|site_id, _| list_prefetch.prefetched_site(site_id).is_none());
     let mut connections: HashMap<String, Option<(String, Zeroizing<String>)>> = HashMap::new();
     for site_id in binding_needs.keys() {
         let connection = load_connection(state, site_id).await?;
@@ -1275,6 +1279,9 @@ mod tests {
         assert_eq!(kept["sensor.needed"]["state"], "on");
         assert!(!kept.contains_key("camera.unrelated"));
         assert!(!kept.contains_key("sensor.other"));
+        let serialized = serde_json::to_string(&kept).unwrap();
+        assert!(!serialized.contains("camera.unrelated"));
+        assert!(!serialized.contains("secret"));
         assert!(states_for_entities(None, &needed).is_empty());
     }
 
