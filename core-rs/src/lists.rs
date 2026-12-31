@@ -145,9 +145,22 @@ async fn visible_entities(
 
 /// Fetched states for every site needed by the requested list specs. Building
 /// this performs all outbound Home Assistant reads before permissions are
-/// revalidated and results are finalized.
+/// revalidated and results are finalized. Live bindings can reuse these
+/// per-refresh results (including recorded failures) instead of fetching a
+/// list-managed site again.
 pub(crate) struct ListPrefetch {
     sites: HashMap<String, Option<Arc<HashMap<String, Value>>>>,
+}
+
+impl ListPrefetch {
+    /// `None` if the site was not needed by any list, otherwise the shared
+    /// result: `Some(states)` or `None` when that site's fetch failed.
+    pub(crate) fn prefetched_site(
+        &self,
+        site_id: &str,
+    ) -> Option<&Option<Arc<HashMap<String, Value>>>> {
+        self.sites.get(site_id)
+    }
 }
 
 /// Complete all outbound HA state fetches needed by `specs` for the initial

@@ -453,6 +453,87 @@ async fn global_dashboard_batches_once_per_involved_site() {
 }
 
 #[tokio::test]
+async fn mixed_binding_and_list_share_one_states_fetch_per_site() {
+    let f = fixture(&[]).await;
+    f.mock.mock.release_all();
+    let list_key = format!("domain=sensor site={SITE_ID}");
+    let html = format!(
+        r#"<span data-castellan-entity="{SITE_ID}:sensor.visible"></span>
+           <div data-castellan-widget="list" data-castellan-list="{list_key}"></div>"#
+    );
+    let config = live_config_global(&f.state, &f.admin, &html, &DashboardScope::Global)
+        .await
+        .expect("mixed live config");
+    assert_eq!(
+        f.mock.mock.total_fetches(),
+        1,
+        "binding and list on one site must share a single states fetch"
+    );
+    assert_eq!(
+        config["entities"][format!("{SITE_ID}:sensor.visible")]["live"],
+        true
+    );
+    assert_eq!(config["lists"][&list_key]["offline"], false);
+    assert!(config["lists"][&list_key]["total"].as_u64().unwrap() >= 1);
+}
+
+#[tokio::test]
+async fn mixed_bindings_only_fetch_sites_not_already_prefetched() {
+    let f = fixture(&[]).await;
+    f.mock.mock.release_all();
+    let list_key = format!("domain=sensor site={SITE_ID}");
+    let html = format!(
+        r#"<span data-castellan-entity="{SITE_ID}:sensor.visible"></span>
+           <span data-castellan-entity="{SITE_ID_2}:sensor.second"></span>
+           <div data-castellan-widget="list" data-castellan-list="{list_key}"></div>"#
+    );
+    let config = live_config_global(&f.state, &f.admin, &html, &DashboardScope::Global)
+        .await
+        .expect("mixed live config");
+    assert_eq!(
+        f.mock.mock.total_fetches(),
+        2,
+        "one fetch for the prefetched list site and one for the binding-only site"
+    );
+    assert_eq!(
+        config["entities"][format!("{SITE_ID}:sensor.visible")]["live"],
+        true
+    );
+    assert_eq!(
+        config["entities"][format!("{SITE_ID_2}:sensor.second")]["live"],
+        true
+    );
+    assert_eq!(config["lists"][&list_key]["offline"], false);
+}
+
+#[tokio::test]
+async fn failed_prefetched_site_is_reused_by_bindings_without_retry() {
+    let f = fixture(&[]).await;
+    f.mock.mock.fail_states.store(1, Ordering::SeqCst);
+    f.mock.mock.release_all();
+    let list_key = format!("domain=sensor site={SITE_ID}");
+    let html = format!(
+        r#"<span data-castellan-entity="{SITE_ID}:sensor.visible"></span>
+           <span data-castellan-entity="{SITE_ID}:sensor.hidden"></span>
+           <div data-castellan-widget="list" data-castellan-list="{list_key}"></div>"#
+    );
+    let config = live_config_global(&f.state, &f.admin, &html, &DashboardScope::Global)
+        .await
+        .expect("mixed live config");
+    assert_eq!(
+        f.mock.mock.total_fetches(),
+        1,
+        "a failed prefetched site must not be fetched again for bindings"
+    );
+    for id in ["sensor.visible", "sensor.hidden"] {
+        let entry = &config["entities"][format!("{SITE_ID}:{id}")];
+        assert_eq!(entry["live"], false);
+        assert_eq!(entry["state"], "1");
+    }
+    assert_eq!(config["lists"][&list_key]["offline"], true);
+}
+
+#[tokio::test]
 async fn global_fetch_bound_holds_across_concurrent_dashboard_requests() {
     let f = fixture(&[]).await;
     let html = Fixture::html(&[

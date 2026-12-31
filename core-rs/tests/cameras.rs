@@ -2624,8 +2624,8 @@ async fn mixed_dashboard_reads_revalidate_session_after_all_outbound_reads() {
         )
     };
 
-    // Global /live: logout while the binding fetch is in flight; the list
-    // fetch still completes before revalidation rejects the whole response.
+    // Global /live: logout while the shared binding+list states fetch is in
+    // flight; all outbound reads complete before revalidation rejects it.
     {
         let w = setup_world().await;
         let html = dashboard_html(&w.site_id);
@@ -2651,15 +2651,13 @@ async fn mixed_dashboard_reads_revalidate_session_after_all_outbound_reads() {
         .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
         states_gate.release.notify_one();
-        states_gate.arrived.notified().await;
-        states_gate.release.notify_one();
         let (status, _, body) = handle.await.expect("live task");
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
         assert!(!body.to_string().contains("Kitchen Light"));
     }
 
-    // Embedded /html: password reset bumps the security version while reads
-    // are in flight; both binding and list fetches complete before 401.
+    // Embedded /html: password reset bumps the security version while the
+    // shared binding+list states fetch is in flight; it completes before 401.
     {
         let w = setup_world().await;
         let html = dashboard_html(&w.site_id);
@@ -2689,8 +2687,6 @@ async fn mixed_dashboard_reads_revalidate_session_after_all_outbound_reads() {
         )
         .await;
         assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
-        states_gate.release.notify_one();
-        states_gate.arrived.notified().await;
         states_gate.release.notify_one();
         let (status, _, bytes) = handle.await.expect("html task");
         assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -2722,8 +2718,6 @@ async fn mixed_dashboard_reads_revalidate_session_after_all_outbound_reads() {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        states_gate.release.notify_one();
-        states_gate.arrived.notified().await;
         states_gate.release.notify_one();
         let (status, _, body) = handle.await.expect("demote task");
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
