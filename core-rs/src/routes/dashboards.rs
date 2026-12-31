@@ -146,6 +146,8 @@ pub fn sanitize_dashboard_html(html: &str) -> String {
         "data-castellan-action",
         "data-castellan-field",
         "data-castellan-decimals",
+        "data-castellan-multiply",
+        "data-castellan-unit",
         "data-castellan-message-for",
         "data-castellan-widget",
         "data-castellan-label",
@@ -551,6 +553,15 @@ pub async fn dashboard_action(
 #[cfg(test)]
 mod tests {
     use super::sanitize_dashboard_html;
+
+    #[test]
+    fn display_conversion_attributes_survive_sanitizing() {
+        let input = "<div data-castellan-widget=\"tile\" data-castellan-entity=\"sensor.gas\" \
+            data-castellan-multiply=\"10.713\" data-castellan-unit=\"kWh\"></div>";
+        let out = sanitize_dashboard_html(input);
+        assert!(out.contains("data-castellan-multiply=\"10.713\""));
+        assert!(out.contains("data-castellan-unit=\"kWh\""));
+    }
 
     #[test]
     fn every_attribute_in_the_dashboard_guide_survives_sanitizing() {

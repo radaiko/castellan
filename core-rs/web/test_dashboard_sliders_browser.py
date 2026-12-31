@@ -47,6 +47,20 @@ def climate_mock(requests, lock, token):
                 "state": "heat",
                 "attributes": {"temperature": 21, "min_temp": 7.2, "max_temp": 60},
             }
+        if method == "GET" and path == "/api/states":
+            payload = [
+                {
+                    "entity_id": "light.hallway",
+                    "state": "off",
+                    "attributes": {"friendly_name": "Hallway Light"},
+                    "last_updated": "2026-12-23T10:00:00+00:00",
+                },
+                {
+                    "entity_id": "climate.room",
+                    "state": "heat",
+                    "attributes": {"temperature": 21, "min_temp": 7.2, "max_temp": 60},
+                },
+            ]
         if payload is None:
             return inner(method, path, headers)
         return 200, "application/json", json.dumps(payload).encode()
