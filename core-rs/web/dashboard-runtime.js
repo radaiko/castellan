@@ -674,7 +674,8 @@
     parts.label.textContent = String(label);
     var field = node.getAttribute("data-castellan-field");
     var decimals = parseDecimals(node);
-    var readout = (parts.kind === "tile" || parts.kind === "gauge") && !field;
+    var stateField = !field || field === "state";
+    var readout = (parts.kind === "tile" || parts.kind === "gauge") && stateField;
     var multiply = readout ? parseMultiply(node) : null;
     var raw = info ? getField(info, field, null) : "";
     var text;
@@ -686,15 +687,15 @@
     } else {
       text = getField(info, field, decimals);
     }
-    var unit = info && info.attributes && !field
+    var unitOverride = readout ? parseUnit(node) : "";
+    var unit = info && info.attributes && (!field || (readout && (multiply !== null || unitOverride)))
       ? info.attributes.unit_of_measurement
       : "";
-    var unitOverride = readout ? parseUnit(node) : "";
     if (unitOverride) {
       unit = unitOverride;
     }
     if (status !== "unavailable" && typeof unit === "string" && unit) {
-      var energy = readout && multiply === null && !unitOverride
+      var energy = (parts.kind === "tile" || parts.kind === "gauge") && !field && multiply === null && !unitOverride
         ? energyText(info.state, unit)
         : null;
       text = energy !== null ? energy : text + " " + unit;
@@ -797,13 +798,18 @@
       }
       var field = String(node.getAttribute("data-castellan-field") || "state");
       var decimals = parseDecimals(node);
-      var multiply = field === "state" ? parseMultiply(node) : null;
+      var isState = field === "state";
+      var multiply = isState ? parseMultiply(node) : null;
+      var unitOverride = isState ? parseUnit(node) : "";
       var text = info ? getField(info, field, decimals) : "Unavailable";
       if (info && multiply !== null) {
         var scaled = multiplyText(info.state, multiply, decimals);
         if (scaled !== null) {
           text = scaled;
         }
+      }
+      if (info && unitOverride && status !== "unavailable") {
+        text = text + " " + unitOverride;
       }
       if (node.textContent !== text) {
         node.textContent = text;

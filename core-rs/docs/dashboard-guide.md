@@ -69,12 +69,14 @@ own value and unit.
 display, for example a gas meter in m³ shown as `kWh` with `10.713`.
 `data-castellan-decimals` rounds the multiplied result; without it a plain
 numeric string is shown. `data-castellan-unit` replaces the Home Assistant unit
-text on tiles and gauges. Both apply to tile and gauge state values, and
-`data-castellan-multiply` also applies to plain entity state bindings; list rows
-and history charts keep raw values and units. This is display-only: warnings,
-`data-castellan-min`/`-max`, show-when conditions, gauge bars, history and
-actions still use the raw state and unit. With `data-castellan-multiply` the
-automatic Wh/kWh/MWh energy conversion is skipped.
+text on tiles and gauges and appends its text (after a space) to plain state
+bindings. Both attributes apply to tile and gauge state values, including an
+explicit `data-castellan-field="state"`, and to plain state bindings; other
+fields are left unchanged, and list rows and history charts keep raw values and
+units. This is display-only: warnings, `data-castellan-min`/`-max`, show-when
+conditions, gauge bars, history and actions still use the raw state and unit.
+With `data-castellan-multiply` the automatic Wh/kWh/MWh energy conversion is
+skipped.
 
 ## History
 
