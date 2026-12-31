@@ -8,19 +8,20 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Once};
 use std::time::Duration;
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use castellan_core::config::Config;
+use castellan_core::dashboards::DashboardScope;
 use castellan_core::db;
 use castellan_core::error::AppError;
-use castellan_core::live::live_config;
+use castellan_core::live::{live_config, live_config_global};
 use castellan_core::models::UserView;
 use castellan_core::state::{AppState, MAX_CONCURRENT_LIVE_FETCHES, MAX_CONCURRENT_LIVE_REQUESTS};
-use serde_json::json;
+use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use tempfile::TempDir;
 use tokio::sync::watch;
@@ -28,6 +29,7 @@ use tokio::sync::watch;
 const ENV_NAME: &str = "TEST_LIVE_LIMIT_HA_TOKEN";
 const HA_TOKEN: &str = "live-limit-test-token";
 const SITE_ID: &str = "limit-site";
+const SITE_ID_2: &str = "limit-site-2";
 const ADMIN_ID: &str = "limit-admin";
 const VIEWER_ID: &str = "limit-viewer";
 const BUCKET_ID: &str = "limit-bucket";
@@ -38,6 +40,8 @@ static SET_ENV: Once = Once::new();
 
 struct MockHa {
     token: String,
+    states: Vec<Value>,
+    fail_states: AtomicUsize,
     total_fetches: AtomicUsize,
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
@@ -63,11 +67,7 @@ impl MockHa {
     }
 }
 
-async fn state_handler(
-    State(mock): State<Arc<MockHa>>,
-    Path(entity_id): Path<String>,
-    headers: HeaderMap,
-) -> Response {
+async fn states_handler(State(mock): State<Arc<MockHa>>, headers: HeaderMap) -> Response {
     if !authorized(&headers, &mock) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
@@ -80,13 +80,10 @@ async fn state_handler(
     let mut rx = mock.release_tx.subscribe();
     let _ = rx.wait_for(|released| *released).await;
     mock.in_flight.fetch_sub(1, Ordering::SeqCst);
-    Json(json!({
-        "entity_id": entity_id,
-        "state": "on",
-        "attributes": { "friendly_name": entity_id },
-        "last_updated": "2026-12-22T10:00:00+00:00"
-    }))
-    .into_response()
+    if mock.fail_states.load(Ordering::SeqCst) != 0 {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    Json(json!(mock.states)).into_response()
 }
 
 fn authorized(headers: &HeaderMap, mock: &MockHa) -> bool {
@@ -134,10 +131,23 @@ impl Drop for MockServer {
     }
 }
 
-async fn start_mock() -> MockServer {
+async fn start_mock(entity_ids: &[String]) -> MockServer {
     let (release_tx, _release_rx) = watch::channel(false);
+    let states = entity_ids
+        .iter()
+        .map(|entity_id| {
+            json!({
+                "entity_id": entity_id,
+                "state": "on",
+                "attributes": { "friendly_name": entity_id },
+                "last_updated": "2026-12-22T10:00:00+00:00"
+            })
+        })
+        .collect();
     let mock = Arc::new(MockHa {
         token: HA_TOKEN.to_string(),
+        states,
+        fail_states: AtomicUsize::new(0),
         total_fetches: AtomicUsize::new(0),
         in_flight: AtomicUsize::new(0),
         max_in_flight: AtomicUsize::new(0),
@@ -145,7 +155,7 @@ async fn start_mock() -> MockServer {
         release_tx,
     });
     let app = Router::new()
-        .route("/api/states/{entity_id}", get(state_handler))
+        .route("/api/states", get(states_handler))
         .with_state(mock.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -216,7 +226,10 @@ async fn insert_entity(pool: &SqlitePool, entity_id: &str, device_id: Option<&st
 /// is not, so it must never be fetched for the viewer.
 async fn fixture(extras: &[String]) -> Fixture {
     SET_ENV.call_once(|| std::env::set_var(ENV_NAME, HA_TOKEN));
-    let mock = start_mock().await;
+    let mut all_ids = vec!["sensor.visible".to_string(), "sensor.hidden".to_string()];
+    all_ids.extend(extras.iter().cloned());
+    all_ids.push("sensor.second".to_string());
+    let mock = start_mock(&all_ids).await;
     let dir = tempfile::tempdir().expect("tempdir");
     let mut config = Config::for_tests(dir.path().join("live-limits.db"));
     config.allowed_token_envs = vec![ENV_NAME.to_string()];
@@ -273,6 +286,18 @@ async fn fixture(extras: &[String]) -> Fixture {
     .await
     .expect("insert site");
     sqlx::query(
+        "INSERT INTO sites (id, name, url, token_env, created_at, updated_at) \
+         VALUES (?, 'Limit site 2', ?, ?, ?, ?)",
+    )
+    .bind(SITE_ID_2)
+    .bind(mock.base_url())
+    .bind(ENV_NAME)
+    .bind(&now)
+    .bind(&now)
+    .execute(&pool)
+    .await
+    .expect("insert site 2");
+    sqlx::query(
         "INSERT INTO devices (site_id, device_id, name, bucket_id, carries_camera) VALUES (?, 'dev1', 'Limit lamp', ?, 0)",
     )
     .bind(SITE_ID)
@@ -286,6 +311,14 @@ async fn fixture(extras: &[String]) -> Fixture {
     for id in extras {
         insert_entity(&pool, id, None).await;
     }
+    sqlx::query(
+        "INSERT INTO entities (site_id, entity_id, domain, friendly_name, state) \
+         VALUES (?, 'sensor.second', 'sensor', 'second', '1')",
+    )
+    .bind(SITE_ID_2)
+    .execute(&pool)
+    .await
+    .expect("insert site 2 entity");
 
     let admin = load_user(&pool, ADMIN_ID).await;
     let viewer = load_user(&pool, VIEWER_ID).await;
@@ -359,31 +392,91 @@ async fn saturated_admission_rejects_before_database_or_ha_fetch() {
 }
 
 #[tokio::test]
-async fn global_fetch_bound_holds_across_concurrent_dashboard_requests() {
-    let extras = Fixture::entity_ids("a", 24);
+async fn many_bindings_use_one_batch_fetch_and_keep_256() {
+    let extras = Fixture::entity_ids("m", 256);
     let f = fixture(&extras).await;
-    let groups: Vec<Vec<String>> = extras.chunks(8).map(|chunk| chunk.to_vec()).collect();
-    assert_eq!(groups.len(), 3);
+    f.mock.mock.release_all();
+    let html = Fixture::html(&extras);
+    let config = live_config(&f.state, SITE_ID, &f.admin, &html)
+        .await
+        .expect("live config");
+    let entities = config["entities"].as_object().expect("entities map");
+    assert_eq!(entities.len(), 256, "{config}");
+    assert!(entities.values().all(|entry| entry["live"] == true));
+    assert_eq!(
+        f.mock.mock.total_fetches(),
+        1,
+        "all bindings on one site must use one batched states request"
+    );
+    assert_eq!(f.mock.mock.max_in_flight(), 1);
+}
 
-    let handles: Vec<_> = groups
-        .iter()
-        .map(|id_set| {
+#[tokio::test]
+async fn failed_batch_folds_back_to_cached_entries() {
+    let f = fixture(&[]).await;
+    f.mock.mock.fail_states.store(1, Ordering::SeqCst);
+    f.mock.mock.release_all();
+    let html = Fixture::html(&["sensor.visible".to_string(), "sensor.hidden".to_string()]);
+    let config = live_config(&f.state, SITE_ID, &f.admin, &html)
+        .await
+        .expect("live config");
+    let entities = config["entities"].as_object().expect("entities map");
+    assert_eq!(entities.len(), 2, "{config}");
+    for id in ["sensor.visible", "sensor.hidden"] {
+        assert_eq!(entities[id]["live"], false, "{config}");
+        assert_eq!(entities[id]["state"], "1", "{config}");
+        assert_eq!(entities[id]["attributes"], json!({}), "{config}");
+    }
+    assert_eq!(f.mock.mock.total_fetches(), 1);
+}
+
+#[tokio::test]
+async fn global_dashboard_batches_once_per_involved_site() {
+    let extras = Fixture::entity_ids("g", 8);
+    let f = fixture(&extras).await;
+    f.mock.mock.release_all();
+    let mut bindings: Vec<String> = extras.iter().map(|id| format!("{SITE_ID}:{id}")).collect();
+    bindings.push(format!("{SITE_ID_2}:sensor.second"));
+    let html = Fixture::html(&bindings);
+    let config = live_config_global(&f.state, &f.admin, &html, &DashboardScope::Global)
+        .await
+        .expect("global live config");
+    let entities = config["entities"].as_object().expect("entities map");
+    assert_eq!(entities.len(), bindings.len(), "{config}");
+    assert!(entities.values().all(|entry| entry["live"] == true));
+    assert_eq!(
+        f.mock.mock.total_fetches(),
+        2,
+        "one states batch per involved site"
+    );
+    assert!(f.mock.mock.max_in_flight() <= 2);
+}
+
+#[tokio::test]
+async fn global_fetch_bound_holds_across_concurrent_dashboard_requests() {
+    let f = fixture(&[]).await;
+    let html = Fixture::html(&[
+        format!("{SITE_ID}:sensor.visible"),
+        format!("{SITE_ID_2}:sensor.second"),
+    ]);
+    let handles: Vec<_> = (0..MAX_CONCURRENT_LIVE_REQUESTS)
+        .map(|_| {
             let state = f.state.clone();
             let admin = f.admin.clone();
-            let html = Fixture::html(id_set);
-            tokio::spawn(async move { live_config(&state, SITE_ID, &admin, &html).await })
+            let html = html.clone();
+            tokio::spawn(async move {
+                live_config_global(&state, &admin, &html, &DashboardScope::Global).await
+            })
         })
         .collect();
 
-    // The mock holds every response, so exactly the global fetch bound can be
-    // in flight even though three dashboards each requested eight entities.
+    // Each admitted dashboard requests one batch from each of two sites, so
+    // the global fetch bound (16) is saturated without exceeding admission.
+    let expected = MAX_CONCURRENT_LIVE_REQUESTS * 2;
+    assert_eq!(expected, MAX_CONCURRENT_LIVE_FETCHES);
     wait_for_in_flight(&f.mock.mock, MAX_CONCURRENT_LIVE_FETCHES).await;
     assert_eq!(f.mock.mock.max_in_flight(), MAX_CONCURRENT_LIVE_FETCHES);
-    assert_eq!(
-        f.mock.mock.total_fetches(),
-        MAX_CONCURRENT_LIVE_FETCHES,
-        "queued fetches must wait for a global slot"
-    );
+    assert_eq!(f.mock.mock.total_fetches(), MAX_CONCURRENT_LIVE_FETCHES);
     assert!(
         tokio::time::timeout(
             Duration::from_millis(100),
@@ -399,13 +492,13 @@ async fn global_fetch_bound_holds_across_concurrent_dashboard_requests() {
     for handle in handles {
         let config = handle.await.expect("dashboard task").expect("live config");
         let entities = config["entities"].as_object().expect("entities map");
-        assert_eq!(entities.len(), 8, "{config}");
+        assert_eq!(entities.len(), 2, "{config}");
         assert!(entities.values().all(|entry| entry["live"] == true));
     }
     assert_eq!(
         f.mock.mock.total_fetches(),
-        24,
-        "every admitted entity is eventually fetched once"
+        MAX_CONCURRENT_LIVE_FETCHES,
+        "each dashboard fetches each involved site once"
     );
     assert_eq!(
         f.mock.mock.max_in_flight(),
@@ -425,17 +518,20 @@ async fn global_fetch_bound_holds_across_concurrent_dashboard_requests() {
 
 #[tokio::test]
 async fn cancelling_inflight_snapshot_releases_admission_and_fetch_slots() {
-    let extras = Fixture::entity_ids("c", 8);
-    let f = fixture(&extras).await;
-    let html = Fixture::html(&extras);
+    let f = fixture(&[]).await;
+    let html = Fixture::html(&[
+        format!("{SITE_ID}:sensor.visible"),
+        format!("{SITE_ID_2}:sensor.second"),
+    ]);
 
     let state = f.state.clone();
     let admin = f.admin.clone();
     let html_owned = html.clone();
-    let handle =
-        tokio::spawn(async move { live_config(&state, SITE_ID, &admin, &html_owned).await });
+    let handle = tokio::spawn(async move {
+        live_config_global(&state, &admin, &html_owned, &DashboardScope::Global).await
+    });
 
-    wait_for_in_flight(&f.mock.mock, extras.len()).await;
+    wait_for_in_flight(&f.mock.mock, 2).await;
     assert_eq!(
         f.state.live_request_slots.available_permits(),
         MAX_CONCURRENT_LIVE_REQUESTS - 1,
@@ -443,8 +539,8 @@ async fn cancelling_inflight_snapshot_releases_admission_and_fetch_slots() {
     );
     assert_eq!(
         f.state.live_fetch_slots.available_permits(),
-        MAX_CONCURRENT_LIVE_FETCHES - extras.len(),
-        "in-flight snapshot holds one fetch slot per active fetch"
+        MAX_CONCURRENT_LIVE_FETCHES - 2,
+        "in-flight snapshot holds one fetch slot per site batch"
     );
 
     handle.abort();
@@ -465,11 +561,11 @@ async fn cancelling_inflight_snapshot_releases_admission_and_fetch_slots() {
 
     // The freed capacity is immediately usable by a fresh snapshot.
     f.mock.mock.release_all();
-    let config = live_config(&f.state, SITE_ID, &f.admin, &html)
+    let config = live_config_global(&f.state, &f.admin, &html, &DashboardScope::Global)
         .await
         .expect("fresh snapshot after cancellation should succeed");
     let entities = config["entities"].as_object().expect("entities map");
-    assert_eq!(entities.len(), extras.len(), "{config}");
+    assert_eq!(entities.len(), 2, "{config}");
     assert!(entities.values().all(|entry| entry["live"] == true));
     assert_eq!(
         f.state.live_request_slots.available_permits(),
@@ -483,37 +579,34 @@ async fn cancelling_inflight_snapshot_releases_admission_and_fetch_slots() {
 
 #[tokio::test]
 async fn queued_snapshot_can_be_cancelled_while_waiting_for_fetch_capacity() {
-    // Two dashboards occupy all 16 fetch slots; a third request is admitted but
-    // has no fetch slots yet. Cancelling it must not issue any of its fetches.
-    let extras = Fixture::entity_ids("q", 24);
-    let f = fixture(&extras).await;
-    let first = Fixture::html(&extras[0..8]);
-    let second = Fixture::html(&extras[8..16]);
-    let third = Fixture::html(&extras[16..24]);
+    // All 16 fetch slots are held, so an admitted dashboard waits for the
+    // first site batch. Cancelling it must not issue any HA fetch and must
+    // release its admission slot.
+    let f = fixture(&[]).await;
+    let html = Fixture::html(&[format!("{SITE_ID}:sensor.visible")]);
 
-    let spawn_snapshot = |html: String| {
-        let state = f.state.clone();
-        let admin = f.admin.clone();
-        tokio::spawn(async move { live_config(&state, SITE_ID, &admin, &html).await })
-    };
-    let first_handle = spawn_snapshot(first);
-    let second_handle = spawn_snapshot(second);
-    wait_for_in_flight(&f.mock.mock, MAX_CONCURRENT_LIVE_FETCHES).await;
-    assert_eq!(f.mock.mock.total_fetches(), MAX_CONCURRENT_LIVE_FETCHES);
+    let mut held = Vec::new();
+    for _ in 0..MAX_CONCURRENT_LIVE_FETCHES {
+        held.push(f.state.acquire_live_fetch_slot().await);
+    }
+    assert_eq!(f.state.live_fetch_slots.available_permits(), 0);
 
-    let mut third_handle = spawn_snapshot(third);
-    // Give the third request time to reach the fetch semaphore queue; it must
-    // not be able to issue a fetch while all slots are held.
+    let state = f.state.clone();
+    let admin = f.admin.clone();
+    let html_owned = html.clone();
+    let mut third_handle = tokio::spawn(async move {
+        live_config_global(&state, &admin, &html_owned, &DashboardScope::Global).await
+    });
     assert!(
         tokio::time::timeout(Duration::from_millis(100), &mut third_handle)
             .await
             .is_err(),
-        "third snapshot must be waiting for fetch capacity"
+        "snapshot must be waiting for fetch capacity"
     );
     assert_eq!(
         f.mock.mock.total_fetches(),
-        MAX_CONCURRENT_LIVE_FETCHES,
-        "queued snapshot must not exceed the fetch bound"
+        0,
+        "queued snapshot must not issue a fetch without a slot"
     );
 
     third_handle.abort();
@@ -524,29 +617,26 @@ async fn queued_snapshot_can_be_cancelled_while_waiting_for_fetch_capacity() {
             .is_cancelled(),
         "queued snapshot must be cancellable"
     );
-
-    // Releasing the first two completes both without ever fetching the third
-    // request's entities.
-    f.mock.mock.release_all();
-    let first_result = first_handle
-        .await
-        .expect("first task")
-        .expect("first config");
-    let second_result = second_handle
-        .await
-        .expect("second task")
-        .expect("second config");
-    assert_eq!(first_result["entities"].as_object().unwrap().len(), 8);
-    assert_eq!(second_result["entities"].as_object().unwrap().len(), 8);
-    assert_eq!(
-        f.mock.mock.total_fetches(),
-        MAX_CONCURRENT_LIVE_FETCHES,
-        "cancelled queued snapshot must never fetch"
-    );
     assert_eq!(
         f.state.live_request_slots.available_permits(),
-        MAX_CONCURRENT_LIVE_REQUESTS
+        MAX_CONCURRENT_LIVE_REQUESTS,
+        "cancelled snapshot must release its admission slot"
     );
+    assert_eq!(f.mock.mock.total_fetches(), 0);
+
+    drop(held);
+    assert_eq!(
+        f.state.live_fetch_slots.available_permits(),
+        MAX_CONCURRENT_LIVE_FETCHES
+    );
+    f.mock.mock.release_all();
+    let config = live_config_global(&f.state, &f.admin, &html, &DashboardScope::Global)
+        .await
+        .expect("snapshot after releasing slots should succeed");
+    let entities = config["entities"].as_object().expect("entities map");
+    assert_eq!(entities.len(), 1, "{config}");
+    assert_eq!(entities[&format!("{SITE_ID}:sensor.visible")]["live"], true);
+    assert_eq!(f.mock.mock.total_fetches(), 1);
     assert_eq!(
         f.state.live_fetch_slots.available_permits(),
         MAX_CONCURRENT_LIVE_FETCHES

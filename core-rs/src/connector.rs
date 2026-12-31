@@ -542,9 +542,9 @@ fn normalize_base_url(raw: &str) -> Result<Url, String> {
     Ok(url)
 }
 
-/// Fetch the current state of one entity from Home Assistant. Used by the
-/// live dashboard snapshot (after permission filtering) and for read-back
-/// after a restricted service call. Response bodies are tightly capped.
+/// Fetch the current state of one entity from Home Assistant. Used for
+/// read-back after a restricted service call. Response bodies are tightly
+/// capped.
 pub async fn fetch_state(
     client: &Client,
     base_url: &str,

@@ -246,7 +246,10 @@ async fn states_handler(
     State(mock): State<Arc<Mutex<MockHa>>>,
     headers: HeaderMap,
 ) -> Response<Body> {
-    let expected = format!("Bearer {}", mock.lock().unwrap().token);
+    let (expected, light_on) = {
+        let m = mock.lock().unwrap();
+        (format!("Bearer {}", m.token), m.light_on)
+    };
     if headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -258,10 +261,10 @@ async fn states_handler(
             .unwrap();
     }
     let body = json!([
-        { "entity_id": "light.hallway", "state": "on",
-          "attributes": { "friendly_name": "Hallway Light" }, "last_updated": "2026-12-22T10:00:00+00:00" },
+        { "entity_id": "light.hallway", "state": if light_on { "on" } else { "off" },
+          "attributes": { "friendly_name": "Hallway Light", "brightness": 180 }, "last_updated": "2026-12-22T10:00:00+00:00" },
         { "entity_id": "sensor.temp", "state": "21.5",
-          "attributes": { "friendly_name": "Hall Temp" }, "last_updated": "2026-12-22T10:00:01+00:00" },
+          "attributes": { "friendly_name": "Hall Temp", "unit_of_measurement": "C" }, "last_updated": "2026-12-22T10:00:01+00:00" },
         { "entity_id": "camera.garage", "state": "idle",
           "attributes": { "friendly_name": "Garage Cam" }, "last_updated": "2026-12-22T10:00:02+00:00" },
         { "entity_id": "sensor.orphan", "state": "1",
@@ -5330,7 +5333,8 @@ async fn live_dashboard_values_and_actions_are_permission_filtered_and_verified(
     assert_eq!(bob_entities[&temp_key]["state"], "21.5");
     assert_eq!(bob_entities[&temp_key]["can_control"], false);
 
-    // Admin sees every bound site1 entity; the orphan (no device) is read-only.
+    // Admin sees every bound site1 entity; the orphan (no device) stays
+    // read-only while its live state comes from the site's batched states.
     let (status, _, body) = call_raw_cookie(
         &w.h.app,
         &format!("/api/v1/dashboards/{dash_id}/html"),
@@ -5347,7 +5351,7 @@ async fn live_dashboard_values_and_actions_are_permission_filtered_and_verified(
     assert!(admin_entities.contains_key(&camera_key));
     assert_eq!(admin_entities[&light_key]["can_control"], true);
     assert_eq!(admin_entities[&orphan_key]["can_control"], false);
-    assert_eq!(admin_entities[&orphan_key]["live"], false);
+    assert_eq!(admin_entities[&orphan_key]["live"], true);
     assert_eq!(admin_entities[&orphan_key]["state"], "1");
 
     let service_calls =
