@@ -51,6 +51,7 @@ struct MockHa {
     history_gate: Option<Arc<CameraGate>>,
     camera_hits: usize,
     state_hits: Vec<String>,
+    states_hits: usize,
     history_hits: usize,
     service_calls: Vec<Value>,
 }
@@ -108,6 +109,7 @@ impl MockHa {
             history_gate: None,
             camera_hits: 0,
             state_hits: Vec::new(),
+            states_hits: 0,
             history_hits: 0,
             service_calls: Vec::new(),
         }
@@ -261,12 +263,12 @@ async fn config_handler(State(mock): State<Arc<Mutex<MockHa>>>, headers: HeaderM
 
 async fn states_handler(State(mock): State<Arc<Mutex<MockHa>>>, headers: HeaderMap) -> Response {
     let (ok, states, gate) = {
-        let m = mock.lock().unwrap();
-        (
-            authorized(&headers, &m.token),
-            json!(m.states.clone()),
-            m.states_gate.clone(),
-        )
+        let mut m = mock.lock().unwrap();
+        let ok = authorized(&headers, &m.token);
+        if ok {
+            m.states_hits += 1;
+        }
+        (ok, json!(m.states.clone()), m.states_gate.clone())
     };
     if !ok {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -1957,7 +1959,6 @@ async fn live_data_never_emits_camera_tokens_or_entity_picture() {
 
     // Unselected admin gets only the camera name in live config, never state,
     // attributes, timestamps or a live fetch result; no camera list item either.
-    let hits_before = w.mock.mock.lock().unwrap().state_hits.clone();
     let (status, _, admin_live) = call(
         &w.h.app,
         Method::GET,
@@ -1979,11 +1980,31 @@ async fn live_data_never_emits_camera_tokens_or_entity_picture() {
     assert_eq!(admin_camera["live"], false);
     assert_eq!(admin_camera["can_control"], false);
     assert_eq!(admin_live["lists"]["domain=camera"]["total"], 0);
-    let hits_after = w.mock.mock.lock().unwrap().state_hits.clone();
-    assert!(
-        !hits_after[hits_before.len()..].contains(&"camera.front".to_string()),
-        "unselected admin must not fetch camera state: {hits_after:?}"
+
+    // A camera-only dashboard for an unselected admin must not issue a live
+    // states fetch at all.
+    let camera_only = format!(r#"<span data-castellan-entity="{site_prefix}camera.front"></span>"#);
+    let camera_only_id =
+        create_public_dashboard(&w.h, &w.admin_cookie, "Camera only", &camera_only).await;
+    let hits_before = w.mock.mock.lock().unwrap().states_hits;
+    let (status, _, camera_only_live) = call(
+        &w.h.app,
+        Method::GET,
+        &format!("/api/v1/dashboards/{camera_only_id}/live"),
+        Some(&w.admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{camera_only_live}");
+    assert_eq!(
+        w.mock.mock.lock().unwrap().states_hits,
+        hits_before,
+        "unselected camera binding alone must not fetch live states"
     );
+    let only_camera = &camera_only_live["entities"][format!("{site_prefix}camera.front")];
+    assert!(only_camera["state"].is_null(), "{camera_only_live}");
+    assert_eq!(only_camera["attributes"], json!({}));
+    assert_eq!(only_camera["live"], false);
 
     // Selected camera history works and contains no attribute tokens; the
     // unselected admin is denied camera history beyond the name.
@@ -2286,7 +2307,7 @@ async fn live_snapshot_rechecks_visibility_after_ha_fetch() {
             arrived: Notify::new(),
             release: Notify::new(),
         });
-        w.mock.mock.lock().unwrap().state_gate = Some(gate.clone());
+        w.mock.mock.lock().unwrap().states_gate = Some(gate.clone());
         let app = w.h.app.clone();
         let cookie = w.alice_cookie.clone();
         let path = format!("/api/v1/dashboards/{dash_id}/live");
@@ -2603,31 +2624,23 @@ async fn mixed_dashboard_reads_revalidate_session_after_all_outbound_reads() {
         )
     };
 
-    // Global /live: logout while the binding fetch is in flight; the list
-    // fetch still completes before revalidation rejects the whole response.
+    // Global /live: logout while the shared binding+list states fetch is in
+    // flight; all outbound reads complete before revalidation rejects it.
     {
         let w = setup_world().await;
         let html = dashboard_html(&w.site_id);
         let dash_id = create_public_dashboard(&w.h, &w.admin_cookie, "Mixed logout", &html).await;
-        let state_gate = Arc::new(CameraGate {
-            arrived: Notify::new(),
-            release: Notify::new(),
-        });
         let states_gate = Arc::new(CameraGate {
             arrived: Notify::new(),
             release: Notify::new(),
         });
-        {
-            let mut m = w.mock.mock.lock().unwrap();
-            m.state_gate = Some(state_gate.clone());
-            m.states_gate = Some(states_gate.clone());
-        }
+        w.mock.mock.lock().unwrap().states_gate = Some(states_gate.clone());
         let app = w.h.app.clone();
         let cookie = w.alice_cookie.clone();
         let path = format!("/api/v1/dashboards/{dash_id}/live");
         let handle =
             tokio::spawn(async move { call(&app, Method::GET, &path, Some(&cookie), None).await });
-        state_gate.arrived.notified().await;
+        states_gate.arrived.notified().await;
         let (status, _, _) = call(
             &w.h.app,
             Method::POST,
@@ -2637,33 +2650,23 @@ async fn mixed_dashboard_reads_revalidate_session_after_all_outbound_reads() {
         )
         .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
-        state_gate.release.notify_one();
-        states_gate.arrived.notified().await;
         states_gate.release.notify_one();
         let (status, _, body) = handle.await.expect("live task");
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
         assert!(!body.to_string().contains("Kitchen Light"));
     }
 
-    // Embedded /html: password reset bumps the security version while reads
-    // are in flight; both binding and list fetches complete before 401.
+    // Embedded /html: password reset bumps the security version while the
+    // shared binding+list states fetch is in flight; it completes before 401.
     {
         let w = setup_world().await;
         let html = dashboard_html(&w.site_id);
         let dash_id = create_public_dashboard(&w.h, &w.admin_cookie, "Mixed password", &html).await;
-        let state_gate = Arc::new(CameraGate {
-            arrived: Notify::new(),
-            release: Notify::new(),
-        });
         let states_gate = Arc::new(CameraGate {
             arrived: Notify::new(),
             release: Notify::new(),
         });
-        {
-            let mut m = w.mock.mock.lock().unwrap();
-            m.state_gate = Some(state_gate.clone());
-            m.states_gate = Some(states_gate.clone());
-        }
+        w.mock.mock.lock().unwrap().states_gate = Some(states_gate.clone());
         let app = w.h.app.clone();
         let cookie = w.alice_cookie.clone();
         let path = format!("/api/v1/dashboards/{dash_id}/html");
@@ -2671,7 +2674,7 @@ async fn mixed_dashboard_reads_revalidate_session_after_all_outbound_reads() {
             tokio::spawn(
                 async move { call_bytes(&app, Method::GET, &path, Some(&cookie), None).await },
             );
-        state_gate.arrived.notified().await;
+        states_gate.arrived.notified().await;
         let (status, _, body) = call(
             &w.h.app,
             Method::POST,
@@ -2684,8 +2687,6 @@ async fn mixed_dashboard_reads_revalidate_session_after_all_outbound_reads() {
         )
         .await;
         assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
-        state_gate.release.notify_one();
-        states_gate.arrived.notified().await;
         states_gate.release.notify_one();
         let (status, _, bytes) = handle.await.expect("html task");
         assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -2698,25 +2699,17 @@ async fn mixed_dashboard_reads_revalidate_session_after_all_outbound_reads() {
         let (admin2_id, admin2_cookie) = create_second_admin(&w).await;
         let html = dashboard_html(&w.site_id);
         let dash_id = create_public_dashboard(&w.h, &w.admin_cookie, "Mixed demote", &html).await;
-        let state_gate = Arc::new(CameraGate {
-            arrived: Notify::new(),
-            release: Notify::new(),
-        });
         let states_gate = Arc::new(CameraGate {
             arrived: Notify::new(),
             release: Notify::new(),
         });
-        {
-            let mut m = w.mock.mock.lock().unwrap();
-            m.state_gate = Some(state_gate.clone());
-            m.states_gate = Some(states_gate.clone());
-        }
+        w.mock.mock.lock().unwrap().states_gate = Some(states_gate.clone());
         let app = w.h.app.clone();
         let cookie = admin2_cookie.clone();
         let path = format!("/api/v1/dashboards/{dash_id}/live");
         let handle =
             tokio::spawn(async move { call(&app, Method::GET, &path, Some(&cookie), None).await });
-        state_gate.arrived.notified().await;
+        states_gate.arrived.notified().await;
         let (status, body) = patch_user(
             &w.h,
             &w.admin_cookie,
@@ -2725,8 +2718,6 @@ async fn mixed_dashboard_reads_revalidate_session_after_all_outbound_reads() {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        state_gate.release.notify_one();
-        states_gate.arrived.notified().await;
         states_gate.release.notify_one();
         let (status, _, body) = handle.await.expect("demote task");
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
@@ -2755,7 +2746,7 @@ async fn legacy_live_reloads_non_session_principal_after_fetch() {
         arrived: Notify::new(),
         release: Notify::new(),
     });
-    w.mock.mock.lock().unwrap().state_gate = Some(gate.clone());
+    w.mock.mock.lock().unwrap().states_gate = Some(gate.clone());
     let state = w.h.state.clone();
     let site = w.site_id.clone();
     let user = stale_admin.clone();

@@ -281,7 +281,7 @@ The core is a Rust service (axum + sqlx/SQLite).
     plain quoted `data-castellan-entity` bindings. A binding is
     `domain.object_id` (unqualified) or `site_id:domain.object_id` (explicit
     site; site id restricted to ASCII alphanumerics, `_` and `-`, max 80 chars);
-    bindings are deduplicated and capped at 64. Unqualified bindings resolve
+    bindings are deduplicated and capped at 256. Unqualified bindings resolve
     only when the entity id matches exactly one entity the viewer can see across
     visible sites (duplicate ids on multiple visible sites are omitted, never
     guessed); site-qualified bindings resolve only on that exact site and only
@@ -291,9 +291,12 @@ The core is a Rust service (axum + sqlx/SQLite).
     hidden, absent and non-admin orphan entities are omitted. State/attributes
     are bounded and sanitized; failed fetches degrade to cached state. Global
     admission caps live requests at 8 and outbound HA state fetches at 16, with
-    429 backpressure, to bound fan-out. The built-in UI polls `/live` every 10
-    seconds only while the viewer is open and document visible, updating values
-    in place without reloading the iframe. The runtime and parent establish a
+    429 backpressure, to bound fan-out; live bindings and self-filling lists
+    share one `GET /api/states` batch per involved site and refresh; sites
+    with permitted live bindings bypass the list cache so every refresh is
+    fresh, and binding-only batches keep only the bound entities. The built-in UI polls
+    `/live` every 10 seconds only while the viewer is open and document
+    visible, updating values in place without reloading the iframe. The runtime and parent establish a
     per-load handshake carrying a one-shot channel value and transfer a
     dedicated `MessagePort`; it ignores replacement handshakes and never sends
     live data to an unauthenticated or navigated document. Unsupported actions

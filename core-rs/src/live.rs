@@ -23,7 +23,7 @@ use crate::models::UserView;
 use crate::state::AppState;
 use crate::visibility::AccessLevel;
 
-pub const MAX_LIVE_BINDINGS: usize = 64;
+pub const MAX_LIVE_BINDINGS: usize = 256;
 /// The trusted runtime injected into dashboard HTML. It only reads the live
 /// config embedded in the same response, updates text via `textContent`, and
 /// sends action requests to the parent app. It never fetches the network.
@@ -437,6 +437,22 @@ pub(crate) async fn load_connection(
     }
 }
 
+/// Keep only the entity states the caller needs, dropping the rest of the
+/// site's `/api/states` array as soon as the batch completes.
+fn states_for_entities(
+    states: Option<Vec<Value>>,
+    needed: &HashSet<String>,
+) -> HashMap<String, Value> {
+    states
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|item| {
+            let id = item.get("entity_id")?.as_str()?.to_string();
+            needed.contains(&id).then_some((id, item))
+        })
+        .collect()
+}
+
 fn entry_json(access: &EntityAccess, live: Option<&Value>) -> Value {
     // An unselected admin (or anyone not permitted for a camera) may see the
     // camera name for management in the live config but no state, attributes,
@@ -527,33 +543,28 @@ pub(crate) async fn live_config_sanitized<A: ActionPrincipal + ?Sized>(
         }
     }
     drop(conn);
-    let connection = load_connection(state, site_id).await?;
-    let results: Vec<Option<Value>> = if let Some((url, token)) = connection {
-        // Fetch only entities that passed the per-user visibility query above
-        // and are allowed live data (unselected admins get camera names only,
-        // with no HA fetch). Each fetch waits for a global slot so concurrent
-        // dashboards cannot amplify into unbounded outbound HA requests.
-        let fetches = allowed.iter().map(|(id, access)| {
-            let state = state.clone();
-            let url = url.clone();
-            let token = token.clone();
-            let id = id.clone();
-            let fetch_allowed = access.live_data_allowed();
-            async move {
-                if !fetch_allowed {
-                    return None;
-                }
-                let permit = state.acquire_live_fetch_slot().await;
-                let value = connector::fetch_state(&state.http, &url, token.as_str(), &id)
-                    .await
-                    .ok();
-                drop(permit);
-                value
-            }
-        });
-        join_all(fetches).await
+    let needed_ids: HashSet<String> = allowed
+        .iter()
+        .filter(|(_, access)| access.live_data_allowed())
+        .map(|(id, _)| id.clone())
+        .collect();
+    let live_states = if !needed_ids.is_empty() {
+        if let Some((url, token)) = load_connection(state, site_id).await? {
+            // One batched GET /api/states per site and refresh, only when at
+            // least one allowed binding needs live data. Waiting for a global
+            // slot bounds concurrent dashboards' outbound HA requests. Keep
+            // only the dashboard's allowed live entities in memory.
+            let permit = state.acquire_live_fetch_slot().await;
+            let states = connector::fetch_states(&state.http, &url, token.as_str())
+                .await
+                .ok();
+            drop(permit);
+            states_for_entities(states, &needed_ids)
+        } else {
+            HashMap::new()
+        }
     } else {
-        vec![None; allowed.len()]
+        HashMap::new()
     };
     // All outbound reads are complete. Revalidate the exact session/account
     // (or reload a non-session principal) and filter the whole response
@@ -561,9 +572,14 @@ pub(crate) async fn live_config_sanitized<A: ActionPrincipal + ?Sized>(
     let fresh_user = revalidate_principal(state, actor).await?;
     let mut check_conn = state.pool.acquire().await?;
     let mut entities = Map::new();
-    for ((id, _), value) in allowed.iter().zip(results) {
+    for (id, access) in &allowed {
         if let Some(fresh) = entity_access(&mut check_conn, &fresh_user, site_id, id).await? {
-            entities.insert(id.clone(), entry_json(&fresh, value.as_ref()));
+            let value = if access.live_data_allowed() {
+                live_states.get(id)
+            } else {
+                None
+            };
+            entities.insert(id.clone(), entry_json(&fresh, value));
         }
     }
     Ok(json!({ "entities": entities }))
@@ -572,9 +588,9 @@ pub(crate) async fn live_config_sanitized<A: ActionPrincipal + ?Sized>(
 /// Build the embedded live config for a global dashboard. Bindings may target
 /// `domain.object` (resolved only when unambiguous among the viewer's visible
 /// sites, or pinned to the original site for migrated dashboards) or
-/// `site_id:domain.object` (explicit site). Each bound entity is fetched
-/// through its own site's Home Assistant connection and remains
-/// permission-filtered per viewer.
+/// `site_id:domain.object` (explicit site). Bindings and self-filling lists
+/// share one `/api/states` fetch per involved site and refresh, and every
+/// binding remains permission-filtered per viewer.
 pub async fn live_config_global<A: ActionPrincipal + ?Sized>(
     state: &AppState,
     actor: &A,
@@ -614,50 +630,75 @@ pub(crate) async fn live_config_global_sanitized<A: ActionPrincipal + ?Sized>(
     }
     drop(conn);
 
-    let mut connections: HashMap<String, Option<(String, Zeroizing<String>)>> = HashMap::new();
-    for (_, site_id, _, _) in &allowed {
-        if !connections.contains_key(site_id) {
-            let connection = load_connection(state, site_id).await?;
-            connections.insert(site_id.clone(), connection);
+    let mut binding_needs: HashMap<String, HashSet<String>> = HashMap::new();
+    for (_, site_id, entity_id, access) in &allowed {
+        if access.live_data_allowed() {
+            binding_needs
+                .entry(site_id.clone())
+                .or_default()
+                .insert(entity_id.clone());
         }
     }
-    let fetches = allowed.iter().map(|(_, site_id, entity_id, access)| {
+    let fresh_sites: HashSet<String> = binding_needs.keys().cloned().collect();
+    // Complete outbound list reads first (DB planning + one states fetch per
+    // involved site). Sites with permitted live bindings bypass the list cache
+    // and are not cached, so binding lookups always share a fresh result
+    // (including a failure for this refresh only).
+    let list_prefetch =
+        crate::lists::prefetch_dashboard_lists(state, initial_user, &lists, scope, &fresh_sites)
+            .await?;
+    binding_needs.retain(|site_id, _| list_prefetch.prefetched_site(site_id).is_none());
+    let mut connections: HashMap<String, Option<(String, Zeroizing<String>)>> = HashMap::new();
+    for site_id in binding_needs.keys() {
+        let connection = load_connection(state, site_id).await?;
+        connections.insert(site_id.clone(), connection);
+    }
+    let fetches = binding_needs.into_iter().map(|(site_id, needed)| {
         let state = state.clone();
-        let entity_id = entity_id.clone();
-        let fetch_allowed = access.live_data_allowed();
         let connection = connections
-            .get(site_id)
+            .get(&site_id)
             .and_then(|entry| entry.as_ref())
             .map(|(url, token)| (url.clone(), token.clone()));
         async move {
-            if !fetch_allowed {
-                return None;
-            }
-            let (url, token) = connection?;
+            let Some((url, token)) = connection else {
+                return (site_id, HashMap::new());
+            };
+            // One batched GET /api/states per involved site and refresh. Only
+            // retain the bound live entities, dropping unrelated states now.
             let permit = state.acquire_live_fetch_slot().await;
-            let value = connector::fetch_state(&state.http, &url, token.as_str(), &entity_id)
+            let states = connector::fetch_states(&state.http, &url, token.as_str())
                 .await
                 .ok();
             drop(permit);
-            value
+            (site_id, states_for_entities(states, &needed))
         }
     });
-    let results = join_all(fetches).await;
-    // Complete all outbound list reads too before revalidating permissions.
-    let list_prefetch =
-        crate::lists::prefetch_dashboard_lists(state, initial_user, &lists, scope).await?;
+    let binding_states: HashMap<String, HashMap<String, Value>> =
+        join_all(fetches).await.into_iter().collect();
 
     // All outbound reads are complete. Revalidate the exact session/account
     // and filter both bindings and lists against current permissions.
     let fresh_user = revalidate_principal(state, actor).await?;
     let mut check_conn = state.pool.acquire().await?;
     let mut entities = Map::new();
-    for ((binding, site_id, _, _), value) in allowed.iter().zip(results) {
+    for (binding, site_id, entity_id, access) in &allowed {
         if let Some((fresh_site, fresh_access)) =
             resolve_binding(&mut check_conn, &fresh_user, binding, scope).await?
         {
             if fresh_site == *site_id {
-                entities.insert(binding.clone(), entry_json(&fresh_access, value.as_ref()));
+                let value = if access.live_data_allowed() {
+                    match list_prefetch.prefetched_site(site_id) {
+                        Some(prefetched) => {
+                            prefetched.as_ref().and_then(|states| states.get(entity_id))
+                        }
+                        None => binding_states
+                            .get(site_id)
+                            .and_then(|states| states.get(entity_id)),
+                    }
+                } else {
+                    None
+                };
+                entities.insert(binding.clone(), entry_json(&fresh_access, value));
             }
         }
     }
@@ -1222,6 +1263,45 @@ mod tests {
         let many = "<i data-castellan-entity=\"sensor.s\"></i>".repeat(200);
         assert_eq!(extract_entity_ids(&many), vec!["sensor.s".to_string()]);
         assert!(extract_entity_ids("").is_empty());
+    }
+
+    #[test]
+    fn batch_states_keep_only_needed_entities() {
+        let states = Some(vec![
+            json!({ "entity_id": "sensor.needed", "state": "on" }),
+            json!({ "entity_id": "camera.unrelated", "state": "idle",
+                "attributes": { "access_token": "secret" } }),
+            json!({ "entity_id": "sensor.other", "state": "1" }),
+        ]);
+        let needed: HashSet<String> = ["sensor.needed".to_string()].into_iter().collect();
+        let kept = states_for_entities(states, &needed);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept["sensor.needed"]["state"], "on");
+        assert!(!kept.contains_key("camera.unrelated"));
+        assert!(!kept.contains_key("sensor.other"));
+        let serialized = serde_json::to_string(&kept).unwrap();
+        assert!(!serialized.contains("camera.unrelated"));
+        assert!(!serialized.contains("secret"));
+        assert!(states_for_entities(None, &needed).is_empty());
+    }
+
+    #[test]
+    fn keeps_256_bindings_and_truncates_257() {
+        let bindings: Vec<String> = (0..MAX_LIVE_BINDINGS + 1)
+            .map(|n| format!("sensor.s{n}"))
+            .collect();
+        let html: String = bindings
+            .iter()
+            .map(|id| format!("<span data-castellan-entity=\"{id}\"></span>"))
+            .collect();
+        assert_eq!(extract_entity_ids(&html), bindings[..MAX_LIVE_BINDINGS]);
+        assert_eq!(extract_live_ids(&html), bindings[..MAX_LIVE_BINDINGS]);
+
+        let conditions: String = bindings
+            .iter()
+            .map(|id| format!("<span data-castellan-show-when=\"{id} = on\"></span>"))
+            .collect();
+        assert_eq!(extract_live_ids(&conditions), bindings[..MAX_LIVE_BINDINGS]);
     }
 
     #[test]

@@ -343,7 +343,7 @@ but **static HTML in the dashboard is not filtered by device permissions**.
   stays unchanged. Add
   `data-castellan-action="toggle|turn_on|turn_off"` to a control element for
   allowlisted `switch`, `light`, `fan` or `input_boolean` entities, optionally
-  site-qualified as `site_id:domain.object_id`. Up to 64 distinct valid
+  site-qualified as `site_id:domain.object_id`. Up to 256 distinct valid
   bindings are allowed per dashboard.
 - Unqualified bindings resolve against the viewer's visible sites only. If an
   entity id matches multiple sites the viewer can see, the binding is omitted

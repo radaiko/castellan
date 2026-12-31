@@ -22,7 +22,7 @@ are removed.
 
 An entity is written `domain.object`, for example `sensor.kitchen_temp`. If
 several sites have the same ID, write `site_id:domain.object`. Each viewer only
-receives values their bucket roles allow. One dashboard may bind up to 64
+receives values their bucket roles allow. One dashboard may bind up to 256
 entities.
 
 ## Widgets
