@@ -117,22 +117,24 @@ def mock_ha_factory(requests: list[tuple[str, str]], lock: threading.Lock, token
             return 401, "application/json", b'{"message":"unauthorized"}'
         with lock:
             requests.append((method, path))
+        temp = {
+            "entity_id": "sensor.temp",
+            "state": LIVE_SECRET,
+            "attributes": {"friendly_name": "Secret Temperature"},
+            "last_updated": "2026-12-23T10:00:00+00:00",
+        }
+        hallway = {
+            "entity_id": "light.hallway",
+            "state": "off",
+            "attributes": {"friendly_name": "Hallway Light"},
+            "last_updated": "2026-12-23T10:00:00+00:00",
+        }
+        if method == "GET" and path == "/api/states":
+            return 200, "application/json", json.dumps([temp, hallway]).encode()
         if method == "GET" and path == "/api/states/sensor.temp":
-            payload = {
-                "entity_id": "sensor.temp",
-                "state": LIVE_SECRET,
-                "attributes": {"friendly_name": "Secret Temperature"},
-                "last_updated": "2026-12-23T10:00:00+00:00",
-            }
-            return 200, "application/json", json.dumps(payload).encode()
+            return 200, "application/json", json.dumps(temp).encode()
         if method == "GET" and path == "/api/states/light.hallway":
-            payload = {
-                "entity_id": "light.hallway",
-                "state": "off",
-                "attributes": {"friendly_name": "Hallway Light"},
-                "last_updated": "2026-12-23T10:00:00+00:00",
-            }
-            return 200, "application/json", json.dumps(payload).encode()
+            return 200, "application/json", json.dumps(hallway).encode()
         if method == "POST" and path.startswith("/api/services/"):
             # A local mock must never be reached by unauthorized dashboard
             # traffic. Returning success here would make a regression visible
@@ -564,7 +566,7 @@ def test_adversarial_dashboard_cannot_navigate_or_receive_live_data_in_browser(s
         assert str(stack.attacker.port) not in frame.url
 
         ha_snapshot = list(stack.ha_requests)
-        assert ("GET", "/api/states/sensor.temp") in ha_snapshot
+        assert ("GET", "/api/states") in ha_snapshot
         assert not any(method == "POST" for method, _ in ha_snapshot), "no action may be sent"
 
         # Simulate a browser-level navigation bypass that replaces the iframe
