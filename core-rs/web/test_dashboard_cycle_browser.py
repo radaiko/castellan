@@ -1,5 +1,7 @@
 #! /usr/bin/env python3
-"""Real-browser regression: clicking a read-only cycle widget must not activate a surrounding label action."""
+"""Real-browser regression: clicking a read-only cycle widget must not activate a surrounding label action.
+Source-available, All Rights Reserved (see LICENSE).
+"""
 from __future__ import annotations
 
 from playwright.sync_api import sync_playwright
@@ -32,7 +34,7 @@ def test_clicking_cycle_inside_label_does_not_fire_action(tmp_path):
         assert resp.status_code == 201, resp.text
         client.close()
         with sync_playwright() as pw:
-            browser = pw.chromium.launch(headless=True, args=["--no-sandbox"])
+            browser = pw.chromium.launch(headless=True)
             page = browser.new_page()
             action_requests = []
             page.on("request", lambda req: action_requests.append(req.url) if "/actions" in req.url else None)
