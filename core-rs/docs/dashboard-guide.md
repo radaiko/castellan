@@ -109,8 +109,10 @@ history for entities they may see.
 the current period total (from that date to now), the previous full period
 total (the same date range one year earlier), and a forecast for the current
 period based on the previous period's shape over the same elapsed time (or a
-linear extrapolation when the previous period has no usable total). The
-forecast row also shows the signed percent difference from the previous period
+linear extrapolation when the previous period is fully covered but that
+total or its elapsed part is zero). When previous or current history is missing
+or partial, the affected rows are shown as unavailable instead of a made-up
+number. The forecast row also shows the signed percent difference from the previous period
 with `castellan-cycle-up` or `castellan-cycle-down`. Labels default to
 "Current period", "Previous period" and "Forecast" and can be changed with
 `data-castellan-label-current`, `data-castellan-label-previous` and

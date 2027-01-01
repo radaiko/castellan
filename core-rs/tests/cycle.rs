@@ -217,14 +217,36 @@ fn hourly(start: i64, change: f64, sum: f64) -> Value {
 fn statistics(cycle_start: &str) -> (i64, i64, Value) {
     let now = OffsetDateTime::now_utc().unix_timestamp();
     let window = cycle_window(cycle_start, now).unwrap();
-    let rows = json!([
-        hourly(window.previous_start, 300.0, 300.0),
-        hourly(window.previous_start + 3600, 100.0, 400.0),
-        hourly(window.current_start - 7200, 25.0, 5.0),
-        hourly(window.current_start - 3600, 725.0, 730.0),
-        hourly(window.current_start, 200.0, 200.0),
-        hourly(window.current_start + 3600, 50.0, 250.0)
-    ]);
+    let mut rows = vec![hourly(window.previous_start - 3600, 0.0, 0.0)];
+    let mut at = window.previous_start;
+    while at < window.current_start {
+        let (change, sum) = if at == window.previous_start {
+            (300.0, 300.0)
+        } else if at == window.previous_start + 3600 {
+            (100.0, 400.0)
+        } else if at == window.current_start - 7200 {
+            (25.0, 5.0)
+        } else if at == window.current_start - 3600 {
+            (725.0, 730.0)
+        } else {
+            (0.0, 0.0)
+        };
+        rows.push(hourly(at, change, sum));
+        at += 3600;
+    }
+    let cutoff = window.current_start + ((now - window.current_start) / 3600) * 3600;
+    let mut at = window.current_start;
+    while at < cutoff {
+        let (change, sum) = if at == window.current_start {
+            (200.0, 200.0)
+        } else if at == window.current_start + 3600 {
+            (50.0, 250.0)
+        } else {
+            (0.0, 0.0)
+        };
+        rows.push(hourly(at, change, sum));
+        at += 3600;
+    }
     let stats = json!({
         "sensor.gas": rows,
         "sensor.other": [hourly(window.previous_start, 9999.0, 9999.0)]
@@ -297,8 +319,40 @@ async fn cycle_totals_use_statistics_changes_and_leak_only_numbers() {
     let sent_start =
         OffsetDateTime::parse(command["start_time"].as_str().unwrap(), &Rfc3339).unwrap();
     let sent_end = OffsetDateTime::parse(command["end_time"].as_str().unwrap(), &Rfc3339).unwrap();
-    assert_eq!(sent_start.unix_timestamp(), previous_start);
+    assert_eq!(sent_start.unix_timestamp(), previous_start - 3600);
     assert!((sent_end.unix_timestamp() - now).abs() <= 5);
+}
+
+#[tokio::test]
+async fn cycle_reports_null_previous_and_prediction_when_previous_is_missing() {
+    let start = test_cycle_start();
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let window = cycle_window(&start, now).unwrap();
+    let cutoff = window.current_start + ((now - window.current_start) / 3600) * 3600;
+    let mut rows = vec![hourly(window.current_start - 3600, 0.0, 0.0)];
+    let mut at = window.current_start;
+    while at < cutoff {
+        let change = if at == window.current_start { 5.0 } else { 0.0 };
+        rows.push(hourly(at, change, change));
+        at += 3600;
+    }
+    for partial in [false, true] {
+        let mut case_rows = rows.clone();
+        if partial {
+            case_rows.push(hourly(window.previous_start + 7200, 1.0, 1.0));
+        }
+        let f = fixture_with(MockCycle {
+            stats: Some(json!({ "sensor.gas": case_rows })),
+            ..Default::default()
+        })
+        .await;
+        f.allow_viewer().await;
+        let out = f.cycle(HTML, "sensor.gas", &start).await.unwrap();
+        assert_eq!(out["current"], 5.0);
+        assert!(out["previous"].is_null(), "{out}");
+        assert!(out["previous_to_date"].is_null(), "{out}");
+        assert!(out["prediction"].is_null(), "{out}");
+    }
 }
 
 #[tokio::test]
@@ -313,6 +367,28 @@ async fn cycle_rejects_when_data_is_unavailable() {
     let err = f.cycle(HTML, "sensor.gas", &start).await;
     assert!(matches!(err, Err(AppError::Internal(_))), "{err:?}");
     assert_eq!(f.mock.lock().unwrap().commands.len(), 1);
+}
+
+#[tokio::test]
+async fn cycle_rejects_partial_current_coverage() {
+    let start = test_cycle_start();
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let window = cycle_window(&start, now).unwrap();
+    let cutoff = window.current_start + ((now - window.current_start) / 3600) * 3600;
+    let mut rows = vec![hourly(window.current_start - 3600, 0.0, 0.0)];
+    let mut at = window.current_start + 3600;
+    while at < cutoff {
+        rows.push(hourly(at, 1.0, 1.0));
+        at += 3600;
+    }
+    let f = fixture_with(MockCycle {
+        stats: Some(json!({ "sensor.gas": rows })),
+        ..Default::default()
+    })
+    .await;
+    f.allow_viewer().await;
+    let err = f.cycle(HTML, "sensor.gas", &start).await;
+    assert!(matches!(err, Err(AppError::Internal(_))), "{err:?}");
 }
 
 #[tokio::test]

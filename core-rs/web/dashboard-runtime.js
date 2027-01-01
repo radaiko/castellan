@@ -563,29 +563,47 @@
     return text;
   }
 
+  function clearCycleDelta(panel) {
+    panel.forecastDelta.textContent = "";
+    panel.forecastDelta.className = "castellan-cycle-delta";
+    panel.forecastRow.className = "castellan-cycle-row castellan-cycle-forecast";
+  }
+
+  function setCycleLoading(panel) {
+    panel.rows.current.textContent = "Loading...";
+    panel.rows.previous.textContent = "Loading...";
+    panel.rows.forecast.textContent = "Loading...";
+    clearCycleDelta(panel);
+    panel.note.textContent = "";
+  }
+
   function showCycleUnavailable(panel) {
     panel.rows.current.textContent = "Unavailable";
     panel.rows.previous.textContent = "Unavailable";
     panel.rows.forecast.textContent = "Unavailable";
-    panel.forecastDelta.textContent = "";
-    panel.forecastDelta.className = "castellan-cycle-delta";
-    panel.forecastRow.className = "castellan-cycle-row castellan-cycle-forecast";
+    clearCycleDelta(panel);
     panel.note.textContent = "Period total is not available.";
   }
 
   function renderCycle(panel, data) {
-    var current = numericValue(data.current);
-    var previous = numericValue(data.previous);
-    var prediction = numericValue(data.prediction);
-    if (current === null || previous === null || prediction === null) {
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
       showCycleUnavailable(panel);
       return;
     }
+    var current = numericValue(data.current);
+    if (current === null) {
+      showCycleUnavailable(panel);
+      return;
+    }
+    var previous = numericValue(data.previous);
+    var prediction = numericValue(data.prediction);
     var info = entities[panel.entityId];
     panel.rows.current.textContent = cycleFormat(panel.node, current, info);
-    panel.rows.previous.textContent = cycleFormat(panel.node, previous, info);
-    panel.rows.forecast.textContent = cycleFormat(panel.node, prediction, info);
-    var delta = previous > 0 ? (prediction - previous) / previous * 100 : null;
+    panel.rows.previous.textContent = previous === null ? "Unavailable" : cycleFormat(panel.node, previous, info);
+    panel.rows.forecast.textContent = prediction === null ? "Unavailable" : cycleFormat(panel.node, prediction, info);
+    var delta = previous !== null && prediction !== null && previous > 0
+      ? (prediction - previous) / previous * 100
+      : null;
     if (delta !== null && isFinite(delta)) {
       var percent = Math.round(Math.abs(delta));
       var direction = prediction > previous ? "up" : prediction < previous ? "down" : "";
@@ -594,9 +612,7 @@
       panel.forecastDelta.className = "castellan-cycle-delta" + (direction ? " castellan-cycle-" + direction : "");
       panel.forecastRow.className = "castellan-cycle-row castellan-cycle-forecast" + (direction ? " castellan-cycle-" + direction : "");
     } else {
-      panel.forecastDelta.textContent = "";
-      panel.forecastDelta.className = "castellan-cycle-delta";
-      panel.forecastRow.className = "castellan-cycle-row castellan-cycle-forecast";
+      clearCycleDelta(panel);
     }
     panel.note.textContent = "";
   }
@@ -608,7 +624,7 @@
     }
     var requestId = makeRequestId();
     panel.requestId = requestId;
-    cyclePending[requestId] = panel;
+    cyclePending[requestId] = { panel: panel, generation: panel.generation };
     port.postMessage({
       type: "castellan:cycle",
       request_id: requestId,
@@ -638,7 +654,9 @@
       rows: { current: current.value, previous: previous.value, forecast: forecast.value },
       forecastRow: forecast.row,
       forecastDelta: delta,
-      note: addPart(node, "span", "castellan-note")
+      note: addPart(node, "span", "castellan-note"),
+      generation: 0,
+      withheld: false
     };
     if (!CYCLE_START_RE.test(panel.cycleStart)) {
       showCycleUnavailable(panel);
@@ -748,8 +766,7 @@
       }
       node.textContent = "";
       if (kind === "cycle") {
-        node.castellanParts = { kind: "cycle" };
-        buildCyclePanel(node, entityId);
+        node.castellanParts = { kind: "cycle", cycle: buildCyclePanel(node, entityId) };
         continue;
       }
       var parts = { kind: kind, label: addPart(node, "span", "castellan-label") };
@@ -784,7 +801,32 @@
 
   function renderWidget(node, info, status) {
     var parts = node.castellanParts;
-    if (!parts || parts.kind === "cycle") {
+    if (!parts) {
+      return;
+    }
+    if (parts.kind === "cycle") {
+      var cyclePanel = parts.cycle;
+      if (!cyclePanel) {
+        return;
+      }
+      if (status === "unavailable" || !info) {
+        if (!cyclePanel.withheld) {
+          cyclePanel.withheld = true;
+          cyclePanel.generation += 1;
+          cyclePanel.requestId = "";
+          showCycleUnavailable(cyclePanel);
+        }
+        return;
+      }
+      if (cyclePanel.withheld) {
+        cyclePanel.withheld = false;
+        if (CYCLE_START_RE.test(cyclePanel.cycleStart)) {
+          setCycleLoading(cyclePanel);
+          requestCycle(cyclePanel);
+        } else {
+          showCycleUnavailable(cyclePanel);
+        }
+      }
       return;
     }
     var label = node.getAttribute("data-castellan-label") ||
@@ -1024,9 +1066,10 @@
       return;
     }
     if (data.type === "castellan:cycle-result") {
-      var cyclePanel = cyclePending[data.request_id];
+      var entry = cyclePending[data.request_id];
       delete cyclePending[data.request_id];
-      if (!cyclePanel || cyclePanel.requestId !== data.request_id) {
+      var cyclePanel = entry && entry.panel;
+      if (!cyclePanel || entry.generation !== cyclePanel.generation || cyclePanel.requestId !== data.request_id) {
         return;
       }
       if (data.ok === true && data.data && typeof data.data === "object" && !Array.isArray(data.data)) {
@@ -1093,9 +1136,12 @@
   document.addEventListener("click", function (event) {
     var target = event.target;
     while (target && target.nodeType === 1 && !target.hasAttribute("data-castellan-action")) {
-      // Using a tab, slider or History button must not fire an enclosing action.
+      // Using a tab, slider, History button or cycle widget must not fire an enclosing action.
+      var targetClass = target.getAttribute("class") || "";
       if (target.hasAttribute("data-castellan-toggle-section") ||
-          /(^| )castellan-(tab|title|more|history|slider)( |$)/.test(target.getAttribute("class") || "")) {
+          target.getAttribute("data-castellan-widget") === "cycle" ||
+          /(^| )castellan-(tab|title|more|history|slider)( |$)/.test(targetClass) ||
+          /(^| )castellan-cycle(-| |$)/.test(targetClass)) {
         return;
       }
       target = target.parentNode;

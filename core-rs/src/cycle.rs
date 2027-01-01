@@ -1,7 +1,7 @@
 //! Gas billing-period totals for bound dashboard entities: current period,
 //! previous period, the same elapsed part of the previous period and a
 //! seasonal-shape forecast, read from Home Assistant long-term statistics.
-//! Only four numbers leave the server.
+//! Only a few numbers leave the server.
 //! Source-available, All Rights Reserved (see LICENSE).
 
 use serde_json::{json, Value};
@@ -11,6 +11,10 @@ use crate::connector;
 use crate::dashboards::DashboardScope;
 use crate::error::AppError;
 use crate::state::AppState;
+
+/// One hour of statistics lookback before a window supplies its baseline.
+const BASELINE_SECONDS: i64 = 3600;
+const PERIOD_SECONDS: i64 = 3600;
 
 #[derive(Debug, Clone, Copy)]
 pub struct CycleWindow {
@@ -22,10 +26,18 @@ pub struct CycleWindow {
 
 #[derive(Debug, Clone, Copy)]
 struct CycleNumbers {
-    previous_to_date: f64,
+    previous_to_date: Option<f64>,
     current: f64,
-    previous: f64,
-    prediction: f64,
+    previous: Option<f64>,
+    prediction: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct StatRow {
+    start: i64,
+    end: i64,
+    change: Option<f64>,
+    sum: Option<f64>,
 }
 
 fn forbidden() -> AppError {
@@ -82,8 +94,10 @@ pub fn cycle_window(cycle_start: &str, now: i64) -> Result<CycleWindow, AppError
     let current_start = midnight_utc(current_year, month, day).ok_or_else(invalid)?;
     let current_end = midnight_utc(current_year + 1, month, day).ok_or_else(invalid)?;
     let previous_start = midnight_utc(current_year - 1, month, day).ok_or_else(invalid)?;
-    let elapsed = now - current_start;
-    let previous_to_date_end = (previous_start + elapsed).min(current_start);
+    let cutoff = latest_completed_cutoff(current_start, now);
+    let previous_to_date_end = cutoff
+        .map(|cutoff| (previous_start + (cutoff - current_start)).min(current_start))
+        .unwrap_or(previous_start);
     Ok(CycleWindow {
         previous_start,
         current_start,
@@ -92,51 +106,96 @@ pub fn cycle_window(cycle_start: &str, now: i64) -> Result<CycleWindow, AppError
     })
 }
 
-/// Sum statistics changes in `[start, end)`. Rows are classified by their
-/// period start. `change` already accounts for total_increasing resets; when
-/// no change value is present, cumulative `sum` differences are used and a
-/// downward jump is treated as a meter reset.
-fn window_total(rows: &[Value], start: i64, end: i64) -> Option<f64> {
-    let mut change_total = 0.0;
-    let mut change_count = 0usize;
-    let mut sums: Vec<(i64, f64)> = Vec::new();
-    for row in rows {
-        let Some(at) = row
-            .get("start")
-            .and_then(crate::history::parse_statistics_time)
-        else {
-            continue;
-        };
-        if at < start || at >= end {
-            continue;
-        }
-        if let Some(change) = crate::history::finite_number(row.get("change")) {
-            change_total += change;
-            change_count += 1;
-        }
-        if let Some(sum) = crate::history::finite_number(row.get("sum")) {
-            sums.push((at, sum));
-        }
-    }
-    if change_count > 0 {
-        return Some(change_total);
-    }
-    if sums.len() < 2 {
+/// Latest completed hourly interval boundary for the current period.
+fn latest_completed_cutoff(current_start: i64, now: i64) -> Option<i64> {
+    if now <= current_start {
         return None;
     }
-    sums.sort_by_key(|item| item.0);
+    let cutoff = current_start + ((now - current_start) / PERIOD_SECONDS) * PERIOD_SECONDS;
+    (cutoff > current_start).then_some(cutoff)
+}
+
+fn parse_rows(result: &Value, entity_id: &str) -> Option<Vec<StatRow>> {
+    let rows = result.get(entity_id)?.as_array()?;
+    let mut parsed = Vec::with_capacity(rows.len());
+    for row in rows {
+        let (Some(start), Some(end)) = (
+            row.get("start")
+                .and_then(crate::history::parse_statistics_time),
+            row.get("end")
+                .and_then(crate::history::parse_statistics_time),
+        ) else {
+            continue;
+        };
+        if end <= start {
+            continue;
+        }
+        parsed.push(StatRow {
+            start,
+            end,
+            change: crate::history::finite_number(row.get("change")),
+            sum: crate::history::finite_number(row.get("sum")),
+        });
+    }
+    parsed.sort_by_key(|row| (row.start, row.end));
+    Some(parsed)
+}
+
+/// Sum one fully covered window `[start, end)` from contiguous hourly rows.
+/// A baseline row ending at `start` must exist, and the chain must reach `end`
+/// exactly; a gap or missing baseline makes the total unavailable rather than
+/// zero. `change` already handles total_increasing resets; without change
+/// values, `sum` differences from the pre-window baseline are used (a downward
+/// jump is treated as a meter reset).
+fn window_total(rows: &[StatRow], start: i64, end: i64) -> Option<f64> {
+    if end <= start {
+        return None;
+    }
+    let baseline = rows
+        .iter()
+        .filter(|row| row.end <= start)
+        .max_by_key(|row| row.end)?;
+    if baseline.end != start {
+        return None;
+    }
+    let mut chain: Vec<&StatRow> = Vec::new();
+    let mut cursor = start;
+    for row in rows {
+        if row.end <= start {
+            continue;
+        }
+        if row.start >= end {
+            break;
+        }
+        if row.start != cursor || row.end > end {
+            return None;
+        }
+        chain.push(row);
+        cursor = row.end;
+        if cursor == end {
+            break;
+        }
+    }
+    if cursor != end {
+        return None;
+    }
+    if chain.iter().all(|row| row.change.is_some()) {
+        let total: f64 = chain.iter().filter_map(|row| row.change).sum();
+        return total.is_finite().then_some(total);
+    }
+    let mut previous_sum = baseline.sum?;
     let mut total = 0.0;
-    let mut previous = sums[0].1;
-    for (_, sum) in sums.into_iter().skip(1) {
-        let difference = sum - previous;
+    for row in chain {
+        let sum = row.sum?;
+        let difference = sum - previous_sum;
         if difference >= 0.0 {
             total += difference;
         } else {
             total += sum.max(0.0);
         }
-        previous = sum;
+        previous_sum = sum;
     }
-    Some(total)
+    total.is_finite().then_some(total)
 }
 
 fn compute_cycle(
@@ -145,27 +204,27 @@ fn compute_cycle(
     entity_id: &str,
     now: i64,
 ) -> Option<CycleNumbers> {
-    let rows = result.get(entity_id)?.as_array()?;
-    let current = window_total(rows, window.current_start, now)?;
-    let previous = window_total(rows, window.previous_start, window.current_start).unwrap_or(0.0);
-    let previous_to_date =
-        window_total(rows, window.previous_start, window.previous_to_date_end).unwrap_or(0.0);
-    let elapsed = now - window.current_start;
-    let cycle_seconds = window.current_end - window.current_start;
-    let prediction = if previous_to_date > 0.0 && previous > 0.0 {
-        current * previous / previous_to_date
-    } else if elapsed > 0 {
-        current * cycle_seconds as f64 / elapsed as f64
-    } else {
-        return None;
+    let rows = parse_rows(result, entity_id)?;
+    let cutoff = latest_completed_cutoff(window.current_start, now)?;
+    let elapsed = cutoff - window.current_start;
+    let previous_to_date_end = (window.previous_start + elapsed).min(window.current_start);
+    let current = window_total(&rows, window.current_start, cutoff)?;
+    let previous = window_total(&rows, window.previous_start, window.current_start);
+    let previous_to_date = window_total(&rows, window.previous_start, previous_to_date_end);
+    let prediction = match (previous, previous_to_date) {
+        (Some(previous), Some(previous_to_date)) => {
+            let prediction = if previous_to_date > 0.0 && previous > 0.0 {
+                current * previous / previous_to_date
+            } else if elapsed > 0 {
+                let cycle_seconds = window.current_end - window.current_start;
+                current * cycle_seconds as f64 / elapsed as f64
+            } else {
+                return None;
+            };
+            prediction.is_finite().then_some(prediction)
+        }
+        _ => None,
     };
-    if !current.is_finite()
-        || !previous.is_finite()
-        || !previous_to_date.is_finite()
-        || !prediction.is_finite()
-    {
-        return None;
-    }
     Some(CycleNumbers {
         previous_to_date,
         current,
@@ -214,7 +273,7 @@ pub async fn dashboard_cycle<A: crate::live::ActionPrincipal + ?Sized>(
         &url,
         token.as_str(),
         &entity_id,
-        window.previous_start,
+        window.previous_start - BASELINE_SECONDS,
         now,
         "hour",
         &["change", "sum"],
@@ -252,6 +311,43 @@ mod tests {
             .unix_timestamp()
     }
 
+    fn row(start: i64, end: i64, change: Option<f64>, sum: Option<f64>) -> Value {
+        json!({
+            "start": start * 1000,
+            "end": end * 1000,
+            "change": change,
+            "sum": sum
+        })
+    }
+
+    fn full_year_rows(
+        window: &CycleWindow,
+        change_for_previous: impl Fn(i64) -> f64,
+        change_for_current: impl Fn(i64) -> f64,
+        now: i64,
+    ) -> Vec<Value> {
+        let mut rows = vec![row(
+            window.previous_start - 3600,
+            window.previous_start,
+            Some(0.0),
+            Some(0.0),
+        )];
+        let mut t = window.previous_start;
+        while t < window.current_start {
+            let change = change_for_previous(t);
+            rows.push(row(t, t + 3600, Some(change), Some(change.max(0.0))));
+            t += 3600;
+        }
+        let cutoff = latest_completed_cutoff(window.current_start, now).unwrap();
+        let mut t = window.current_start;
+        while t < cutoff {
+            let change = change_for_current(t);
+            rows.push(row(t, t + 3600, Some(change), Some(change.max(0.0))));
+            t += 3600;
+        }
+        rows
+    }
+
     #[test]
     fn cycle_start_is_validated_strictly() {
         for good in ["06-13", "01-01", "12-31", "02-28"] {
@@ -270,7 +366,7 @@ mod tests {
         assert_eq!(after.current_start, at(2026, 6, 13, 0));
         assert_eq!(after.current_end, at(2027, 6, 13, 0));
         assert_eq!(after.previous_start, at(2025, 6, 13, 0));
-        let elapsed = at(2026, 12, 1, 12) - after.current_start;
+        let elapsed = afters_cutoff_elapsed(at(2026, 12, 1, 12), after.current_start);
         assert_eq!(after.previous_to_date_end, after.previous_start + elapsed);
 
         let before = cycle_window("06-13", at(2026, 2, 1, 0)).unwrap();
@@ -279,59 +375,215 @@ mod tests {
         assert_eq!(before.previous_start, at(2024, 6, 13, 0));
     }
 
+    fn afters_cutoff_elapsed(now: i64, current_start: i64) -> i64 {
+        latest_completed_cutoff(current_start, now).unwrap() - current_start
+    }
+
     #[test]
     fn totals_forecast_and_reset_handling() {
-        let now = at(2026, 12, 1, 0);
+        let now = at(2026, 6, 13, 12);
         let window = cycle_window("06-13", now).unwrap();
-        let stats = json!({
-            "sensor.gas": [
-                {"start": window.previous_start * 1000, "end": (window.previous_start + 3600) * 1000,
-                 "change": 300.0, "sum": 300.0},
-                {"start": (window.previous_start + 3600) * 1000, "end": (window.previous_start + 7200) * 1000,
-                 "change": 100.0, "sum": 400.0},
-                {"start": (window.current_start - 7200) * 1000, "end": (window.current_start - 3600) * 1000,
-                 "change": 25.0, "sum": 5.0},
-                {"start": window.previous_to_date_end * 1000,
-                 "end": (window.previous_to_date_end + 3600) * 1000,
-                 "change": 725.0, "sum": 730.0},
-                {"start": window.current_start * 1000, "end": (window.current_start + 3600) * 1000,
-                 "change": 200.0, "sum": 200.0},
-                {"start": (window.current_start + 3600) * 1000, "end": (window.current_start + 7200) * 1000,
-                 "change": 50.0, "sum": 250.0}
-            ]
-        });
+        let rows = full_year_rows(
+            &window,
+            |t| {
+                if t == window.previous_start {
+                    200.0
+                } else if t == window.previous_start + 3600 {
+                    100.0
+                } else if t == window.current_start - 7200 {
+                    25.0
+                } else if t == window.current_start - 3600 {
+                    725.0
+                } else {
+                    0.0
+                }
+            },
+            |t| {
+                if t == window.current_start {
+                    200.0
+                } else if t == window.current_start + 3600 {
+                    50.0
+                } else {
+                    0.0
+                }
+            },
+            now,
+        );
+        // Simulate a sum reset on the late previous row; change values still win.
+        let mut rows = rows;
+        for value in &mut rows {
+            let start = value["start"].as_i64().unwrap() / 1000;
+            if start == window.current_start - 7200 {
+                value["sum"] = json!(5.0);
+            } else if start == window.current_start - 3600 {
+                value["sum"] = json!(730.0);
+            }
+        }
+        let stats = json!({ "sensor.gas": rows });
         let numbers = compute_cycle(&window, &stats, "sensor.gas", now).unwrap();
-        assert_eq!(numbers.previous_to_date, 400.0);
+        assert_eq!(numbers.previous_to_date, Some(300.0));
         assert_eq!(numbers.current, 250.0);
-        assert_eq!(numbers.previous, 1150.0);
-        let expected = 250.0 * 1150.0 / 400.0;
-        assert!((numbers.prediction - expected).abs() < 1e-9);
+        assert_eq!(numbers.previous, Some(1050.0));
+        let expected = Some(250.0 * 1050.0 / 300.0);
+        assert_eq!(numbers.prediction, expected);
 
         let missing_current = json!({"sensor.gas": []});
         assert!(compute_cycle(&window, &missing_current, "sensor.gas", now).is_none());
     }
 
     #[test]
-    fn sum_differences_fallback_handles_a_reset_and_linear_forecast() {
-        let now = at(2026, 12, 1, 0);
+    fn mid_hour_cutoff_aligns_current_and_previous_to_date() {
+        let now = at(2026, 6, 13, 1) + 1800;
         let window = cycle_window("06-13", now).unwrap();
-        let stats = json!({
-            "sensor.gas": [
-                {"start": (window.current_start - 5000) * 1000, "end": (window.current_start - 4000) * 1000, "sum": 100.0},
-                {"start": (window.current_start - 4000) * 1000, "end": (window.current_start - 3000) * 1000, "sum": 150.0},
-                {"start": (window.current_start - 3000) * 1000, "end": (window.current_start - 2000) * 1000, "sum": 20.0},
-                {"start": (window.current_start - 2000) * 1000, "end": (window.current_start - 1000) * 1000, "sum": 70.0},
-                {"start": window.current_start * 1000, "end": (window.current_start + 1000) * 1000, "sum": 200.0},
-                {"start": (window.current_start + 1000) * 1000, "end": (window.current_start + 2000) * 1000, "sum": 240.0}
-            ]
-        });
+        let previous_hours = (window.current_start - window.previous_start) / 3600;
+        let mut rows = full_year_rows(&window, |_| 1.0, |_| 2.0, now);
+        // The 01:00-02:00 row is not completed at 01:30 and must be ignored.
+        rows.push(row(
+            window.current_start + 3600,
+            window.current_start + 7200,
+            Some(99.0),
+            Some(101.0),
+        ));
+        let stats = json!({ "sensor.gas": rows });
         let numbers = compute_cycle(&window, &stats, "sensor.gas", now).unwrap();
-        assert_eq!(numbers.previous_to_date, 0.0);
-        assert_eq!(numbers.previous, 120.0);
-        assert_eq!(numbers.current, 40.0);
-        let elapsed = now - window.current_start;
+        assert_eq!(numbers.current, 2.0);
+        assert_eq!(numbers.previous_to_date, Some(1.0));
+        assert_eq!(numbers.previous, Some(previous_hours as f64));
+        assert_eq!(numbers.prediction, Some(2.0 * previous_hours as f64));
+    }
+
+    #[test]
+    fn sum_differences_use_the_pre_window_baseline() {
+        let rows = vec![
+            StatRow {
+                start: 0,
+                end: 3600,
+                change: None,
+                sum: Some(100.0),
+            },
+            StatRow {
+                start: 3600,
+                end: 7200,
+                change: None,
+                sum: Some(110.0),
+            },
+            StatRow {
+                start: 7200,
+                end: 10800,
+                change: None,
+                sum: Some(125.0),
+            },
+        ];
+        assert_eq!(window_total(&rows, 3600, 10800), Some(25.0));
+
+        let without_baseline = rows[1..].to_vec();
+        assert_eq!(window_total(&without_baseline, 3600, 10800), None);
+
+        let reset = vec![
+            StatRow {
+                start: 0,
+                end: 3600,
+                change: None,
+                sum: Some(100.0),
+            },
+            StatRow {
+                start: 3600,
+                end: 7200,
+                change: None,
+                sum: Some(110.0),
+            },
+            StatRow {
+                start: 7200,
+                end: 10800,
+                change: None,
+                sum: Some(20.0),
+            },
+            StatRow {
+                start: 10800,
+                end: 14400,
+                change: None,
+                sum: Some(70.0),
+            },
+        ];
+        assert_eq!(window_total(&reset, 3600, 14400), Some(80.0));
+    }
+
+    #[test]
+    fn missing_or_partial_history_is_null_not_zero() {
+        let now = at(2026, 6, 13, 2);
+        let window = cycle_window("06-13", now).unwrap();
+        let current_rows = || {
+            vec![
+                row(
+                    window.current_start - 3600,
+                    window.current_start,
+                    Some(0.0),
+                    Some(0.0),
+                ),
+                row(
+                    window.current_start,
+                    window.current_start + 3600,
+                    Some(5.0),
+                    Some(5.0),
+                ),
+                row(
+                    window.current_start + 3600,
+                    window.current_start + 7200,
+                    Some(7.0),
+                    Some(12.0),
+                ),
+            ]
+        };
+        // Absent previous history must not become a zero previous total.
+        let stats = json!({ "sensor.gas": current_rows() });
+        let numbers = compute_cycle(&window, &stats, "sensor.gas", now).unwrap();
+        assert_eq!(numbers.current, 12.0);
+        assert_eq!(numbers.previous, None);
+        assert_eq!(numbers.previous_to_date, None);
+        assert_eq!(numbers.prediction, None);
+
+        // Partial previous history (rows start after previous_start) is also null.
+        let mut partial = current_rows();
+        partial.insert(
+            0,
+            row(
+                window.previous_start + 7200,
+                window.previous_start + 10800,
+                Some(1.0),
+                Some(1.0),
+            ),
+        );
+        let stats = json!({ "sensor.gas": partial });
+        let numbers = compute_cycle(&window, &stats, "sensor.gas", now).unwrap();
+        assert_eq!(numbers.current, 12.0);
+        assert_eq!(numbers.previous, None);
+        assert_eq!(numbers.prediction, None);
+
+        // Partial current coverage (gap after the period start) is unavailable.
+        let partial_current = json!({ "sensor.gas": [
+            row(window.current_start - 3600, window.current_start, Some(0.0), Some(0.0)),
+            row(window.current_start + 3600, window.current_start + 7200, Some(7.0), Some(7.0))
+        ]});
+        assert!(compute_cycle(&window, &partial_current, "sensor.gas", now).is_none());
+    }
+
+    #[test]
+    fn genuine_measured_zero_is_not_missing_history() {
+        let now = at(2026, 6, 13, 12);
+        let window = cycle_window("06-13", now).unwrap();
+        let rows = full_year_rows(
+            &window,
+            |_| 0.0,
+            |t| if t == window.current_start { 5.0 } else { 0.0 },
+            now,
+        );
+        let stats = json!({ "sensor.gas": rows });
+        let numbers = compute_cycle(&window, &stats, "sensor.gas", now).unwrap();
+        assert_eq!(numbers.previous, Some(0.0));
+        assert_eq!(numbers.previous_to_date, Some(0.0));
+        assert_eq!(numbers.current, 5.0);
         let cycle_seconds = window.current_end - window.current_start;
-        let expected = 40.0 * cycle_seconds as f64 / elapsed as f64;
-        assert!((numbers.prediction - expected).abs() < 1e-9);
+        let expected = Some(5.0 * cycle_seconds as f64 / (12 * 3600) as f64);
+        assert_eq!(numbers.prediction, expected);
     }
 }

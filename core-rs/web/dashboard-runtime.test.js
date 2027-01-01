@@ -793,3 +793,89 @@ test("cycle widget shows unavailable on errors and bad results", () => {
   assert.equal(findClass(invalid, "castellan-note")[0].textContent, "Period total is not available.");
   assert.equal(envInvalid.actions.some((item) => item.type === "castellan:cycle"), false);
 });
+
+test("cycle widget clears totals on visibility loss and ignores delayed results", () => {
+  const cycle = cycleWidget();
+  const gas = { state: "100", attributes: { unit_of_measurement: "m\u00b3" } };
+  const env = createRuntime({ "sensor.gas": gas }, [cycle]);
+  env.intervals.forEach((fn) => fn());
+  const first = env.actions.filter((item) => item.type === "castellan:cycle").pop();
+  env.sendResult({
+    type: "castellan:cycle-result",
+    request_id: first.request_id,
+    ok: true,
+    data: { previous_to_date: 70, current: 100, previous: 80, prediction: 90 }
+  });
+  assert.equal(findClass(cycle, "castellan-cycle-current")[0].children.find((n) => n.className === "castellan-cycle-value").textContent, "1071.3 kWh");
+
+  env.sendUpdate({ type: "castellan:update", entities: {} });
+  assert.deepEqual(
+    findClass(cycle, "castellan-cycle-value").map((node) => node.textContent),
+    ["Unavailable", "Unavailable", "Unavailable"]
+  );
+  assert.equal(findClass(cycle, "castellan-note")[0].textContent, "Period total is not available.");
+
+  // A delayed result from before the visibility loss must not repopulate totals.
+  env.sendResult({
+    type: "castellan:cycle-result",
+    request_id: first.request_id,
+    ok: true,
+    data: { previous_to_date: 70, current: 999, previous: 80, prediction: 999 }
+  });
+  assert.deepEqual(
+    findClass(cycle, "castellan-cycle-value").map((node) => node.textContent),
+    ["Unavailable", "Unavailable", "Unavailable"]
+  );
+
+  env.sendUpdate({ type: "castellan:update", entities: { "sensor.gas": gas } });
+  const requests = env.actions.filter((item) => item.type === "castellan:cycle");
+  assert.equal(requests.length, 2, "visibility restored requests fresh values");
+  const second = requests[1];
+  assert.notEqual(second.request_id, first.request_id);
+  env.sendResult({
+    type: "castellan:cycle-result",
+    request_id: second.request_id,
+    ok: true,
+    data: { previous_to_date: 70, current: 10, previous: 8, prediction: 9 }
+  });
+  assert.equal(findClass(cycle, "castellan-cycle-current")[0].children.find((n) => n.className === "castellan-cycle-value").textContent, "107.1 kWh");
+});
+
+test("cycle widget keeps current and shows unavailable rows when previous or forecast is null", () => {
+  const cycle = cycleWidget();
+  const env = createRuntime({
+    "sensor.gas": { state: "100", attributes: { unit_of_measurement: "m\u00b3" } }
+  }, [cycle]);
+  env.intervals.forEach((fn) => fn());
+  const request = env.actions.filter((item) => item.type === "castellan:cycle").pop();
+  env.sendResult({
+    type: "castellan:cycle-result",
+    request_id: request.request_id,
+    ok: true,
+    data: { previous_to_date: null, current: 10, previous: null, prediction: null }
+  });
+  const values = findClass(cycle, "castellan-cycle-value").map((node) => node.textContent);
+  assert.equal(values[0], "107.1 kWh");
+  assert.equal(values[1], "Unavailable");
+  assert.equal(values[2], "Unavailable");
+  const delta = findClass(cycle, "castellan-cycle-delta")[0];
+  assert.equal(delta.textContent, "");
+  assert.doesNotMatch(delta.className, /castellan-cycle-(up|down)/);
+  assert.equal(findClass(cycle, "castellan-note")[0].textContent, "");
+});
+
+test("clicks inside a cycle widget do not trigger an enclosing action", () => {
+  const outer = makeElement("div", {
+    "data-castellan-entity": "light.hallway",
+    "data-castellan-action": "toggle"
+  }, "");
+  const cycle = cycleWidget();
+  outer.appendChild(cycle);
+  const env = createRuntime({
+    "sensor.gas": { state: "100", attributes: { unit_of_measurement: "m\u00b3" } },
+    "light.hallway": { state: "off", can_control: true, attributes: {} }
+  }, [outer, cycle]);
+  const value = findClass(cycle, "castellan-cycle-value")[0];
+  env.click(value);
+  assert.equal(env.actions.some((item) => item.type === "castellan:action"), false);
+});
