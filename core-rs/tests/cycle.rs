@@ -31,6 +31,7 @@ struct MockCycle {
     stats: Option<Value>,
     daily: Option<Value>,
     hourly: Option<Value>,
+    fail_hourly_at: Option<i64>,
     mutation: Option<String>,
     pool: Option<SqlitePool>,
     commands: Vec<Value>,
@@ -133,14 +134,28 @@ async fn handle_ws(mut socket: WebSocket, mock: Arc<Mutex<MockCycle>>) {
                         .await
                         .unwrap();
                 }
-                let reply = match stats {
-                    Some(result) => json!({
-                        "id": id, "type": "result", "success": true, "result": result
-                    }),
-                    None => json!({
+                let failed_request = {
+                    let mock = mock.lock().unwrap();
+                    value.get("period").and_then(Value::as_str) == Some("hour")
+                        && mock
+                            .fail_hourly_at
+                            .is_some_and(|at| start <= at && at <= end)
+                };
+                let reply = if failed_request {
+                    json!({
                         "id": id, "type": "result", "success": false,
-                        "error": { "code": "unknown_error", "message": "no statistics" }
-                    }),
+                        "error": { "code": "timeout", "message": "simulated timeout" }
+                    })
+                } else {
+                    match stats {
+                        Some(result) => json!({
+                            "id": id, "type": "result", "success": true, "result": result
+                        }),
+                        None => json!({
+                            "id": id, "type": "result", "success": false,
+                            "error": { "code": "unknown_error", "message": "no statistics" }
+                        }),
+                    }
                 };
                 if socket.send(text_response(reply)).await.is_err() {
                     return;
@@ -342,16 +357,22 @@ fn shifted_daily_and_hourly(cycle_start: &str) -> (i64, i64, Value, Value) {
     let mut day = anchor;
     let mut day_sum = 0.0;
     while day < now + 86400 {
-        day_sum += 24.0;
-        daily.push(json!({
-            "start": day * 1000, "end": (day + 86400) * 1000,
-            "change": 24.0, "sum": day_sum
-        }));
+        let completed = day + 86400 <= now;
+        if completed {
+            day_sum += 24.0;
+            daily.push(json!({
+                "start": day * 1000, "end": (day + 86400) * 1000,
+                "change": 24.0, "sum": day_sum
+            }));
+        }
         for hour in 0..24 {
             let start = day + hour * 3600;
+            if start >= now || (completed && start + 3600 > now) {
+                break;
+            }
             hourly.push(json!({
                 "start": start * 1000, "end": (start + 3600) * 1000,
-                "change": 1.0, "sum": day_sum - 24.0 + (hour + 1) as f64
+                "change": 1.0, "sum": day_sum + (hour + 1) as f64
             }));
         }
         day += 86400;
@@ -408,20 +429,10 @@ async fn missing_previous_hourly_boundary_keeps_current_and_nulls_comparison() {
     let start = test_cycle_start();
     let (now, cutoff, daily, hourly) = shifted_daily_and_hourly(&start);
     let window = cycle_window(&start, now).unwrap();
-    // Drop hourly rows around previous_start so that boundary cannot be reconstructed.
-    let filtered: Vec<Value> = hourly["sensor.gas"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|row| {
-            let at = row["start"].as_i64().unwrap() / 1000;
-            at < window.previous_start - 3 * 3600 || at > window.previous_start + 3 * 3600
-        })
-        .cloned()
-        .collect();
     let f = fixture_with(MockCycle {
         daily: Some(daily),
-        hourly: Some(json!({ "sensor.gas": filtered })),
+        hourly: Some(hourly),
+        fail_hourly_at: Some(window.previous_start),
         ..Default::default()
     })
     .await;
