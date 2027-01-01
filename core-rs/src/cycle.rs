@@ -423,8 +423,8 @@ fn hourly_replacement_ok(row: &StatRow, hourly: &[StatRow], daily: &[StatRow]) -
     if rows.is_empty() || rows.iter().any(|h| !usable(h)) {
         return false;
     }
-    let baseline = numeric_baseline(daily, row.start).or_else(|| match (row.sum, row.change) {
-        (Some(sum), Some(change)) => Some((sum - change).max(0.0)),
+    let baseline = numeric_baseline(daily, row.start).or(match (row.sum, row.change) {
+        (Some(sum), Some(change)) => Some(sum - change),
         _ => None,
     });
     let expected_signed = if let Some(change) = row.change {
@@ -432,7 +432,20 @@ fn hourly_replacement_ok(row: &StatRow, hourly: &[StatRow], daily: &[StatRow]) -
     } else {
         row.sum.zip(baseline).map(|(sum, baseline)| sum - baseline)
     };
-    let signed_actual = if rows.iter().all(|h| h.change.is_some()) {
+    let all_changes = rows.iter().all(|h| h.change.is_some());
+    if row.change.is_some_and(|change| change < 0.0) && !all_changes {
+        if let (Some(baseline), Some(actual)) = (
+            baseline,
+            baseline.and_then(|baseline| hourly_reset_consumption(&rows, baseline)),
+        ) {
+            let daily = row.change.unwrap_or(0.0).max(0.0);
+            if (actual - daily).abs() > 1e-6 * (1.0 + daily.abs()) {
+                let _ = baseline;
+                return false;
+            }
+        }
+    }
+    let signed_actual = if all_changes {
         Some(rows.iter().filter_map(|h| h.change).sum::<f64>())
     } else {
         baseline.and_then(|baseline| hourly_signed_total(&rows, baseline))
@@ -443,29 +456,31 @@ fn hourly_replacement_ok(row: &StatRow, hourly: &[StatRow], daily: &[StatRow]) -
         }
         _ => false,
     };
+    // Reset fallback applies only when the daily endpoint dropped below its
+    // baseline. It must not override conflicting explicit changes on both sides.
+    let explicit_changes = row.change.is_some() && all_changes;
+    let reset_condition = row
+        .sum
+        .zip(baseline)
+        .is_some_and(|(sum, baseline)| sum < baseline);
     let mut reset_ok = false;
-    if let (Some(baseline), Some(last)) = (baseline, rows.iter().max_by_key(|h| h.end)) {
-        if let Some(last_sum) = last.sum {
-            let endpoint_matches = row
-                .sum
-                .is_none_or(|sum| (last_sum - sum).abs() <= 1e-6 * (1.0 + sum.abs()));
-            let expected_consumption = if let Some(sum) = row.sum {
+    if !signed_ok && !explicit_changes && reset_condition {
+        if let Some(baseline) = baseline {
+            let expected_consumption = if let Some(change) = row.change {
+                change.max(0.0)
+            } else if let Some(sum) = row.sum {
                 let difference = sum - baseline;
                 if difference >= 0.0 {
                     difference
                 } else {
                     sum.max(0.0)
                 }
-            } else if let Some(change) = row.change {
-                change.max(0.0)
             } else {
                 0.0
             };
-            if endpoint_matches {
-                if let Some(actual) = hourly_reset_consumption(&rows, baseline) {
-                    reset_ok = (actual - expected_consumption).abs()
-                        <= 1e-6 * (1.0 + expected_consumption.abs());
-                }
+            if let Some(actual) = hourly_reset_consumption(&rows, baseline) {
+                reset_ok = (actual - expected_consumption).abs()
+                    <= 1e-6 * (1.0 + expected_consumption.abs());
             }
         }
     }
@@ -1150,12 +1165,42 @@ mod tests {
         let hourly = vec![srow(0, 3600, Some(5.0), Some(5.0))];
         assert!(hourly_replacement_ok(&daily, &hourly, &[prior, daily]));
         // Reverse direction: daily change +5, hourly only supplies sum 5.
-        let daily_change = srow(3600, 7200, Some(5.0), Some(5.0));
-        let hourly_sum = vec![srow(3600, 7200, None, Some(5.0))];
+        let baseline = srow(-3600, 0, Some(0.0), Some(100.0));
+        let daily_change = srow(0, 3600, Some(5.0), Some(5.0));
+        let hourly_sum = vec![srow(0, 3600, None, Some(5.0))];
         assert!(hourly_replacement_ok(
             &daily_change,
             &hourly_sum,
-            &[daily, daily_change]
+            &[baseline, daily_change]
+        ));
+    }
+
+    #[test]
+    fn reset_fallback_does_not_override_explicit_changes() {
+        let prior = srow(-3600, 0, Some(0.0), Some(100.0));
+        // Explicit daily change 15 vs incomplete hourly change 5 (sum 5).
+        let daily = srow(0, 3600, Some(15.0), Some(5.0));
+        let hourly = vec![srow(0, 3600, Some(5.0), Some(5.0))];
+        assert!(!hourly_replacement_ok(&daily, &hourly, &[prior, daily]));
+        // Explicit daily change -75 without sum vs incomplete -80 ending at 20.
+        let daily = srow(0, 3600, Some(-75.0), None);
+        let hourly = vec![srow(0, 3600, Some(-80.0), Some(20.0))];
+        assert!(!hourly_replacement_ok(&daily, &hourly, &[prior, daily]));
+        // Negative daily change with sum drop must not become reset consumption.
+        let daily = srow(0, 3600, Some(-75.0), Some(25.0));
+        let hourly = vec![srow(0, 3600, None, Some(25.0))];
+        assert!(!hourly_replacement_ok(&daily, &hourly, &[prior, daily]));
+        // Daily sum-only reset to 5 with change-only hourly +5 is valid.
+        let daily = srow(0, 3600, None, Some(5.0));
+        let hourly = vec![srow(0, 3600, Some(5.0), None)];
+        assert!(hourly_replacement_ok(&daily, &hourly, &[prior, daily]));
+        // Reverse reset direction with true baseline 100.
+        let daily_change = srow(0, 3600, Some(5.0), Some(5.0));
+        let hourly_sum = vec![srow(0, 3600, None, Some(5.0))];
+        assert!(hourly_replacement_ok(
+            &daily_change,
+            &hourly_sum,
+            &[prior, daily_change]
         ));
     }
 
