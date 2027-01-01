@@ -1105,9 +1105,18 @@ mod tests {
         ));
         assert!(hourly_replacement_ok(&day, &hourly, &[previous, day]));
         let combined = combine_cycle_rows(vec![previous, day], &[(day_start, day_end)], hourly);
-        let mut rows = combined;
-        rows.sort_by_key(|row| (row.start, row.end));
-        assert_eq!(window_total(&rows, day_start, day_end), Some(24.0));
+        let inside: Vec<&StatRow> = combined
+            .iter()
+            .filter(|row| row.start >= day_start && row.start < day_end && row.change.is_some())
+            .collect();
+        assert_eq!(inside.len(), 24);
+        assert_eq!(
+            inside.iter().filter_map(|row| row.change).sum::<f64>(),
+            24.0
+        );
+        assert!(combined
+            .iter()
+            .any(|row| row.start == day_start - 1800 && row.change == Some(5.0)));
     }
 
     #[test]
