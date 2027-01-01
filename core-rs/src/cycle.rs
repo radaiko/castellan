@@ -327,8 +327,8 @@ fn combine_cycle_rows(
         if let Some(sum) = sum {
             if let Some(last) = rows
                 .iter_mut()
-                .filter(|row| row.start >= start && row.end <= end)
-                .max_by_key(|row| row.end)
+                .filter(|row| row.start >= start && row.start < end)
+                .max_by_key(|row| row.start)
             {
                 last.sum = Some(sum);
             }
@@ -393,7 +393,7 @@ fn hourly_total(rows: &[&StatRow], mut previous_sum: f64) -> Option<f64> {
 fn hourly_replacement_ok(row: &StatRow, hourly: &[StatRow], daily: &[StatRow]) -> bool {
     let rows: Vec<&StatRow> = hourly
         .iter()
-        .filter(|h| h.start >= row.start && h.end <= row.end)
+        .filter(|h| h.start >= row.start && h.start < row.end)
         .collect();
     if rows.is_empty() || rows.iter().any(|h| !usable(h)) {
         return false;
@@ -590,7 +590,11 @@ async fn cycle_statistics(
             }
         }
     }
-    hourly_rows.retain(|h| !kept_daily.iter().any(|(s, e)| h.start >= *s && h.end <= *e));
+    hourly_rows.retain(|h| {
+        !kept_daily
+            .iter()
+            .any(|(s, e)| h.start >= *s && h.start < *e)
+    });
     if !hourly_rows.iter().any(|h| h.end == cutoff && usable(h)) {
         return Err(AppError::Internal("period total is not available".into()));
     }
@@ -1074,6 +1078,36 @@ mod tests {
             srow(20, 30, None, Some(125.0)),
         ];
         assert_eq!(window_total(&rows, 20, 30), Some(15.0));
+    }
+
+    #[test]
+    fn fractional_utc_offset_uses_hourly_start_membership() {
+        // Local midnight at UTC+05:30 is 18:30 UTC; the day contains 24
+        // hourly rows by start, including the last hour that ends after the day.
+        let day_start = 18 * 3600 + 30 * 60;
+        let day_end = day_start + 86400;
+        let previous = srow(-86400, 0, Some(0.0), Some(0.0));
+        let day = srow(day_start, day_end, Some(24.0), Some(24.0));
+        let mut hourly = Vec::new();
+        let mut sum = 0.0;
+        for hour in 0..24 {
+            let start = day_start + 1800 + hour * 3600;
+            sum += 1.0;
+            hourly.push(srow(start, start + 3600, Some(1.0), Some(sum)));
+        }
+        // Nonzero crossing hour starts before this local day and belongs to
+        // the previous local day, so it must not be counted in this day.
+        hourly.push(srow(
+            day_start - 1800,
+            day_start + 1800,
+            Some(5.0),
+            Some(5.0),
+        ));
+        assert!(hourly_replacement_ok(&day, &hourly, &[previous, day]));
+        let combined = combine_cycle_rows(vec![previous, day], &[(day_start, day_end)], hourly);
+        let mut rows = combined;
+        rows.sort_by_key(|row| (row.start, row.end));
+        assert_eq!(window_total(&rows, day_start, day_end), Some(24.0));
     }
 
     #[test]
