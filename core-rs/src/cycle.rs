@@ -346,22 +346,59 @@ async fn fetch_stat_rows(
     Ok(rows)
 }
 
-fn hourly_replacement_ok(row: &StatRow, hourly: &[StatRow]) -> bool {
+fn hourly_total(rows: &[&StatRow], mut previous_sum: f64) -> Option<f64> {
+    let mut rows = rows.to_vec();
+    rows.sort_by_key(|row| (row.start, row.end));
+    let mut total = 0.0;
+    for row in rows {
+        if let Some(change) = row.change {
+            total += change;
+            if let Some(sum) = row.sum {
+                previous_sum = sum;
+            } else {
+                previous_sum += change;
+            }
+        } else {
+            let sum = row.sum?;
+            let difference = sum - previous_sum;
+            if difference >= 0.0 {
+                total += difference;
+            } else {
+                total += sum.max(0.0);
+            }
+            previous_sum = sum;
+        }
+    }
+    total.is_finite().then_some(total)
+}
+
+fn hourly_replacement_ok(row: &StatRow, hourly: &[StatRow], daily: &[StatRow]) -> bool {
     let rows: Vec<&StatRow> = hourly
         .iter()
-        .filter(|h| usable(h) && h.start >= row.start && h.end <= row.end)
+        .filter(|h| h.start >= row.start && h.end <= row.end)
         .collect();
-    if rows.is_empty() {
+    if rows.is_empty() || rows.iter().any(|h| !usable(h)) {
         return false;
     }
+    let baseline = daily
+        .iter()
+        .filter(|d| d.end <= row.start && d.sum.is_some())
+        .max_by_key(|d| d.end)
+        .and_then(|d| d.sum)
+        .or(match (row.sum, row.change) {
+            (Some(sum), Some(change)) => Some(sum - change),
+            _ => None,
+        });
+    let Some(baseline) = baseline else {
+        return false;
+    };
     let Some(change) = row.change else {
         return false;
     };
-    if !rows.iter().all(|h| h.change.is_some()) {
+    let Some(actual) = hourly_total(&rows, baseline) else {
         return false;
-    }
-    let sum: f64 = rows.iter().filter_map(|h| h.change).sum();
-    (sum - change).abs() <= 1e-6 * (1.0 + change.abs())
+    };
+    (actual - change).abs() <= 1e-6 * (1.0 + change.abs())
 }
 
 /// Fetch daily statistics for the full cycle, plus hourly statistics for the
@@ -398,6 +435,7 @@ async fn cycle_statistics(
         .unwrap_or(now - 2 * DAY_SECONDS);
     let recent = (recent_start, now);
     let mut requests = vec![recent];
+    let mut fetched = vec![recent];
     let mut hourly_rows =
         fetch_stat_rows(url, token, entity_id, recent.0, recent.1, "hour", false).await?;
     let mut cutoff = usable_cutoff(&hourly_rows);
@@ -413,7 +451,7 @@ async fn cycle_statistics(
                     fetch_stat_rows(url, token, entity_id, region.0, region.1, "hour", false)
                         .await?;
                 hourly_rows.extend(extra);
-                requests.push(region);
+                fetched.push(region);
                 cutoff = usable_cutoff(&hourly_rows);
             }
         }
@@ -451,12 +489,15 @@ async fn cycle_statistics(
                 requests.push((row.start, row.end.min(now)));
             }
         } else {
-            failed_boundaries.push(t);
+            let has_before = hourly_rows.iter().any(|h| usable(h) && h.end <= t);
+            let has_after = hourly_rows.iter().any(|h| usable(h) && h.start >= t);
+            if !(has_before && has_after) {
+                failed_boundaries.push(t);
+            }
         }
     }
     requests.sort_unstable();
     requests.dedup();
-    let mut fetched = vec![recent];
     for &(start, end) in &requests {
         if end <= start || fetched.iter().any(|(s, e)| start >= *s && end <= *e) {
             continue;
@@ -475,13 +516,15 @@ async fn cycle_statistics(
             }
         }
     }
+    hourly_rows.sort_by_key(|row| (row.start, row.end));
+    hourly_rows.dedup_by(|a, b| a.start == b.start && a.end == b.end);
     let mut replaced_daily = Vec::new();
     let mut kept_daily: Vec<(i64, i64)> = Vec::new();
     for row in &daily {
         if row.end > now || row.start < window.previous_start - BASELINE_SECONDS {
             continue;
         }
-        if hourly_replacement_ok(row, &hourly_rows) {
+        if hourly_replacement_ok(row, &hourly_rows, &daily) {
             replaced_daily.push((row.start, row.end));
         } else {
             kept_daily.push((row.start, row.end));
@@ -984,15 +1027,46 @@ mod tests {
     #[test]
     fn partial_or_inconsistent_hourly_replacement_is_rejected() {
         let day = srow(0, 86400, Some(24.0), Some(24.0));
+        let prior = srow(-86400, 0, Some(0.0), Some(0.0));
+        let daily = vec![prior, day];
         assert!(!hourly_replacement_ok(
             &day,
-            &[srow(0, 3600, Some(1.0), Some(1.0))]
+            &[srow(0, 3600, Some(1.0), Some(1.0))],
+            &daily
         ));
         let flat = srow(86400, 172800, Some(0.0), Some(24.0));
+        let daily = vec![day, flat];
         assert!(hourly_replacement_ok(
             &flat,
-            &[srow(86400, 90000, Some(0.0), Some(24.0))]
+            &[srow(86400, 90000, Some(0.0), Some(24.0))],
+            &daily
         ));
+        // A sum-only hour with a consistent cumulative sum is valid.
+        let mixed = srow(172800, 259200, Some(24.0), Some(48.0));
+        let daily = vec![flat, mixed];
+        let hourly = vec![
+            srow(172800, 176400, Some(1.0), Some(25.0)),
+            srow(176400, 180000, None, Some(26.0)),
+        ];
+        let rest = (2..24)
+            .map(|h| {
+                srow(
+                    172800 + h * 3600,
+                    172800 + (h + 1) * 3600,
+                    Some(1.0),
+                    Some(26.0 + (h - 1) as f64),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut all = hourly;
+        all.extend(rest);
+        assert!(hourly_replacement_ok(&mixed, &all, &daily));
+        // Null-only hourly rows invalidate the proposed replacement.
+        let mut with_null = all.clone();
+        with_null.push(srow(259200, 262800, None, None));
+        let next = srow(259200, 345600, Some(24.0), Some(72.0));
+        let daily = vec![mixed, next];
+        assert!(!hourly_replacement_ok(&next, &with_null, &daily));
     }
 
     #[test]

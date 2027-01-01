@@ -393,6 +393,79 @@ fn shifted_daily_and_hourly(cycle_start: &str) -> (i64, i64, Value, Value) {
 }
 
 #[tokio::test]
+async fn sparse_recent_hourly_falls_back_without_double_counting() {
+    let start = test_cycle_start();
+    let (now, cutoff, daily, hourly) = shifted_daily_and_hourly(&start);
+    let filtered: Vec<Value> = hourly["sensor.gas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["start"].as_i64().unwrap() / 1000 < now - 2 * 86400)
+        .cloned()
+        .collect();
+    let daily_filtered: Vec<Value> = daily["sensor.gas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["end"].as_i64().unwrap() / 1000 <= now - 2 * 86400)
+        .cloned()
+        .collect();
+    let f = fixture_with(MockCycle {
+        daily: Some(json!({ "sensor.gas": daily_filtered })),
+        hourly: Some(json!({ "sensor.gas": filtered })),
+        ..Default::default()
+    })
+    .await;
+    f.allow_viewer().await;
+    let out = f.cycle(HTML, "sensor.gas", &start).await.unwrap();
+    let current = out["current"].as_f64().unwrap();
+    assert!(current > 0.0, "{out}");
+    assert!(current <= (cutoff - cycle_window(&start, now).unwrap().current_start) as f64 / 3600.0);
+}
+
+#[tokio::test]
+async fn first_cycle_day_with_only_hourly_coverage_is_available() {
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let today = OffsetDateTime::from_unix_timestamp(now).unwrap().date();
+    let date = format!("{:02}-{:02}", u8::from(today.month()), today.day());
+    // Skip at the exact UTC midnight; the test needs at least one hour elapsed.
+    if now % 86400 < 3600 {
+        return;
+    }
+    let window = cycle_window(&date, now).unwrap();
+    let cutoff = (now / 3600) * 3600;
+    let mut hourly = Vec::new();
+    let local_start = window.current_start - 2 * 3600;
+    let mut at = local_start;
+    let mut sum = 0.0;
+    while at < cutoff {
+        sum += 1.0;
+        hourly.push(json!({
+            "start": at * 1000, "end": (at + 3600) * 1000,
+            "change": 1.0, "sum": sum
+        }));
+        at += 3600;
+    }
+    let daily = json!({ "sensor.gas": [json!({
+        "start": (local_start - 86400) * 1000,
+        "end": local_start * 1000,
+        "change": 24.0, "sum": 24.0
+    })]});
+    let f = fixture_with(MockCycle {
+        daily: Some(daily),
+        hourly: Some(json!({ "sensor.gas": hourly })),
+        ..Default::default()
+    })
+    .await;
+    f.allow_viewer().await;
+    let out = f.cycle(HTML, "sensor.gas", &date).await.unwrap();
+    assert_eq!(
+        out["current"],
+        (cutoff - window.current_start) as f64 / 3600.0
+    );
+}
+
+#[tokio::test]
 async fn shifted_local_midnight_uses_hourly_boundaries_and_daily_interior() {
     let start = test_cycle_start();
     let (now, cutoff, daily, hourly) = shifted_daily_and_hourly(&start);
