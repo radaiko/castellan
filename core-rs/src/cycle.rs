@@ -189,13 +189,18 @@ fn window_total(rows: &[StatRow], start: i64, end: i64) -> Option<f64> {
         return None;
     }
     if in_window.iter().all(|row| row.change.is_some()) {
-        let total: f64 = in_window.iter().filter_map(|row| row.change).sum();
+        let total: f64 = in_window
+            .iter()
+            .filter_map(|row| row.change)
+            .map(|change| change.max(0.0))
+            .sum();
         return total.is_finite().then_some(total);
     }
     let mut previous_sum = baseline_sum;
     let mut total = 0.0;
     for row in in_window {
         if let Some(change) = row.change {
+            let change = change.max(0.0);
             total += change;
             if let Some(sum) = row.sum {
                 previous_sum = sum;
@@ -370,6 +375,7 @@ fn hourly_total(rows: &[&StatRow], mut previous_sum: f64) -> Option<f64> {
     let mut total = 0.0;
     for row in rows {
         if let Some(change) = row.change {
+            let change = change.max(0.0);
             total += change;
             if let Some(sum) = row.sum {
                 previous_sum = sum;
@@ -399,8 +405,13 @@ fn hourly_replacement_ok(row: &StatRow, hourly: &[StatRow], daily: &[StatRow]) -
         return false;
     }
     if let Some(change) = row.change {
+        let change = change.max(0.0);
         if rows.iter().all(|h| h.change.is_some()) {
-            let sum: f64 = rows.iter().filter_map(|h| h.change).sum();
+            let sum: f64 = rows
+                .iter()
+                .filter_map(|h| h.change)
+                .map(|value| value.max(0.0))
+                .sum();
             if (sum - change).abs() > 1e-6 * (1.0 + change.abs()) {
                 return false;
             }
@@ -1069,6 +1080,17 @@ mod tests {
         let expected = Some(5.0 * cycle_seconds as f64 / (12 * 3600) as f64);
         assert_eq!(numbers.prediction, expected);
     }
+    #[test]
+    fn negative_statistics_adjustment_is_not_consumption() {
+        let rows = vec![
+            srow(0, 10, Some(0.0), Some(100.0)),
+            srow(10, 20, Some(10.0), Some(110.0)),
+            srow(20, 30, Some(-80.0), Some(30.0)),
+            srow(30, 40, Some(5.0), Some(35.0)),
+        ];
+        assert_eq!(window_total(&rows, 10, 40), Some(15.0));
+    }
+
     #[test]
     fn mixed_change_and_sum_rows_do_not_double_count_or_break_on_reset() {
         let rows = vec![
