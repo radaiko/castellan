@@ -12,8 +12,8 @@ use crate::dashboards::DashboardScope;
 use crate::error::AppError;
 use crate::state::AppState;
 
-/// One hour of statistics lookback before a window supplies its baseline.
-const BASELINE_SECONDS: i64 = 3600;
+/// Two days of statistics lookback so a daily baseline row ends at the window start.
+const BASELINE_SECONDS: i64 = 2 * 86400;
 const PERIOD_SECONDS: i64 = 3600;
 
 #[derive(Debug, Clone, Copy)]
@@ -154,12 +154,14 @@ fn window_total(rows: &[StatRow], start: i64, end: i64) -> Option<f64> {
     }
     let baseline = rows
         .iter()
-        .filter(|row| row.end <= start)
+        .filter(|row| row.end <= start && row.sum.is_some())
         .max_by_key(|row| row.end)?;
     let baseline_sum = baseline.sum?;
     let in_window: Vec<&StatRow> = rows
         .iter()
-        .filter(|row| row.start >= start && row.end <= end)
+        .filter(|row| {
+            row.start >= start && row.end <= end && (row.change.is_some() || row.sum.is_some())
+        })
         .collect();
     if in_window.is_empty() {
         return Some(0.0);
@@ -171,14 +173,20 @@ fn window_total(rows: &[StatRow], start: i64, end: i64) -> Option<f64> {
     let mut previous_sum = baseline_sum;
     let mut total = 0.0;
     for row in in_window {
-        let sum = row.sum?;
-        let difference = sum - previous_sum;
-        if difference >= 0.0 {
-            total += difference;
-        } else {
-            total += sum.max(0.0);
+        if let Some(change) = row.change {
+            total += change;
+            if let Some(sum) = row.sum {
+                previous_sum = sum;
+            }
+        } else if let Some(sum) = row.sum {
+            let difference = sum - previous_sum;
+            if difference >= 0.0 {
+                total += difference;
+            } else {
+                total += sum.max(0.0);
+            }
+            previous_sum = sum;
         }
-        previous_sum = sum;
     }
     total.is_finite().then_some(total)
 }
@@ -283,7 +291,7 @@ pub async fn dashboard_cycle<A: crate::live::ActionPrincipal + ?Sized>(
         &entity_id,
         window.previous_start - BASELINE_SECONDS,
         now,
-        "hour",
+        "day",
         &["change", "sum"],
     )
     .await

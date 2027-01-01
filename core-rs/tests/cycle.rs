@@ -323,12 +323,12 @@ async fn cycle_totals_use_statistics_changes_and_leak_only_numbers() {
     let command = &mock.commands[0];
     assert_eq!(command["type"], "recorder/statistics_during_period");
     assert_eq!(command["statistic_ids"], json!(["sensor.gas"]));
-    assert_eq!(command["period"], "hour");
+    assert_eq!(command["period"], "day");
     assert_eq!(command["types"], json!(["change", "sum"]));
     let sent_start =
         OffsetDateTime::parse(command["start_time"].as_str().unwrap(), &Rfc3339).unwrap();
     let sent_end = OffsetDateTime::parse(command["end_time"].as_str().unwrap(), &Rfc3339).unwrap();
-    assert_eq!(sent_start.unix_timestamp(), previous_start - 3600);
+    assert_eq!(sent_start.unix_timestamp(), previous_start - 2 * 86400);
     assert!((sent_end.unix_timestamp() - now).abs() <= 5);
 }
 
