@@ -386,7 +386,7 @@ fn hourly_reset_consumption(rows: &[&StatRow], mut previous_sum: f64) -> Option<
             if difference >= 0.0 {
                 total += difference;
             } else {
-                total = sum.max(0.0);
+                total += sum.max(0.0);
             }
             previous_sum = sum;
         }
@@ -448,13 +448,6 @@ fn hourly_replacement_ok(row: &StatRow, hourly: &[StatRow], daily: &[StatRow]) -
         }
         drop
     });
-    let daily_reset_hint = baseline.is_some_and(|baseline| match row.sum {
-        Some(sum) => sum < baseline && row.change.is_none_or(|change| change >= 0.0),
-        None => row.change.is_some_and(|change| change > 0.0),
-    });
-    if inferred_drop && !daily_reset_hint {
-        return false;
-    }
     let expected_signed = if let Some(change) = row.change {
         Some(change)
     } else {
@@ -1351,6 +1344,32 @@ mod tests {
             srow(3600, 7200, Some(-1.0), None),
         ];
         assert!(!hourly_replacement_ok(&daily, &hourly, &[prior, daily]));
+    }
+
+    #[test]
+    fn reset_validation_accumulates_consumption_and_accepts_late_resets() {
+        let prior = srow(-3600, 0, Some(0.0), Some(100.0));
+        // Change +10 followed by sum 5 accumulates to 15.
+        let daily = srow(0, 7200, Some(15.0), None);
+        let hourly = vec![
+            srow(0, 3600, Some(10.0), None),
+            srow(3600, 7200, None, Some(5.0)),
+        ];
+        assert!(hourly_replacement_ok(&daily, &hourly, &[prior, daily]));
+        let daily5 = srow(0, 7200, Some(5.0), None);
+        assert!(!hourly_replacement_ok(&daily5, &hourly, &[prior, daily5]));
+        // Reset from baseline 5 to 2 then recovery to 8 matches daily +8.
+        let prior5 = srow(-3600, 0, Some(0.0), Some(5.0));
+        let daily = srow(0, 7200, Some(8.0), Some(8.0));
+        let hourly = vec![
+            srow(0, 3600, None, Some(2.0)),
+            srow(3600, 7200, None, Some(8.0)),
+        ];
+        assert!(hourly_replacement_ok(&daily, &hourly, &[prior5, daily]));
+        // Reset to zero with daily change 0 and no sum is valid.
+        let daily = srow(0, 3600, Some(0.0), None);
+        let hourly = vec![srow(0, 3600, None, Some(0.0))];
+        assert!(hourly_replacement_ok(&daily, &hourly, &[prior5, daily]));
     }
 
     #[test]
