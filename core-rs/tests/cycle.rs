@@ -498,6 +498,37 @@ async fn first_cycle_day_with_only_hourly_coverage_is_available() {
 }
 
 #[tokio::test]
+async fn first_day_with_empty_daily_and_complete_hourly_is_available() {
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let today = OffsetDateTime::from_unix_timestamp(now).unwrap().date();
+    let date = format!("{:02}-{:02}", u8::from(today.month()), today.day());
+    if now % 86400 < 2 * 3600 {
+        return;
+    }
+    let window = cycle_window(&date, now).unwrap();
+    let hourly = json!({ "sensor.gas": [
+        json!({"start": (window.current_start - 3600) * 1000,
+               "end": window.current_start * 1000, "change": 0.0, "sum": 100.0}),
+        json!({"start": window.current_start * 1000,
+               "end": (window.current_start + 3600) * 1000, "change": 5.0, "sum": 105.0}),
+        json!({"start": (window.current_start + 3600) * 1000,
+               "end": (window.current_start + 7200) * 1000, "change": 3.0, "sum": 108.0})
+    ]});
+    let f = fixture_with(MockCycle {
+        daily: Some(json!({ "sensor.gas": [] })),
+        hourly: Some(hourly),
+        ..Default::default()
+    })
+    .await;
+    f.allow_viewer().await;
+    let out = f.cycle(HTML, "sensor.gas", &date).await.unwrap();
+    assert_eq!(out["current"], 8.0);
+    assert!(out["previous"].is_null(), "{out}");
+    assert!(out["previous_to_date"].is_null(), "{out}");
+    assert!(out["prediction"].is_null(), "{out}");
+}
+
+#[tokio::test]
 async fn shifted_local_midnight_uses_hourly_boundaries_and_daily_interior() {
     let start = test_cycle_start();
     let (now, cutoff, daily, hourly) = shifted_daily_and_hourly(&start);

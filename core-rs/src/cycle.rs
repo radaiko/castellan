@@ -451,6 +451,28 @@ fn hourly_replacement_ok(row: &StatRow, hourly: &[StatRow], daily: &[StatRow]) -
     true
 }
 
+fn intervals_cover(regions: &[(i64, i64)], start: i64, end: i64) -> bool {
+    if end <= start {
+        return true;
+    }
+    let mut sorted = regions.to_vec();
+    sorted.sort_unstable();
+    let mut cursor = start;
+    for (s, e) in sorted {
+        if e <= cursor {
+            continue;
+        }
+        if s > cursor {
+            return false;
+        }
+        cursor = cursor.max(e);
+        if cursor >= end {
+            return true;
+        }
+    }
+    false
+}
+
 /// Fetch daily statistics for the full cycle, plus hourly statistics for the
 /// recent hours and each local day that contains a UTC boundary. Daily rows
 /// are replaced only when hourly rows within that row account for its change.
@@ -468,7 +490,7 @@ async fn cycle_statistics(
         window.previous_start - BASELINE_SECONDS,
         now,
         "day",
-        true,
+        false,
     )
     .await?;
     let usable_cutoff = |rows: &[StatRow]| {
@@ -570,6 +592,20 @@ async fn cycle_statistics(
     }
     hourly_rows.sort_by_key(|row| (row.start, row.end));
     hourly_rows.dedup_by(|a, b| a.start == b.start && a.end == b.end);
+    if daily.is_empty() {
+        if !intervals_cover(&fetched, window.current_start, cutoff) {
+            failed_boundaries.push(window.current_start);
+        }
+        if !intervals_cover(&fetched, window.previous_start, window.current_start) {
+            failed_boundaries.push(window.previous_start);
+        }
+        if seasonal_elapsed && elapsed > 0 {
+            let previous_to_date_end = (window.previous_start + elapsed).min(window.current_start);
+            if !intervals_cover(&fetched, window.previous_start, previous_to_date_end) {
+                failed_boundaries.push(window.previous_start);
+            }
+        }
+    }
     let mut replaced_daily = Vec::new();
     let mut kept_daily: Vec<(i64, i64)> = Vec::new();
     for row in &daily {
