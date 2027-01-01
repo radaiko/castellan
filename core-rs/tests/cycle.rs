@@ -319,17 +319,28 @@ async fn cycle_totals_use_statistics_changes_and_leak_only_numbers() {
     assert!(!text.contains("attributes"));
 
     let mock = f.mock.lock().unwrap();
-    assert_eq!(mock.commands.len(), 1);
-    let command = &mock.commands[0];
-    assert_eq!(command["type"], "recorder/statistics_during_period");
-    assert_eq!(command["statistic_ids"], json!(["sensor.gas"]));
-    assert_eq!(command["period"], "day");
-    assert_eq!(command["types"], json!(["change", "sum"]));
-    let sent_start =
-        OffsetDateTime::parse(command["start_time"].as_str().unwrap(), &Rfc3339).unwrap();
-    let sent_end = OffsetDateTime::parse(command["end_time"].as_str().unwrap(), &Rfc3339).unwrap();
+    assert!(
+        mock.commands.len() >= 2,
+        "expected daily plus hourly requests"
+    );
+    assert!(mock.commands.iter().all(|command| {
+        command["type"] == "recorder/statistics_during_period"
+            && command["statistic_ids"] == json!(["sensor.gas"])
+            && command["types"] == json!(["change", "sum"])
+    }));
+    let day = mock
+        .commands
+        .iter()
+        .find(|command| command["period"] == "day")
+        .expect("daily request");
+    let sent_start = OffsetDateTime::parse(day["start_time"].as_str().unwrap(), &Rfc3339).unwrap();
+    let sent_end = OffsetDateTime::parse(day["end_time"].as_str().unwrap(), &Rfc3339).unwrap();
     assert_eq!(sent_start.unix_timestamp(), previous_start - 2 * 86400);
     assert!((sent_end.unix_timestamp() - now).abs() <= 5);
+    assert!(mock
+        .commands
+        .iter()
+        .any(|command| command["period"] == "hour"));
 }
 
 #[tokio::test]
@@ -375,7 +386,7 @@ async fn cycle_rejects_when_data_is_unavailable() {
     f.allow_viewer().await;
     let err = f.cycle(HTML, "sensor.gas", &start).await;
     assert!(matches!(err, Err(AppError::Internal(_))), "{err:?}");
-    assert_eq!(f.mock.lock().unwrap().commands.len(), 1);
+    assert!(!f.mock.lock().unwrap().commands.is_empty());
 }
 
 #[tokio::test]
@@ -430,7 +441,7 @@ async fn cycle_rejects_after_session_revocation_or_role_demotion() {
             ),
             _ => assert!(matches!(result, Err(AppError::Forbidden(_))), "{result:?}"),
         }
-        assert_eq!(f.mock.lock().unwrap().commands.len(), 1);
+        assert!(!f.mock.lock().unwrap().commands.is_empty());
     }
 }
 
