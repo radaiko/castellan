@@ -395,19 +395,20 @@ fn shifted_daily_and_hourly(cycle_start: &str) -> (i64, i64, Value, Value) {
 #[tokio::test]
 async fn sparse_recent_hourly_falls_back_without_double_counting() {
     let start = test_cycle_start();
-    let (now, cutoff, daily, hourly) = shifted_daily_and_hourly(&start);
+    let (now, _cutoff, daily, hourly) = shifted_daily_and_hourly(&start);
+    let recent_bound = now - 2 * 86400;
     let filtered: Vec<Value> = hourly["sensor.gas"]
         .as_array()
         .unwrap()
         .iter()
-        .filter(|row| row["start"].as_i64().unwrap() / 1000 < now - 2 * 86400)
+        .filter(|row| row["end"].as_i64().unwrap() / 1000 <= recent_bound)
         .cloned()
         .collect();
     let daily_filtered: Vec<Value> = daily["sensor.gas"]
         .as_array()
         .unwrap()
         .iter()
-        .filter(|row| row["end"].as_i64().unwrap() / 1000 <= now - 2 * 86400)
+        .filter(|row| row["end"].as_i64().unwrap() / 1000 <= recent_bound)
         .cloned()
         .collect();
     let f = fixture_with(MockCycle {
@@ -418,9 +419,39 @@ async fn sparse_recent_hourly_falls_back_without_double_counting() {
     .await;
     f.allow_viewer().await;
     let out = f.cycle(HTML, "sensor.gas", &start).await.unwrap();
-    let current = out["current"].as_f64().unwrap();
-    assert!(current > 0.0, "{out}");
-    assert!(current <= (cutoff - cycle_window(&start, now).unwrap().current_start) as f64 / 3600.0);
+    let window = cycle_window(&start, now).unwrap();
+    let fallback_day = daily_filtered
+        .iter()
+        .max_by_key(|row| row["end"].as_i64().unwrap())
+        .unwrap();
+    let fallback_start = fallback_day["start"].as_i64().unwrap() / 1000;
+    let fallback_end = fallback_day["end"].as_i64().unwrap() / 1000;
+    let expected_current = (fallback_end - window.current_start) as f64 / 3600.0;
+    let expected_previous = (window.current_start - window.previous_start) as f64 / 3600.0;
+    assert_eq!(out["current"], expected_current);
+    assert_eq!(out["previous"], expected_previous);
+    assert_eq!(out["previous_to_date"], expected_current);
+    assert_eq!(out["prediction"], expected_previous);
+    let fetches = f
+        .mock
+        .lock()
+        .unwrap()
+        .commands
+        .iter()
+        .filter(|command| {
+            if command["period"] != "hour" {
+                return false;
+            }
+            let start = OffsetDateTime::parse(command["start_time"].as_str().unwrap(), &Rfc3339)
+                .unwrap()
+                .unix_timestamp();
+            let end = OffsetDateTime::parse(command["end_time"].as_str().unwrap(), &Rfc3339)
+                .unwrap()
+                .unix_timestamp();
+            start == fallback_start && end == fallback_end
+        })
+        .count();
+    assert_eq!(fetches, 1);
 }
 
 #[tokio::test]

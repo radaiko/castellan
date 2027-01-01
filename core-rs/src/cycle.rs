@@ -149,29 +149,32 @@ fn parse_rows(result: &Value, entity_id: &str) -> Option<Vec<StatRow>> {
 /// contiguous; missing intervals add no change. `change` handles
 /// total_increasing resets when every in-window row has it; otherwise `sum`
 /// differences from the baseline are used.
-fn window_total(rows: &[StatRow], start: i64, end: i64) -> Option<f64> {
-    if end <= start {
-        return None;
-    }
-    let baseline = rows
+fn numeric_baseline(rows: &[StatRow], start: i64) -> Option<f64> {
+    let anchor = rows
         .iter()
         .filter(|row| row.end <= start && row.sum.is_some())
         .max_by_key(|row| row.end)?;
-    let mut baseline_sum = baseline.sum?;
-    // Advance the baseline through change-only rows between the last numeric
-    // sum and the window start so a later cumulative sum is not double-counted.
+    let mut baseline = anchor.sum?;
     let mut between: Vec<&StatRow> = rows
         .iter()
-        .filter(|row| row.start >= baseline.end && row.end <= start)
+        .filter(|row| row.start >= anchor.end && row.end <= start)
         .collect();
     between.sort_by_key(|row| (row.start, row.end));
     for row in between {
         if let Some(sum) = row.sum {
-            baseline_sum = sum;
+            baseline = sum;
         } else if let Some(change) = row.change {
-            baseline_sum += change;
+            baseline += change;
         }
     }
+    Some(baseline)
+}
+
+fn window_total(rows: &[StatRow], start: i64, end: i64) -> Option<f64> {
+    if end <= start {
+        return None;
+    }
+    let baseline_sum = numeric_baseline(rows, start)?;
     let in_window: Vec<&StatRow> = rows
         .iter()
         .filter(|row| row.start >= start && row.end <= end)
@@ -305,17 +308,34 @@ fn combine_cycle_rows(
     replaced_rows: &[(i64, i64)],
     hourly: Vec<StatRow>,
 ) -> Vec<StatRow> {
-    let mut rows: Vec<StatRow> = daily
-        .into_iter()
-        .filter(|row| {
-            !replaced_rows
-                .iter()
-                .any(|(s, e)| row.start == *s && row.end == *e)
-        })
-        .collect();
+    let mut rows = Vec::new();
+    let mut ending_sums = Vec::new();
+    for row in daily {
+        if replaced_rows
+            .iter()
+            .any(|(s, e)| row.start == *s && row.end == *e)
+        {
+            ending_sums.push((row.start, row.end, row.sum));
+        } else {
+            rows.push(row);
+        }
+    }
     rows.extend(hourly);
     rows.sort_by_key(|row| (row.start, row.end));
     rows.dedup_by(|a, b| a.start == b.start && a.end == b.end);
+    for (start, end, sum) in ending_sums {
+        if let Some(sum) = sum {
+            if let Some(last) = rows
+                .iter_mut()
+                .filter(|row| row.start >= start && row.end <= end)
+                .max_by_key(|row| row.end)
+            {
+                if last.sum.is_none() {
+                    last.sum = Some(sum);
+                }
+            }
+        }
+    }
     rows
 }
 
@@ -380,25 +400,29 @@ fn hourly_replacement_ok(row: &StatRow, hourly: &[StatRow], daily: &[StatRow]) -
     if rows.is_empty() || rows.iter().any(|h| !usable(h)) {
         return false;
     }
-    let baseline = daily
-        .iter()
-        .filter(|d| d.end <= row.start && d.sum.is_some())
-        .max_by_key(|d| d.end)
-        .and_then(|d| d.sum)
-        .or(match (row.sum, row.change) {
-            (Some(sum), Some(change)) => Some(sum - change),
-            _ => None,
-        });
+    let baseline = numeric_baseline(daily, row.start).or_else(|| match (row.sum, row.change) {
+        (Some(sum), Some(change)) => Some((sum - change).max(0.0)),
+        _ => None,
+    });
     let Some(baseline) = baseline else {
-        return false;
-    };
-    let Some(change) = row.change else {
         return false;
     };
     let Some(actual) = hourly_total(&rows, baseline) else {
         return false;
     };
-    (actual - change).abs() <= 1e-6 * (1.0 + change.abs())
+    let expected = if let Some(change) = row.change {
+        change
+    } else if let Some(sum) = row.sum {
+        let difference = sum - baseline;
+        if difference >= 0.0 {
+            difference
+        } else {
+            sum.max(0.0)
+        }
+    } else {
+        return false;
+    };
+    (actual - expected).abs() <= 1e-6 * (1.0 + expected.abs())
 }
 
 /// Fetch daily statistics for the full cycle, plus hourly statistics for the
@@ -489,9 +513,11 @@ async fn cycle_statistics(
                 requests.push((row.start, row.end.min(now)));
             }
         } else {
-            let has_before = hourly_rows.iter().any(|h| usable(h) && h.end <= t);
-            let has_after = hourly_rows.iter().any(|h| usable(h) && h.start >= t);
-            if !(has_before && has_after) {
+            let has_baseline = numeric_baseline(&daily, t).is_some()
+                || hourly_rows.iter().any(|h| usable(h) && h.end <= t);
+            let has_future = hourly_rows.iter().any(|h| usable(h) && h.start >= t)
+                || daily.iter().any(|row| usable(row) && row.start >= t);
+            if !(has_baseline && has_future) {
                 failed_boundaries.push(t);
             }
         }
