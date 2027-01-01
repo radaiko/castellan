@@ -157,7 +157,21 @@ fn window_total(rows: &[StatRow], start: i64, end: i64) -> Option<f64> {
         .iter()
         .filter(|row| row.end <= start && row.sum.is_some())
         .max_by_key(|row| row.end)?;
-    let baseline_sum = baseline.sum?;
+    let mut baseline_sum = baseline.sum?;
+    // Advance the baseline through change-only rows between the last numeric
+    // sum and the window start so a later cumulative sum is not double-counted.
+    let mut between: Vec<&StatRow> = rows
+        .iter()
+        .filter(|row| row.start >= baseline.end && row.end <= start)
+        .collect();
+    between.sort_by_key(|row| (row.start, row.end));
+    for row in between {
+        if let Some(sum) = row.sum {
+            baseline_sum = sum;
+        } else if let Some(change) = row.change {
+            baseline_sum += change;
+        }
+    }
     let in_window: Vec<&StatRow> = rows
         .iter()
         .filter(|row| row.start >= start && row.end <= end)
@@ -366,32 +380,45 @@ async fn cycle_statistics(
         "day",
     )
     .await?;
+    let usable_cutoff = |rows: &[StatRow]| {
+        rows.iter()
+            .filter(|row| {
+                row.start >= window.current_start
+                    && row.end <= now
+                    && (row.change.is_some() || row.sum.is_some())
+            })
+            .map(|row| row.end)
+            .max()
+    };
     let recent = expand_over_daily(&daily, now - 2 * DAY_SECONDS, now);
-    let recent_rows =
+    let mut recent_rows =
         fetch_stat_rows(url, token, entity_id, recent.0, recent.1.min(now), "hour").await?;
-    let cutoff = recent_rows
-        .iter()
-        .filter(|row| {
-            row.start >= window.current_start
-                && row.end <= now
-                && (row.change.is_some() || row.sum.is_some())
-        })
-        .map(|row| row.end)
-        .max()
-        .or_else(|| {
-            daily
-                .iter()
-                .filter(|row| {
-                    row.start >= window.current_start
-                        && row.end <= now
-                        && (row.change.is_some() || row.sum.is_some())
-                })
-                .map(|row| row.end)
-                .max()
-        });
     let mut regions = vec![recent];
-    regions.push(boundary_region(&daily, window.previous_start));
-    regions.push(boundary_region(&daily, window.current_start));
+    let mut cutoff = usable_cutoff(&recent_rows);
+    if cutoff.is_none() {
+        // Sparse counters may have no hourly row in the last two days; fetch
+        // hourly rows for the latest populated day before choosing a cutoff.
+        if let Some(day) = daily
+            .iter()
+            .filter(|row| row.end <= now && (row.change.is_some() || row.sum.is_some()))
+            .max_by_key(|row| row.end)
+        {
+            let (s, e) = expand_over_daily(&daily, day.start, day.end);
+            let region = (s, e.min(now));
+            if region.1 > region.0
+                && !regions
+                    .iter()
+                    .any(|(rs, re)| region.0 >= *rs && region.1 <= *re)
+            {
+                let extra =
+                    fetch_stat_rows(url, token, entity_id, region.0, region.1, "hour").await?;
+                recent_rows.extend(extra);
+                cutoff = usable_cutoff(&recent_rows);
+                regions.push(region);
+            }
+        }
+    }
+    let mut boundaries = vec![window.previous_start, window.current_start];
     if let Some(cutoff) = cutoff {
         let elapsed = cutoff - window.current_start;
         let current_cycle_seconds = window.current_end - window.current_start;
@@ -400,22 +427,34 @@ async fn cycle_statistics(
             || (elapsed == previous_cycle_seconds
                 && previous_cycle_seconds == current_cycle_seconds);
         if seasonal_elapsed && elapsed > 0 {
-            let previous_to_date_end = (window.previous_start + elapsed).min(window.current_start);
-            regions.push(boundary_region(&daily, previous_to_date_end));
+            boundaries.push((window.previous_start + elapsed).min(window.current_start));
         }
+    }
+    regions.push(boundary_region(&daily, window.previous_start));
+    regions.push(boundary_region(&daily, window.current_start));
+    for &t in boundaries.iter().skip(2) {
+        regions.push(boundary_region(&daily, t));
     }
     let regions = merge_regions(regions);
     let mut hourly_rows = recent_rows;
+    let mut replace_regions = Vec::new();
     for &(start, end) in &regions {
-        if (start, end) == recent {
-            continue;
-        }
         let end = end.min(now);
-        if end > start {
+        if end > start && !(start >= recent.0 && end <= recent.1) {
             hourly_rows.extend(fetch_stat_rows(url, token, entity_id, start, end, "hour").await?);
         }
+        let has_rows = hourly_rows.iter().any(|row| {
+            row.start >= start && row.end <= end && (row.change.is_some() || row.sum.is_some())
+        });
+        let overlapping_daily = daily.iter().any(|row| row.start < end && row.end > start);
+        if has_rows {
+            replace_regions.push((start, end));
+        } else if overlapping_daily && boundaries.iter().any(|&t| t >= start && t < end) {
+            return Err(AppError::Internal("period total is not available".into()));
+        }
+        // Otherwise keep the daily rows if an interior replacement is missing.
     }
-    Ok(combine_cycle_rows(daily, &regions, hourly_rows))
+    Ok(combine_cycle_rows(daily, &replace_regions, hourly_rows))
 }
 
 /// Billing-period totals for one entity bound in this dashboard, for a viewer
@@ -880,6 +919,16 @@ mod tests {
             srow(20, 30, Some(5.0), Some(5.0)),
         ];
         assert_eq!(window_total(&rows, 20, 30), Some(5.0));
+    }
+
+    #[test]
+    fn pre_window_change_only_row_advances_baseline() {
+        let rows = vec![
+            srow(0, 10, Some(0.0), Some(100.0)),
+            srow(10, 20, Some(10.0), None),
+            srow(20, 30, None, Some(125.0)),
+        ];
+        assert_eq!(window_total(&rows, 20, 30), Some(15.0));
     }
 
     #[test]

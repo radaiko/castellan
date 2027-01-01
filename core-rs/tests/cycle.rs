@@ -29,9 +29,32 @@ const HTML: &str = "<div data-castellan-widget=\"cycle\" data-castellan-entity=\
 #[derive(Default)]
 struct MockCycle {
     stats: Option<Value>,
+    daily: Option<Value>,
+    hourly: Option<Value>,
     mutation: Option<String>,
     pool: Option<SqlitePool>,
     commands: Vec<Value>,
+}
+
+fn filter_stats(value: &Value, start: i64, end: i64) -> Value {
+    let mut out = serde_json::Map::new();
+    if let Some(obj) = value.as_object() {
+        for (entity, rows) in obj {
+            let kept: Vec<Value> = rows
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|row| {
+                    let row_start = row.get("start").and_then(Value::as_i64).unwrap_or(0) / 1000;
+                    let row_end = row.get("end").and_then(Value::as_i64).unwrap_or(0) / 1000;
+                    row_end > start && row_start < end
+                })
+                .cloned()
+                .collect();
+            out.insert(entity.clone(), Value::Array(kept));
+        }
+    }
+    Value::Object(out)
 }
 
 fn text_response(value: Value) -> Message {
@@ -78,10 +101,31 @@ async fn handle_ws(mut socket: WebSocket, mock: Arc<Mutex<MockCycle>>) {
             }
             Some("recorder/statistics_during_period") if authed => {
                 let id = value.get("id").and_then(Value::as_u64).unwrap_or(0);
+                let start = value
+                    .get("start_time")
+                    .and_then(Value::as_str)
+                    .and_then(|raw| OffsetDateTime::parse(raw, &Rfc3339).ok())
+                    .map(|at| at.unix_timestamp())
+                    .unwrap_or(0);
+                let end = value
+                    .get("end_time")
+                    .and_then(Value::as_str)
+                    .and_then(|raw| OffsetDateTime::parse(raw, &Rfc3339).ok())
+                    .map(|at| at.unix_timestamp())
+                    .unwrap_or(i64::MAX);
                 let (stats, mutation, pool) = {
                     let mut mock = mock.lock().unwrap();
                     mock.commands.push(value.clone());
-                    (mock.stats.clone(), mock.mutation.take(), mock.pool.clone())
+                    let chosen = match value.get("period").and_then(Value::as_str) {
+                        Some("day") => mock.daily.clone().or_else(|| mock.stats.clone()),
+                        Some("hour") => mock.hourly.clone().or_else(|| mock.stats.clone()),
+                        _ => mock.stats.clone(),
+                    };
+                    (
+                        chosen.map(|stats| filter_stats(&stats, start, end)),
+                        mock.mutation.take(),
+                        mock.pool.clone(),
+                    )
                 };
                 if let (Some(sql), Some(pool)) = (mutation, pool) {
                     sqlx::query(sqlx::AssertSqlSafe(sql))
