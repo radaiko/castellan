@@ -453,12 +453,13 @@ fn states_for_entities(
         .collect()
 }
 
-fn entry_json(access: &EntityAccess, live: Option<&Value>) -> Value {
+fn entry_json(site_id: &str, access: &EntityAccess, live: Option<&Value>) -> Value {
     // An unselected admin (or anyone not permitted for a camera) may see the
     // camera name for management in the live config but no state, attributes,
     // timestamps or live fetch result.
     if access.domain == "camera" && !access.camera_permitted {
         return json!({
+            "site_id": site_id,
             "state": Value::Null,
             "attributes": Value::Object(Map::new()),
             "friendly_name": access.friendly_name,
@@ -492,6 +493,7 @@ fn entry_json(access: &EntityAccess, live: Option<&Value>) -> Value {
         ),
     };
     json!({
+        "site_id": site_id,
         "state": state,
         "attributes": attributes,
         "friendly_name": access.friendly_name,
@@ -579,7 +581,7 @@ pub(crate) async fn live_config_sanitized<A: ActionPrincipal + ?Sized>(
             } else {
                 None
             };
-            entities.insert(id.clone(), entry_json(&fresh, value));
+            entities.insert(id.clone(), entry_json(site_id, &fresh, value));
         }
     }
     Ok(json!({ "entities": entities }))
@@ -698,7 +700,7 @@ pub(crate) async fn live_config_global_sanitized<A: ActionPrincipal + ?Sized>(
                 } else {
                     None
                 };
-                entities.insert(binding.clone(), entry_json(&fresh_access, value));
+                entities.insert(binding.clone(), entry_json(site_id, &fresh_access, value));
             }
         }
     }

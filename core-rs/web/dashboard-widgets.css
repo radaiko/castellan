@@ -18,6 +18,13 @@
 :where(.castellan-history svg) { display: block; width: 100%; height: 80px; }
 :where(.castellan-range) { font-size: 0.85em; }
 :where([data-castellan-widget="history"]) { grid-column: 1 / -1; }
+:where([data-castellan-widget="cycle"]) { grid-column: 1 / -1; }
+:where(.castellan-cycle) { display: grid; gap: 2px; margin-top: 8px; }
+:where(.castellan-cycle-row) { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 8px; padding: 4px 0; border-bottom: 1px solid color-mix(in srgb, currentColor 12%, transparent); }
+:where(.castellan-cycle-label) { font-size: 0.85em; }
+:where(.castellan-cycle-value) { font-weight: 600; }
+:where(.castellan-cycle-delta.castellan-cycle-up) { color: #b45309; color: light-dark(#b45309, #f5a524); }
+:where(.castellan-cycle-delta.castellan-cycle-down) { color: #047857; color: light-dark(#047857, #34d399); }
 :where(.castellan-more) { min-height: 36px; margin-top: 6px; padding: 0 10px; font: inherit; font-size: 0.85em; color: inherit; background: transparent; border: 1px solid color-mix(in srgb, currentColor 30%, transparent); border-radius: 6px; cursor: pointer; }
 :where(.castellan-tabs) { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 12px; }
 :where(.castellan-tab, button.castellan-title, [data-castellan-toggle-section]) { min-height: 44px; padding: 0 14px; font: inherit; color: inherit; background: transparent; border: 1px solid color-mix(in srgb, currentColor 30%, transparent); border-radius: 8px; cursor: pointer; }

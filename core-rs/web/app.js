@@ -53,6 +53,8 @@
     dashboardLiveFailures: 0,
     dashboardHistoryQueue: [],
     dashboardHistoryBusy: false,
+    dashboardCycleQueue: [],
+    dashboardCycleBusy: false,
     dashboardLiveGeneration: 0,
     dashboardLiveSnapshot: "",
     dashboardChannel: "",
@@ -2243,8 +2245,35 @@
     }
   }
 
+  // Cycle requests run one at a time so a large dashboard stays within the
+  // server's history concurrency limit.
+  async function pumpDashboardCycle() {
+    if (state.dashboardCycleBusy) {
+      return;
+    }
+    state.dashboardCycleBusy = true;
+    try {
+      while (state.dashboardCycleQueue.length) {
+        const job = state.dashboardCycleQueue.shift();
+        if (job.channel !== state.dashboardChannel) {
+          continue;
+        }
+        const reply = { type: "castellan:cycle-result", request_id: job.requestId, ok: false };
+        try {
+          reply.data = await api("/api/v1/dashboards/" + encodeURIComponent(job.dashboardId) + "/cycle?entity=" + encodeURIComponent(job.entityId) + "&cycle_start=" + encodeURIComponent(job.cycleStart) + "&site_id=" + encodeURIComponent(job.siteId));
+          reply.ok = true;
+        } catch {
+          // The widget shows that the period total is not available.
+        }
+        postDashboardActionResult(job.dashboardId, job.channel, reply);
+      }
+    } finally {
+      state.dashboardCycleBusy = false;
+    }
+  }
+
   function onDashboardPortMessage(data) {
-    if (!data || typeof data !== "object" || (data.type !== "castellan:action" && data.type !== "castellan:history")) {
+    if (!data || typeof data !== "object" || (data.type !== "castellan:action" && data.type !== "castellan:history" && data.type !== "castellan:cycle")) {
       return;
     }
     const dashboardId = state.selectedDashboardId;
@@ -2264,6 +2293,14 @@
       if (parseDashboardBinding(entityId) && (data.range === "24h" || data.range === "7d")) {
         state.dashboardHistoryQueue.push({ dashboardId: dashboardId, channel: state.dashboardChannel, requestId: requestId, entityId: entityId, range: data.range });
         pumpDashboardHistory();
+      }
+      return;
+    }
+    if (data.type === "castellan:cycle") {
+      if (parseDashboardBinding(entityId) && typeof data.cycle_start === "string" && /^(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])$/.test(data.cycle_start) &&
+          typeof data.site_id === "string" && /^[A-Za-z0-9_-]{1,80}$/.test(data.site_id)) {
+        state.dashboardCycleQueue.push({ dashboardId: dashboardId, channel: state.dashboardChannel, requestId: requestId, entityId: entityId, cycleStart: data.cycle_start, siteId: data.site_id });
+        pumpDashboardCycle();
       }
       return;
     }
@@ -4853,7 +4890,7 @@
       if (menu && typeof menu.focus === "function") {
         try {
           menu.focus({ preventScroll: true });
-        } catch (err) {
+        } catch {
           menu.focus();
         }
       }

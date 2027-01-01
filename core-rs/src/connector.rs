@@ -665,6 +665,7 @@ pub async fn fetch_statistics(
     start: i64,
     end: i64,
     period: &str,
+    types: &[&str],
 ) -> Result<Value, String> {
     let base = normalize_base_url(base_url)?;
     let start_time = rfc3339(start)?;
@@ -681,7 +682,7 @@ pub async fn fetch_statistics(
                 "end_time": end_time,
                 "statistic_ids": [entity_id],
                 "period": period,
-                "types": ["mean", "min", "max", "state"]
+                "types": types
             }),
         )
         .await?;

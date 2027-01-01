@@ -390,6 +390,7 @@ async fn saturated_admission_rejects_before_database_or_ha_fetch() {
     assert!(entities.contains_key("sensor.visible"));
     assert!(!entities.contains_key("sensor.hidden"));
     assert_eq!(entities["sensor.visible"]["live"], true);
+    assert_eq!(entities["sensor.visible"]["site_id"], SITE_ID);
     assert_eq!(f.mock.mock.total_fetches(), 1);
     assert_eq!(f.mock.mock.max_in_flight(), 1);
 
@@ -482,6 +483,10 @@ async fn mixed_binding_and_list_share_one_states_fetch_per_site() {
         config["entities"][format!("{SITE_ID}:sensor.visible")]["live"],
         true
     );
+    assert_eq!(
+        config["entities"][format!("{SITE_ID}:sensor.visible")]["site_id"],
+        SITE_ID
+    );
     assert_eq!(config["lists"][&list_key]["offline"], false);
     assert!(config["lists"][&list_key]["total"].as_u64().unwrap() >= 1);
 }
@@ -511,6 +516,10 @@ async fn mixed_bindings_only_fetch_sites_not_already_prefetched() {
     assert_eq!(
         config["entities"][format!("{SITE_ID_2}:sensor.second")]["live"],
         true
+    );
+    assert_eq!(
+        config["entities"][format!("{SITE_ID_2}:sensor.second")]["site_id"],
+        SITE_ID_2
     );
     assert_eq!(config["lists"][&list_key]["offline"], false);
 }

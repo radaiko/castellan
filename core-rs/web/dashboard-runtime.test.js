@@ -164,7 +164,17 @@ function createRuntime(entities, extraNodes, lists) {
     }
   }
 
-  const context = vm.createContext({ window, document, Uint8Array, MessageChannel, setInterval() { return 0; } });
+  const intervals = [];
+  const context = vm.createContext({
+    window,
+    document,
+    Uint8Array,
+    MessageChannel,
+    setInterval(fn) {
+      intervals.push(fn);
+      return intervals.length;
+    }
+  });
   vm.runInContext(runtimeSource, context);
 
   const hello = sent.find((item) => item.data && item.data.type === "castellan:hello");
@@ -188,6 +198,7 @@ function createRuntime(entities, extraNodes, lists) {
     sent,
     actions,
     hello,
+    intervals,
     parentPort,
     framePort: lastChannel.port2,
     doc: document,
@@ -663,4 +674,324 @@ test("history stays in raw energy units and names the unit in its summary", () =
   const chart = box.children.find((child) => child.className === "castellan-chart");
   const summary = chart.children.find((child) => child.className === "castellan-range");
   assert.match(summary.textContent, /Min 100 \u00b7 max 2500 Wh$/);
+});
+
+
+function findClass(node, className) {
+  const found = [];
+  const visit = (current) => {
+    if (!current) return;
+    if (String(current.className || "").split(/\s+/).includes(className)) found.push(current);
+    for (const child of current.children || []) visit(child);
+  };
+  visit(node);
+  return found;
+}
+
+function cycleWidget(attrs) {
+  return makeElement("div", Object.assign({
+    "data-castellan-widget": "cycle",
+    "data-castellan-entity": "sensor.gas",
+    "data-castellan-cycle-start": "06-13",
+    "data-castellan-multiply": "10.713",
+    "data-castellan-unit": "kWh",
+    "data-castellan-decimals": "1"
+  }, attrs || {}));
+}
+
+test("cycle widget renders labelled totals with display conversion and an up forecast", () => {
+  const cycle = cycleWidget({
+    "data-castellan-label-current": "Now",
+    "data-castellan-label-previous": "Before",
+    "data-castellan-label-forecast": "Later"
+  });
+  const env = createRuntime({
+    "sensor.gas": { state: "100", attributes: { unit_of_measurement: "m\u00b3" } }
+  }, [cycle]);
+  assert.deepEqual(
+    findClass(cycle, "castellan-cycle-value").map((node) => node.textContent),
+    ["Loading...", "Loading...", "Loading..."]
+  );
+  assert.equal(cycle.children.some((child) => child.tagName === "BUTTON"), false);
+  assert.equal(findClass(cycle, "castellan-more").length, 0);
+  assert.equal(findClass(cycle, "castellan-history").length, 0);
+
+  env.intervals.forEach((fn) => fn());
+  const request = env.actions.find((item) => item.type === "castellan:cycle");
+  assert.ok(request, "cycle widget requests its totals");
+  assert.equal(request.entity_id, "sensor.gas");
+  assert.equal(request.cycle_start, "06-13");
+  assert.equal(env.actions.some((item) => item.type === "castellan:history"), false);
+  assert.equal(env.actions.some((item) => /castellan:action/.test(item.type)), false);
+
+  env.sendResult({
+    type: "castellan:cycle-result",
+    request_id: request.request_id,
+    ok: true,
+    data: { previous_to_date: 70, current: 100, previous: 80, prediction: 90 }
+  });
+  const labels = findClass(cycle, "castellan-cycle-label").map((node) => node.textContent);
+  assert.deepEqual(labels, ["Now", "Before", "Later"]);
+  const rows = findClass(cycle, "castellan-cycle-row");
+  assert.equal(rows[0].children.find((n) => n.className === "castellan-cycle-value").textContent, "1071.3 kWh");
+  assert.equal(rows[1].children.find((n) => n.className === "castellan-cycle-value").textContent, "857.0 kWh");
+  assert.equal(rows[2].children.find((n) => n.className === "castellan-cycle-value").textContent, "964.2 kWh");
+  const delta = findClass(cycle, "castellan-cycle-delta")[0];
+  assert.equal(delta.textContent, "+13 %");
+  assert.match(delta.className, /castellan-cycle-up/);
+  assert.equal(findClass(cycle, "castellan-note")[0].textContent, "");
+});
+
+test("cycle widget shows a down forecast and default labels", () => {
+  const cycle = cycleWidget();
+  const env = createRuntime({
+    "sensor.gas": { state: "100", attributes: { unit_of_measurement: "m\u00b3" } }
+  }, [cycle]);
+  env.intervals.forEach((fn) => fn());
+  const request = env.actions.find((item) => item.type === "castellan:cycle");
+  env.sendResult({
+    type: "castellan:cycle-result",
+    request_id: request.request_id,
+    ok: true,
+    data: { previous_to_date: 50, current: 40, previous: 100, prediction: 92 }
+  });
+  const labels = findClass(cycle, "castellan-cycle-label").map((node) => node.textContent);
+  assert.deepEqual(labels, ["Current period", "Previous period", "Forecast"]);
+  const delta = findClass(cycle, "castellan-cycle-delta")[0];
+  assert.equal(delta.textContent, "-8 %");
+  assert.match(delta.className, /castellan-cycle-down/);
+});
+
+test("cycle widget shows unavailable on errors and bad results", () => {
+  const cycle = cycleWidget();
+  const env = createRuntime({
+    "sensor.gas": { state: "100", attributes: { unit_of_measurement: "m\u00b3" } }
+  }, [cycle]);
+  env.intervals.forEach((fn) => fn());
+  const request = env.actions.find((item) => item.type === "castellan:cycle");
+  env.sendResult({
+    type: "castellan:cycle-result",
+    request_id: request.request_id,
+    ok: false
+  });
+  assert.equal(findClass(cycle, "castellan-note")[0].textContent, "Period total is not available.");
+
+  env.intervals.forEach((fn) => fn());
+  const retry = env.actions.filter((item) => item.type === "castellan:cycle").pop();
+  env.sendResult({
+    type: "castellan:cycle-result",
+    request_id: retry.request_id,
+    ok: true,
+    data: { previous_to_date: 50, current: "bad", previous: 100, prediction: 92 }
+  });
+  assert.equal(findClass(cycle, "castellan-note")[0].textContent, "Period total is not available.");
+
+  const invalid = cycleWidget({ "data-castellan-cycle-start": "6-13" });
+  const envInvalid = createRuntime({
+    "sensor.gas": { state: "100", attributes: { unit_of_measurement: "m\u00b3" } }
+  }, [invalid]);
+  assert.equal(findClass(invalid, "castellan-note")[0].textContent, "Period total is not available.");
+  assert.equal(envInvalid.actions.some((item) => item.type === "castellan:cycle"), false);
+});
+
+test("cycle widget clears totals on visibility loss and ignores delayed results", () => {
+  const cycle = cycleWidget();
+  const gas = { state: "100", attributes: { unit_of_measurement: "m\u00b3" } };
+  const env = createRuntime({ "sensor.gas": gas }, [cycle]);
+  env.intervals.forEach((fn) => fn());
+  const first = env.actions.filter((item) => item.type === "castellan:cycle").pop();
+  env.sendResult({
+    type: "castellan:cycle-result",
+    request_id: first.request_id,
+    ok: true,
+    data: { previous_to_date: 70, current: 100, previous: 80, prediction: 90 }
+  });
+  assert.equal(findClass(cycle, "castellan-cycle-current")[0].children.find((n) => n.className === "castellan-cycle-value").textContent, "1071.3 kWh");
+
+  env.sendUpdate({ type: "castellan:update", entities: {} });
+  assert.deepEqual(
+    findClass(cycle, "castellan-cycle-value").map((node) => node.textContent),
+    ["Unavailable", "Unavailable", "Unavailable"]
+  );
+  assert.equal(findClass(cycle, "castellan-note")[0].textContent, "Period total is not available.");
+
+  // A delayed result from before the visibility loss must not repopulate totals.
+  env.sendResult({
+    type: "castellan:cycle-result",
+    request_id: first.request_id,
+    ok: true,
+    data: { previous_to_date: 70, current: 999, previous: 80, prediction: 999 }
+  });
+  assert.deepEqual(
+    findClass(cycle, "castellan-cycle-value").map((node) => node.textContent),
+    ["Unavailable", "Unavailable", "Unavailable"]
+  );
+
+  env.sendUpdate({ type: "castellan:update", entities: { "sensor.gas": gas } });
+  const requests = env.actions.filter((item) => item.type === "castellan:cycle");
+  assert.equal(requests.length, 2, "visibility restored requests fresh values");
+  const second = requests[1];
+  assert.notEqual(second.request_id, first.request_id);
+  env.sendResult({
+    type: "castellan:cycle-result",
+    request_id: second.request_id,
+    ok: true,
+    data: { previous_to_date: 70, current: 10, previous: 8, prediction: 9 }
+  });
+  assert.equal(findClass(cycle, "castellan-cycle-current")[0].children.find((n) => n.className === "castellan-cycle-value").textContent, "107.1 kWh");
+});
+
+test("cycle widget keeps current and shows unavailable rows when previous or forecast is null", () => {
+  const cycle = cycleWidget();
+  const env = createRuntime({
+    "sensor.gas": { state: "100", attributes: { unit_of_measurement: "m\u00b3" } }
+  }, [cycle]);
+  env.intervals.forEach((fn) => fn());
+  const request = env.actions.filter((item) => item.type === "castellan:cycle").pop();
+  env.sendResult({
+    type: "castellan:cycle-result",
+    request_id: request.request_id,
+    ok: true,
+    data: { previous_to_date: null, current: 10, previous: null, prediction: null }
+  });
+  const values = findClass(cycle, "castellan-cycle-value").map((node) => node.textContent);
+  assert.equal(values[0], "107.1 kWh");
+  assert.equal(values[1], "Unavailable");
+  assert.equal(values[2], "Unavailable");
+  const delta = findClass(cycle, "castellan-cycle-delta")[0];
+  assert.equal(delta.textContent, "");
+  assert.doesNotMatch(delta.className, /castellan-cycle-(up|down)/);
+  assert.equal(findClass(cycle, "castellan-note")[0].textContent, "");
+});
+
+test("clicks inside a cycle widget do not trigger an enclosing action", () => {
+  const outer = makeElement("div", {
+    "data-castellan-entity": "light.hallway",
+    "data-castellan-action": "toggle"
+  }, "");
+  const cycle = cycleWidget();
+  outer.appendChild(cycle);
+  const env = createRuntime({
+    "sensor.gas": { state: "100", attributes: { unit_of_measurement: "m\u00b3" } },
+    "light.hallway": { state: "off", can_control: true, attributes: {} }
+  }, [outer, cycle]);
+  const value = findClass(cycle, "castellan-cycle-value")[0];
+  env.click(value);
+  assert.equal(env.actions.some((item) => item.type === "castellan:action"), false);
+});
+
+test("cycle roots with action attributes stay read-only and clear revoked totals", () => {
+  const outer = makeElement("div", {
+    "data-castellan-entity": "light.hallway",
+    "data-castellan-action": "toggle"
+  }, "");
+  const cycle = cycleWidget({ "data-castellan-action": "toggle" });
+  outer.appendChild(cycle);
+  const env = createRuntime({
+    "sensor.gas": { state: "100", site_id: "site-a", can_control: true, attributes: { unit_of_measurement: "m\u00b3" } },
+    "light.hallway": { state: "off", can_control: true, attributes: {} }
+  }, [outer, cycle]);
+  env.intervals.forEach((fn) => fn());
+  const request = env.actions.filter((item) => item.type === "castellan:cycle").pop();
+  assert.ok(request, "cycle root still requests totals with an action attribute");
+  env.sendResult({
+    type: "castellan:cycle-result",
+    request_id: request.request_id,
+    ok: true,
+    data: { previous_to_date: 70, current: 100, previous: 80, prediction: 90 }
+  });
+  assert.equal(
+    findClass(cycle, "castellan-cycle-current")[0].children.find((n) => n.className === "castellan-cycle-value").textContent,
+    "1071.3 kWh"
+  );
+  env.click(findClass(cycle, "castellan-cycle-value")[0]);
+  env.click(cycle);
+  assert.equal(env.actions.some((item) => item.type === "castellan:action"), false);
+
+  env.sendUpdate({ type: "castellan:update", entities: {} });
+  assert.deepEqual(
+    findClass(cycle, "castellan-cycle-value").map((node) => node.textContent),
+    ["Unavailable", "Unavailable", "Unavailable"]
+  );
+  assert.equal(findClass(cycle, "castellan-note")[0].textContent, "Period total is not available.");
+});
+
+test("cycle widget clears totals and re-requests when the resolved site changes", () => {
+  const cycle = cycleWidget();
+  const gasA = { state: "100", site_id: "site-a", attributes: { unit_of_measurement: "m\u00b3" } };
+  const gasB = { state: "100", site_id: "site-b", attributes: { unit_of_measurement: "m\u00b3" } };
+  const env = createRuntime({ "sensor.gas": gasA }, [cycle]);
+  env.intervals.forEach((fn) => fn());
+  const first = env.actions.filter((item) => item.type === "castellan:cycle").pop();
+  assert.equal(first.site_id, "site-a");
+  env.sendResult({
+    type: "castellan:cycle-result",
+    request_id: first.request_id,
+    ok: true,
+    data: { previous_to_date: 70, current: 100, previous: 80, prediction: 90 }
+  });
+  assert.equal(
+    findClass(cycle, "castellan-cycle-current")[0].children.find((n) => n.className === "castellan-cycle-value").textContent,
+    "1071.3 kWh"
+  );
+
+  env.sendUpdate({ type: "castellan:update", entities: { "sensor.gas": gasB } });
+  const requests = env.actions.filter((item) => item.type === "castellan:cycle");
+  assert.equal(requests.length, 2, "source change requests fresh totals");
+  const second = requests[1];
+  assert.notEqual(second.request_id, first.request_id);
+  assert.equal(second.site_id, "site-b", "site switch request is pinned to the newly displayed site");
+  const cleared = findClass(cycle, "castellan-cycle-value").map((node) => node.textContent);
+  assert.ok(cleared.every((text) => text === "Loading..." || text === "Unavailable"), cleared.join(","));
+
+  env.sendResult({
+    type: "castellan:cycle-result",
+    request_id: first.request_id,
+    ok: true,
+    data: { previous_to_date: 70, current: 999, previous: 80, prediction: 999 }
+  });
+  assert.deepEqual(
+    findClass(cycle, "castellan-cycle-value").map((node) => node.textContent),
+    cleared,
+    "delayed old-site result must not repopulate totals"
+  );
+
+  env.sendResult({
+    type: "castellan:cycle-result",
+    request_id: second.request_id,
+    ok: true,
+    data: { previous_to_date: 70, current: 10, previous: 8, prediction: 9 }
+  });
+  assert.equal(
+    findClass(cycle, "castellan-cycle-current")[0].children.find((n) => n.className === "castellan-cycle-value").textContent,
+    "107.1 kWh"
+  );
+});
+
+test("cycle widget does not refresh or accept results while withheld", () => {
+  const cycle = cycleWidget();
+  const gas = { state: "100", site_id: "site-a", attributes: { unit_of_measurement: "m\u00b3" } };
+  const env = createRuntime({ "sensor.gas": gas }, [cycle]);
+  env.intervals.forEach((fn) => fn());
+  const request = env.actions.filter((item) => item.type === "castellan:cycle").pop();
+  assert.ok(request);
+  env.sendUpdate({ type: "castellan:update", entities: {} });
+  const count = env.actions.filter((item) => item.type === "castellan:cycle").length;
+  env.intervals.forEach((fn) => fn());
+  assert.equal(
+    env.actions.filter((item) => item.type === "castellan:cycle").length,
+    count,
+    "refresh must be suppressed while withheld"
+  );
+  env.sendResult({
+    type: "castellan:cycle-result",
+    request_id: request.request_id,
+    ok: true,
+    data: { previous_to_date: 70, current: 100, previous: 80, prediction: 90 }
+  });
+  assert.deepEqual(
+    findClass(cycle, "castellan-cycle-value").map((node) => node.textContent),
+    ["Unavailable", "Unavailable", "Unavailable"]
+  );
+  assert.equal(env.actions.filter((item) => item.type === "castellan:cycle").length, count);
 });
