@@ -66,11 +66,18 @@ pub async fn dashboard_history<A: crate::live::ActionPrincipal + ?Sized>(
         "24h" => "5minute",
         _ => "hour",
     };
-    let statistics =
-        connector::fetch_statistics(&url, token.as_str(), &entity_id, start, end, period)
-            .await
-            .ok()
-            .and_then(|result| statistics_summary(&result, &entity_id, start, end));
+    let statistics = connector::fetch_statistics(
+        &url,
+        token.as_str(),
+        &entity_id,
+        start,
+        end,
+        period,
+        &["mean", "min", "max", "state"],
+    )
+    .await
+    .ok()
+    .and_then(|result| statistics_summary(&result, &entity_id, start, end));
     let history = match statistics {
         Some(summary) => summary,
         None => {
@@ -119,7 +126,7 @@ fn missing(state: &str) -> bool {
     matches!(state, "unavailable" | "unknown" | "")
 }
 
-fn parse_statistics_time(value: &Value) -> Option<i64> {
+pub(crate) fn parse_statistics_time(value: &Value) -> Option<i64> {
     match value {
         Value::Number(number) => match number.as_i64() {
             Some(ms) => Some(ms.div_euclid(1000)),
@@ -132,7 +139,7 @@ fn parse_statistics_time(value: &Value) -> Option<i64> {
     }
 }
 
-fn finite_number(value: Option<&Value>) -> Option<f64> {
+pub(crate) fn finite_number(value: Option<&Value>) -> Option<f64> {
     value.and_then(Value::as_f64).filter(|v| v.is_finite())
 }
 

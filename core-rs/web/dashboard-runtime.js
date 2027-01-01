@@ -397,6 +397,7 @@
   var SVG = "http://www.w3.org/2000/svg";
   var RANGES = { "24h": "24 h", "7d": "7 d" };
   var historyPending = Object.create(null);
+  var cyclePending = Object.create(null);
 
   function svgNode(parent, tag, attributes) {
     var node = document.createElementNS(SVG, tag);
@@ -540,6 +541,118 @@
     });
   }
 
+  var CYCLE_START_RE = /^(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])$/;
+
+  function cycleFormat(node, raw, info) {
+    var decimals = parseDecimals(node);
+    var multiply = parseMultiply(node);
+    var text;
+    if (multiply !== null) {
+      var scaled = multiplyText(raw, multiply, decimals);
+      text = scaled !== null ? scaled : formatFieldValue(raw, decimals);
+    } else {
+      text = formatFieldValue(raw, decimals);
+    }
+    var unit = parseUnit(node);
+    if (!unit && info && info.attributes && info.attributes.unit_of_measurement) {
+      unit = info.attributes.unit_of_measurement;
+    }
+    if (typeof unit === "string" && unit) {
+      text = text + " " + unit;
+    }
+    return text;
+  }
+
+  function showCycleUnavailable(panel) {
+    panel.rows.current.textContent = "Unavailable";
+    panel.rows.previous.textContent = "Unavailable";
+    panel.rows.forecast.textContent = "Unavailable";
+    panel.forecastDelta.textContent = "";
+    panel.forecastDelta.className = "castellan-cycle-delta";
+    panel.forecastRow.className = "castellan-cycle-row castellan-cycle-forecast";
+    panel.note.textContent = "Period total is not available.";
+  }
+
+  function renderCycle(panel, data) {
+    var current = numericValue(data.current);
+    var previous = numericValue(data.previous);
+    var prediction = numericValue(data.prediction);
+    if (current === null || previous === null || prediction === null) {
+      showCycleUnavailable(panel);
+      return;
+    }
+    var info = entities[panel.entityId];
+    panel.rows.current.textContent = cycleFormat(panel.node, current, info);
+    panel.rows.previous.textContent = cycleFormat(panel.node, previous, info);
+    panel.rows.forecast.textContent = cycleFormat(panel.node, prediction, info);
+    var delta = previous > 0 ? (prediction - previous) / previous * 100 : null;
+    if (delta !== null && isFinite(delta)) {
+      var percent = Math.round(Math.abs(delta));
+      var direction = prediction > previous ? "up" : prediction < previous ? "down" : "";
+      var sign = percent === 0 ? "" : delta > 0 ? "+" : "-";
+      panel.forecastDelta.textContent = sign + percent + " %";
+      panel.forecastDelta.className = "castellan-cycle-delta" + (direction ? " castellan-cycle-" + direction : "");
+      panel.forecastRow.className = "castellan-cycle-row castellan-cycle-forecast" + (direction ? " castellan-cycle-" + direction : "");
+    } else {
+      panel.forecastDelta.textContent = "";
+      panel.forecastDelta.className = "castellan-cycle-delta";
+      panel.forecastRow.className = "castellan-cycle-row castellan-cycle-forecast";
+    }
+    panel.note.textContent = "";
+  }
+
+  function requestCycle(panel) {
+    if (!port) {
+      showCycleUnavailable(panel);
+      return;
+    }
+    var requestId = makeRequestId();
+    panel.requestId = requestId;
+    cyclePending[requestId] = panel;
+    port.postMessage({
+      type: "castellan:cycle",
+      request_id: requestId,
+      entity_id: panel.entityId,
+      cycle_start: panel.cycleStart
+    });
+  }
+
+  function buildCycleRow(box, label, className) {
+    var row = addPart(box, "div", "castellan-cycle-row " + className);
+    addPart(row, "span", "castellan-cycle-label").textContent = label;
+    var value = addPart(row, "span", "castellan-cycle-value");
+    value.textContent = "Loading...";
+    return { row: row, value: value };
+  }
+
+  function buildCyclePanel(node, entityId) {
+    var box = addPart(node, "div", "castellan-cycle");
+    var current = buildCycleRow(box, node.getAttribute("data-castellan-label-current") || "Current period", "castellan-cycle-current");
+    var previous = buildCycleRow(box, node.getAttribute("data-castellan-label-previous") || "Previous period", "castellan-cycle-previous");
+    var forecast = buildCycleRow(box, node.getAttribute("data-castellan-label-forecast") || "Forecast", "castellan-cycle-forecast");
+    var delta = addPart(forecast.row, "span", "castellan-cycle-delta");
+    var panel = {
+      node: node,
+      entityId: entityId,
+      cycleStart: String(node.getAttribute("data-castellan-cycle-start") || "").trim(),
+      rows: { current: current.value, previous: previous.value, forecast: forecast.value },
+      forecastRow: forecast.row,
+      forecastDelta: delta,
+      note: addPart(node, "span", "castellan-note")
+    };
+    if (!CYCLE_START_RE.test(panel.cycleStart)) {
+      showCycleUnavailable(panel);
+      return panel;
+    }
+    requestCycle(panel);
+    setInterval(function () {
+      if (box.offsetParent !== null) {
+        requestCycle(panel);
+      }
+    }, 900000);
+    return panel;
+  }
+
   var SLIDER_ACTIONS = { light: "set_brightness", climate: "set_temperature" };
 
   // Only the runtime's own sliders send values; author markup cannot.
@@ -630,10 +743,15 @@
         continue;
       }
       var entityId = String(node.getAttribute("data-castellan-entity") || "");
-      if ((kind !== "tile" && kind !== "toggle" && kind !== "gauge" && kind !== "history" && kind !== "slider") || !ENTITY_RE.test(entityId)) {
+      if ((kind !== "tile" && kind !== "toggle" && kind !== "gauge" && kind !== "history" && kind !== "slider" && kind !== "cycle") || !ENTITY_RE.test(entityId)) {
         continue;
       }
       node.textContent = "";
+      if (kind === "cycle") {
+        node.castellanParts = { kind: "cycle" };
+        buildCyclePanel(node, entityId);
+        continue;
+      }
       var parts = { kind: kind, label: addPart(node, "span", "castellan-label") };
       if (kind === "toggle" && TOGGLE_DOMAINS.test(entityId)) {
         parts.button = addPart(node, "button", "castellan-button");
@@ -666,7 +784,7 @@
 
   function renderWidget(node, info, status) {
     var parts = node.castellanParts;
-    if (!parts) {
+    if (!parts || parts.kind === "cycle") {
       return;
     }
     var label = node.getAttribute("data-castellan-label") ||
@@ -902,6 +1020,19 @@
         drawChart(panel, history);
       } else {
         panel.chart.textContent = "History is not available.";
+      }
+      return;
+    }
+    if (data.type === "castellan:cycle-result") {
+      var cyclePanel = cyclePending[data.request_id];
+      delete cyclePending[data.request_id];
+      if (!cyclePanel || cyclePanel.requestId !== data.request_id) {
+        return;
+      }
+      if (data.ok === true && data.data && typeof data.data === "object" && !Array.isArray(data.data)) {
+        renderCycle(cyclePanel, data.data);
+      } else {
+        showCycleUnavailable(cyclePanel);
       }
       return;
     }

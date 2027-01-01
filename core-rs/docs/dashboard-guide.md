@@ -44,6 +44,7 @@ entities.
 | `gauge` | Value with a bar between `data-castellan-min` and `-max` (default 0 to 100) |
 | `toggle` | On/off button for `switch`, `light`, `fan` and `input_boolean` |
 | `history` | A 24 h or 7 d chart |
+| `cycle` | Billing-period totals and a forecast |
 | `list` | All entities matching a filter |
 | `slider` | Brightness of a `light`, or target temperature of a `climate` entity |
 | `card` | A titled group of widgets |
@@ -95,6 +96,29 @@ are `24h` (default) and `7d`; Home Assistant keeps about 10 days unless
 configured otherwise. Tiles and gauges also have a History button and open it
 on tap; add `data-castellan-history="off"` to turn that off. Viewers only get
 history for entities they may see.
+
+## Billing periods
+
+```html
+<div data-castellan-widget="cycle" data-castellan-entity="sensor.gas_m3"
+     data-castellan-cycle-start="06-13" data-castellan-multiply="10.713"
+     data-castellan-unit="kWh" data-castellan-decimals="1"></div>
+```
+
+`data-castellan-cycle-start` is a strict `MM-DD` date in UTC. The widget shows
+the current period total (from that date to now), the previous full period
+total (the same date range one year earlier), and a forecast for the current
+period based on the previous period's shape over the same elapsed time (or a
+linear extrapolation when the previous period has no usable total). The
+forecast row also shows the signed percent difference from the previous period
+with `castellan-cycle-up` or `castellan-cycle-down`. Labels default to
+"Current period", "Previous period" and "Forecast" and can be changed with
+`data-castellan-label-current`, `data-castellan-label-previous` and
+`data-castellan-label-forecast`. `data-castellan-multiply`,
+`data-castellan-unit` and `data-castellan-decimals` format the displayed
+values like tiles; calculations use the raw statistics. Only entities bound in
+the dashboard and visible to the viewer are read, from Home Assistant's
+long-term statistics. Cycle widgets are read-only and have no history button.
 
 ## Sliders
 

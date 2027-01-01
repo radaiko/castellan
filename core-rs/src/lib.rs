@@ -6,6 +6,7 @@ pub mod api_tokens;
 pub mod auth;
 pub mod config;
 pub mod connector;
+pub mod cycle;
 pub mod dashboards;
 pub mod db;
 pub mod error;

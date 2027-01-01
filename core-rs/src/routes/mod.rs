@@ -252,6 +252,10 @@ pub fn router(state: AppState) -> Router {
             get(dashboards::get_dashboard_history),
         )
         .route(
+            "/api/v1/dashboards/{id}/cycle",
+            get(dashboards::get_dashboard_cycle),
+        )
+        .route(
             "/api/v1/dashboards/{id}/source",
             get(dashboards::get_dashboard_source),
         )

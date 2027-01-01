@@ -166,6 +166,10 @@ pub fn sanitize_dashboard_html(html: &str) -> String {
         "data-castellan-range",
         "data-castellan-history",
         "data-castellan-list",
+        "data-castellan-cycle-start",
+        "data-castellan-label-current",
+        "data-castellan-label-previous",
+        "data-castellan-label-forecast",
     ]
     .into_iter()
     .collect();
@@ -501,6 +505,34 @@ pub async fn get_dashboard_history(
     .map(Json)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DashboardCycleQuery {
+    pub entity: String,
+    pub cycle_start: String,
+}
+
+pub async fn get_dashboard_cycle(
+    State(state): State<AppState>,
+    current: CurrentUser,
+    Path(id): Path<String>,
+    Query(query): Query<DashboardCycleQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let stored = dashboards::get_dashboard_content(&state, &id, &current.user)
+        .await?
+        .ok_or_else(|| AppError::NotFound("dashboard not found".to_string()))?;
+    crate::cycle::dashboard_cycle(
+        &state,
+        &stored.html,
+        &stored.scope,
+        &current,
+        &query.entity,
+        &query.cycle_start,
+    )
+    .await
+    .map(Json)
+}
+
 /// Raw stored dashboard HTML for admin editing. Served as JSON so the source
 /// is never executed in Castellan's origin, and never includes the injected
 /// runtime, live snapshot or serve-time sanitization.
@@ -553,6 +585,27 @@ pub async fn dashboard_action(
 #[cfg(test)]
 mod tests {
     use super::sanitize_dashboard_html;
+
+    #[test]
+    fn cycle_attributes_survive_sanitizing() {
+        let input = "<div data-castellan-widget=\"cycle\" data-castellan-entity=\"sensor.gas\" \
+            data-castellan-cycle-start=\"06-13\" data-castellan-label-current=\"Now\" \
+            data-castellan-label-previous=\"Before\" data-castellan-label-forecast=\"Later\" \
+            data-castellan-multiply=\"10.713\" data-castellan-unit=\"kWh\" data-castellan-decimals=\"1\"></div>";
+        let out = sanitize_dashboard_html(input);
+        for attr in [
+            "data-castellan-widget=\"cycle\"",
+            "data-castellan-cycle-start=\"06-13\"",
+            "data-castellan-label-current=\"Now\"",
+            "data-castellan-label-previous=\"Before\"",
+            "data-castellan-label-forecast=\"Later\"",
+            "data-castellan-multiply=\"10.713\"",
+            "data-castellan-unit=\"kWh\"",
+            "data-castellan-decimals=\"1\"",
+        ] {
+            assert!(out.contains(attr), "missing {attr} in {out}");
+        }
+    }
 
     #[test]
     fn display_conversion_attributes_survive_sanitizing() {
