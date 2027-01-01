@@ -200,8 +200,7 @@ fn window_total(rows: &[StatRow], start: i64, end: i64) -> Option<f64> {
     let mut total = 0.0;
     for row in in_window {
         if let Some(change) = row.change {
-            let change = change.max(0.0);
-            total += change;
+            total += change.max(0.0);
             if let Some(sum) = row.sum {
                 previous_sum = sum;
             } else {
@@ -375,8 +374,7 @@ fn hourly_total(rows: &[&StatRow], mut previous_sum: f64) -> Option<f64> {
     let mut total = 0.0;
     for row in rows {
         if let Some(change) = row.change {
-            let change = change.max(0.0);
-            total += change;
+            total += change.max(0.0);
             if let Some(sum) = row.sum {
                 previous_sum = sum;
             } else {
@@ -396,6 +394,27 @@ fn hourly_total(rows: &[&StatRow], mut previous_sum: f64) -> Option<f64> {
     total.is_finite().then_some(total)
 }
 
+fn hourly_signed_total(rows: &[&StatRow], mut previous_sum: f64) -> Option<f64> {
+    let mut rows = rows.to_vec();
+    rows.sort_by_key(|row| (row.start, row.end));
+    let mut total = 0.0;
+    for row in rows {
+        if let Some(change) = row.change {
+            total += change;
+            if let Some(sum) = row.sum {
+                previous_sum = sum;
+            } else {
+                previous_sum += change;
+            }
+        } else {
+            let sum = row.sum?;
+            total += sum - previous_sum;
+            previous_sum = sum;
+        }
+    }
+    total.is_finite().then_some(total)
+}
+
 fn hourly_replacement_ok(row: &StatRow, hourly: &[StatRow], daily: &[StatRow]) -> bool {
     let rows: Vec<&StatRow> = hourly
         .iter()
@@ -405,13 +424,8 @@ fn hourly_replacement_ok(row: &StatRow, hourly: &[StatRow], daily: &[StatRow]) -
         return false;
     }
     if let Some(change) = row.change {
-        let change = change.max(0.0);
         if rows.iter().all(|h| h.change.is_some()) {
-            let sum: f64 = rows
-                .iter()
-                .filter_map(|h| h.change)
-                .map(|value| value.max(0.0))
-                .sum();
+            let sum: f64 = rows.iter().filter_map(|h| h.change).sum();
             if (sum - change).abs() > 1e-6 * (1.0 + change.abs()) {
                 return false;
             }
@@ -424,7 +438,7 @@ fn hourly_replacement_ok(row: &StatRow, hourly: &[StatRow], daily: &[StatRow]) -
             let Some(baseline) = baseline else {
                 return false;
             };
-            let Some(actual) = hourly_total(&rows, baseline) else {
+            let Some(actual) = hourly_signed_total(&rows, baseline) else {
                 return false;
             };
             if (actual - change).abs() > 1e-6 * (1.0 + change.abs()) {
@@ -1080,6 +1094,29 @@ mod tests {
         let expected = Some(5.0 * cycle_seconds as f64 / (12 * 3600) as f64);
         assert_eq!(numbers.prediction, expected);
     }
+    #[test]
+    fn mixed_negative_adjustment_keeps_signed_baseline() {
+        let rows = vec![
+            srow(0, 10, Some(0.0), Some(100.0)),
+            srow(10, 20, Some(-80.0), None),
+            srow(20, 30, None, Some(25.0)),
+        ];
+        assert_eq!(window_total(&rows, 10, 30), Some(5.0));
+    }
+
+    #[test]
+    fn replacement_validation_reconciles_signed_changes() {
+        let prior = srow(-10, 0, Some(0.0), Some(100.0));
+        let daily = srow(0, 3600, Some(-75.0), None);
+        let hourly = vec![
+            srow(0, 1800, Some(-80.0), None),
+            srow(1800, 3600, Some(5.0), None),
+        ];
+        assert!(hourly_replacement_ok(&daily, &hourly, &[prior, daily]));
+        let incomplete = vec![srow(0, 1800, Some(-80.0), None)];
+        assert!(!hourly_replacement_ok(&daily, &incomplete, &[prior, daily]));
+    }
+
     #[test]
     fn negative_statistics_adjustment_is_not_consumption() {
         let rows = vec![
