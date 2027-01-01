@@ -374,7 +374,7 @@ fn hourly_reset_consumption(rows: &[&StatRow], mut previous_sum: f64) -> Option<
     let mut total = 0.0;
     for row in rows {
         if let Some(change) = row.change {
-            total += change.max(0.0);
+            total += change;
             if let Some(sum) = row.sum {
                 previous_sum = sum;
             } else {
@@ -386,7 +386,7 @@ fn hourly_reset_consumption(rows: &[&StatRow], mut previous_sum: f64) -> Option<
             if difference >= 0.0 {
                 total += difference;
             } else {
-                total += sum.max(0.0);
+                total = sum.max(0.0);
             }
             previous_sum = sum;
         }
@@ -1327,6 +1327,25 @@ mod tests {
         ];
         assert!(!hourly_replacement_ok(&daily, &hourly, &[prior, daily]));
         let daily = srow(0, 7200, None, Some(5.0));
+        let hourly = vec![
+            srow(0, 3600, None, Some(5.0)),
+            srow(3600, 7200, Some(-1.0), None),
+        ];
+        assert!(!hourly_replacement_ok(&daily, &hourly, &[prior, daily]));
+    }
+
+    #[test]
+    fn reset_reconciliation_preserves_trailing_signed_adjustments() {
+        let prior = srow(-3600, 0, Some(0.0), Some(100.0));
+        // Daily sum 5 reset with hourly +5 then -1 ends at 4, not 5.
+        let daily = srow(0, 7200, None, Some(5.0));
+        let hourly = vec![
+            srow(0, 3600, Some(5.0), None),
+            srow(3600, 7200, Some(-1.0), None),
+        ];
+        assert!(!hourly_replacement_ok(&daily, &hourly, &[prior, daily]));
+        // Daily change +5 without sum; hourly sum 5 then change -1 ends at 4.
+        let daily = srow(0, 7200, Some(5.0), None);
         let hourly = vec![
             srow(0, 3600, None, Some(5.0)),
             srow(3600, 7200, Some(-1.0), None),
