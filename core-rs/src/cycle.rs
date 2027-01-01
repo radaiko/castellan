@@ -12,9 +12,10 @@ use crate::dashboards::DashboardScope;
 use crate::error::AppError;
 use crate::state::AppState;
 
-/// One hour of statistics lookback before a window supplies its baseline.
-const BASELINE_SECONDS: i64 = 3600;
+/// Lookback before a window for its daily baseline row.
+const BASELINE_SECONDS: i64 = 2 * 86400;
 const PERIOD_SECONDS: i64 = 3600;
+const DAY_SECONDS: i64 = 86400;
 
 #[derive(Debug, Clone, Copy)]
 pub struct CycleWindow {
@@ -148,21 +149,44 @@ fn parse_rows(result: &Value, entity_id: &str) -> Option<Vec<StatRow>> {
 /// contiguous; missing intervals add no change. `change` handles
 /// total_increasing resets when every in-window row has it; otherwise `sum`
 /// differences from the baseline are used.
+fn numeric_baseline(rows: &[StatRow], start: i64) -> Option<f64> {
+    let anchor = rows
+        .iter()
+        .filter(|row| row.end <= start && row.sum.is_some())
+        .max_by_key(|row| row.end)?;
+    let mut baseline = anchor.sum?;
+    let mut between: Vec<&StatRow> = rows
+        .iter()
+        .filter(|row| row.start >= anchor.end && row.end <= start)
+        .collect();
+    between.sort_by_key(|row| (row.start, row.end));
+    for row in between {
+        if let Some(sum) = row.sum {
+            baseline = sum;
+        } else if let Some(change) = row.change {
+            baseline += change;
+        }
+    }
+    Some(baseline)
+}
+
 fn window_total(rows: &[StatRow], start: i64, end: i64) -> Option<f64> {
     if end <= start {
         return None;
     }
-    let baseline = rows
-        .iter()
-        .filter(|row| row.end <= start)
-        .max_by_key(|row| row.end)?;
-    let baseline_sum = baseline.sum?;
+    let baseline_sum = numeric_baseline(rows, start)?;
     let in_window: Vec<&StatRow> = rows
         .iter()
         .filter(|row| row.start >= start && row.end <= end)
         .collect();
     if in_window.is_empty() {
         return Some(0.0);
+    }
+    if in_window
+        .iter()
+        .any(|row| row.change.is_none() && row.sum.is_none())
+    {
+        return None;
     }
     if in_window.iter().all(|row| row.change.is_some()) {
         let total: f64 = in_window.iter().filter_map(|row| row.change).sum();
@@ -171,18 +195,28 @@ fn window_total(rows: &[StatRow], start: i64, end: i64) -> Option<f64> {
     let mut previous_sum = baseline_sum;
     let mut total = 0.0;
     for row in in_window {
-        let sum = row.sum?;
-        let difference = sum - previous_sum;
-        if difference >= 0.0 {
-            total += difference;
-        } else {
-            total += sum.max(0.0);
+        if let Some(change) = row.change {
+            total += change;
+            if let Some(sum) = row.sum {
+                previous_sum = sum;
+            } else {
+                previous_sum += change;
+            }
+        } else if let Some(sum) = row.sum {
+            let difference = sum - previous_sum;
+            if difference >= 0.0 {
+                total += difference;
+            } else {
+                total += sum.max(0.0);
+            }
+            previous_sum = sum;
         }
-        previous_sum = sum;
     }
     total.is_finite().then_some(total)
 }
 
+#[cfg(test)]
+#[cfg(test)]
 fn compute_cycle(
     window: &CycleWindow,
     result: &Value,
@@ -192,9 +226,20 @@ fn compute_cycle(
     let rows = parse_rows(result, entity_id)?;
     let cutoff = rows
         .iter()
-        .filter(|row| row.start >= window.current_start && row.end <= now)
+        .filter(|row| usable(row) && row.start >= window.current_start && row.end <= now)
         .map(|row| row.end)
         .max()?;
+    compute_cycle_rows(window, &rows, now, cutoff, &[])
+}
+
+fn compute_cycle_rows(
+    window: &CycleWindow,
+    rows: &[StatRow],
+    now: i64,
+    cutoff: i64,
+    failed_boundaries: &[i64],
+) -> Option<CycleNumbers> {
+    let _ = now;
     let elapsed = cutoff - window.current_start;
     if elapsed <= 0 {
         return None;
@@ -205,11 +250,24 @@ fn compute_cycle(
     // the whole previous cycle, so there is no equal-duration seasonal shape.
     let seasonal_elapsed = elapsed < previous_cycle_seconds
         || (elapsed == previous_cycle_seconds && previous_cycle_seconds == cycle_seconds);
-    let current = window_total(&rows, window.current_start, cutoff)?;
-    let previous = window_total(&rows, window.previous_start, window.current_start);
+    let blocked = |start: i64, end: i64| failed_boundaries.iter().any(|&t| t == start || t == end);
+    let current = if blocked(window.current_start, cutoff) {
+        return None;
+    } else {
+        window_total(rows, window.current_start, cutoff)?
+    };
+    let previous = if blocked(window.previous_start, window.current_start) {
+        None
+    } else {
+        window_total(rows, window.previous_start, window.current_start)
+    };
     let previous_to_date = if seasonal_elapsed {
         let previous_to_date_end = (window.previous_start + elapsed).min(window.current_start);
-        window_total(&rows, window.previous_start, previous_to_date_end)
+        if blocked(window.previous_start, previous_to_date_end) {
+            None
+        } else {
+            window_total(rows, window.previous_start, previous_to_date_end)
+        }
     } else {
         None
     };
@@ -235,6 +293,352 @@ fn compute_cycle(
         previous,
         prediction,
     })
+}
+
+fn daily_row_containing(daily: &[StatRow], at: i64) -> Option<&StatRow> {
+    daily.iter().find(|row| row.start <= at && at < row.end)
+}
+
+fn usable(row: &StatRow) -> bool {
+    row.change.is_some() || row.sum.is_some()
+}
+
+fn combine_cycle_rows(
+    daily: Vec<StatRow>,
+    replaced_rows: &[(i64, i64)],
+    hourly: Vec<StatRow>,
+) -> Vec<StatRow> {
+    let mut rows = Vec::new();
+    let mut ending_sums = Vec::new();
+    for row in daily {
+        if replaced_rows
+            .iter()
+            .any(|(s, e)| row.start == *s && row.end == *e)
+        {
+            ending_sums.push((row.start, row.end, row.sum));
+        } else {
+            rows.push(row);
+        }
+    }
+    rows.extend(hourly);
+    rows.sort_by_key(|row| (row.start, row.end));
+    rows.dedup_by(|a, b| a.start == b.start && a.end == b.end);
+    for (start, end, sum) in ending_sums {
+        if let Some(sum) = sum {
+            if let Some(last) = rows
+                .iter_mut()
+                .filter(|row| row.start >= start && row.start < end)
+                .max_by_key(|row| row.start)
+            {
+                last.sum = Some(sum);
+            }
+        }
+    }
+    rows
+}
+
+async fn fetch_stat_rows(
+    url: &str,
+    token: &str,
+    entity_id: &str,
+    start: i64,
+    end: i64,
+    period: &str,
+    required: bool,
+) -> Result<Vec<StatRow>, AppError> {
+    let result = connector::fetch_statistics(
+        url,
+        token,
+        entity_id,
+        start,
+        end,
+        period,
+        &["change", "sum"],
+    )
+    .await
+    .map_err(|_| AppError::Internal("Home Assistant statistics request failed".into()))?;
+    let rows = parse_rows(&result, entity_id).unwrap_or_default();
+    if required && rows.is_empty() {
+        return Err(AppError::Internal("period total is not available".into()));
+    }
+    Ok(rows)
+}
+
+fn hourly_total(rows: &[&StatRow], mut previous_sum: f64) -> Option<f64> {
+    let mut rows = rows.to_vec();
+    rows.sort_by_key(|row| (row.start, row.end));
+    let mut total = 0.0;
+    for row in rows {
+        if let Some(change) = row.change {
+            total += change;
+            if let Some(sum) = row.sum {
+                previous_sum = sum;
+            } else {
+                previous_sum += change;
+            }
+        } else {
+            let sum = row.sum?;
+            let difference = sum - previous_sum;
+            if difference >= 0.0 {
+                total += difference;
+            } else {
+                total += sum.max(0.0);
+            }
+            previous_sum = sum;
+        }
+    }
+    total.is_finite().then_some(total)
+}
+
+fn hourly_replacement_ok(row: &StatRow, hourly: &[StatRow], daily: &[StatRow]) -> bool {
+    let rows: Vec<&StatRow> = hourly
+        .iter()
+        .filter(|h| h.start >= row.start && h.start < row.end)
+        .collect();
+    if rows.is_empty() || rows.iter().any(|h| !usable(h)) {
+        return false;
+    }
+    if let Some(change) = row.change {
+        if rows.iter().all(|h| h.change.is_some()) {
+            let sum: f64 = rows.iter().filter_map(|h| h.change).sum();
+            if (sum - change).abs() > 1e-6 * (1.0 + change.abs()) {
+                return false;
+            }
+        } else {
+            let baseline =
+                numeric_baseline(daily, row.start).or_else(|| match (row.sum, row.change) {
+                    (Some(sum), Some(change)) => Some((sum - change).max(0.0)),
+                    _ => None,
+                });
+            let Some(baseline) = baseline else {
+                return false;
+            };
+            let Some(actual) = hourly_total(&rows, baseline) else {
+                return false;
+            };
+            if (actual - change).abs() > 1e-6 * (1.0 + change.abs()) {
+                return false;
+            }
+        }
+    } else if let Some(daily_sum) = row.sum {
+        let Some(baseline) = numeric_baseline(daily, row.start) else {
+            return false;
+        };
+        let difference = daily_sum - baseline;
+        let expected = if difference >= 0.0 {
+            difference
+        } else {
+            daily_sum.max(0.0)
+        };
+        let Some(actual) = hourly_total(&rows, baseline) else {
+            return false;
+        };
+        if (actual - expected).abs() > 1e-6 * (1.0 + expected.abs()) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    if let Some(daily_sum) = row.sum {
+        if let Some(last) = rows.iter().max_by_key(|h| h.end) {
+            if let Some(hour_sum) = last.sum {
+                if (hour_sum - daily_sum).abs() > 1e-6 * (1.0 + daily_sum.abs()) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn intervals_cover(regions: &[(i64, i64)], start: i64, end: i64) -> bool {
+    if end <= start {
+        return true;
+    }
+    let mut sorted = regions.to_vec();
+    sorted.sort_unstable();
+    let mut cursor = start;
+    for (s, e) in sorted {
+        if e <= cursor {
+            continue;
+        }
+        if s > cursor {
+            return false;
+        }
+        cursor = cursor.max(e);
+        if cursor >= end {
+            return true;
+        }
+    }
+    false
+}
+
+/// Fetch daily statistics for the full cycle, plus hourly statistics for the
+/// recent hours and each local day that contains a UTC boundary. Daily rows
+/// are replaced only when hourly rows within that row account for its change.
+async fn cycle_statistics(
+    url: &str,
+    token: &str,
+    entity_id: &str,
+    window: &CycleWindow,
+    now: i64,
+) -> Result<(Vec<StatRow>, i64, Vec<i64>), AppError> {
+    let daily = fetch_stat_rows(
+        url,
+        token,
+        entity_id,
+        window.previous_start - BASELINE_SECONDS,
+        now,
+        "day",
+        false,
+    )
+    .await?;
+    let usable_cutoff = |rows: &[StatRow]| {
+        rows.iter()
+            .filter(|row| usable(row) && row.start >= window.current_start && row.end <= now)
+            .map(|row| row.end)
+            .max()
+    };
+    let recent_start = daily
+        .iter()
+        .filter(|row| row.end > now - 2 * DAY_SECONDS && row.start < now)
+        .map(|row| row.start.min(now - 2 * DAY_SECONDS))
+        .min()
+        .unwrap_or(now - 2 * DAY_SECONDS);
+    let recent = (recent_start, now);
+    let mut requests = vec![recent];
+    let mut fetched = vec![recent];
+    let mut hourly_rows =
+        fetch_stat_rows(url, token, entity_id, recent.0, recent.1, "hour", false).await?;
+    let mut cutoff = usable_cutoff(&hourly_rows);
+    if cutoff.is_none() {
+        if let Some(day) = daily
+            .iter()
+            .filter(|row| row.end <= now && usable(row))
+            .max_by_key(|row| row.end)
+        {
+            let region = (day.start, day.end.min(now));
+            if region.1 > region.0 {
+                let extra =
+                    fetch_stat_rows(url, token, entity_id, region.0, region.1, "hour", false)
+                        .await?;
+                hourly_rows.extend(extra);
+                fetched.push(region);
+                cutoff = usable_cutoff(&hourly_rows);
+            }
+        }
+    }
+    let cutoff =
+        cutoff.ok_or_else(|| AppError::Internal("period total is not available".into()))?;
+    let elapsed = cutoff - window.current_start;
+    let current_cycle_seconds = window.current_end - window.current_start;
+    let previous_cycle_seconds = window.current_start - window.previous_start;
+    let seasonal_elapsed = elapsed < previous_cycle_seconds
+        || (elapsed == previous_cycle_seconds && previous_cycle_seconds == current_cycle_seconds);
+    let mut boundaries = vec![window.previous_start, window.current_start];
+    if seasonal_elapsed && elapsed > 0 {
+        boundaries.push((window.previous_start + elapsed).min(window.current_start));
+    }
+    let mut boundary_rows: Vec<(StatRow, Vec<i64>)> = Vec::new();
+    let mut failed_boundaries = Vec::new();
+    for &t in &boundaries {
+        if daily.iter().any(|row| row.start == t || row.end == t) {
+            continue;
+        }
+        if let Some(row) = daily_row_containing(&daily, t) {
+            if let Some((_, ts)) = boundary_rows
+                .iter_mut()
+                .find(|(r, _)| r.start == row.start && r.end == row.end)
+            {
+                ts.push(t);
+            } else {
+                boundary_rows.push((*row, vec![t]));
+            }
+            if !requests
+                .iter()
+                .any(|(s, e)| row.start >= *s && row.end <= *e)
+            {
+                requests.push((row.start, row.end.min(now)));
+            }
+        } else {
+            let has_baseline = numeric_baseline(&daily, t).is_some()
+                || hourly_rows.iter().any(|h| usable(h) && h.end <= t);
+            let has_future = hourly_rows.iter().any(|h| usable(h) && h.start >= t)
+                || daily.iter().any(|row| usable(row) && row.start >= t);
+            if !(has_baseline && has_future) {
+                failed_boundaries.push(t);
+            }
+        }
+    }
+    requests.sort_unstable();
+    requests.dedup();
+    for &(start, end) in &requests {
+        if end <= start || fetched.iter().any(|(s, e)| start >= *s && end <= *e) {
+            continue;
+        }
+        match fetch_stat_rows(url, token, entity_id, start, end, "hour", false).await {
+            Ok(rows) => {
+                hourly_rows.extend(rows);
+                fetched.push((start, end));
+            }
+            Err(_) => {
+                for (row, ts) in &boundary_rows {
+                    if row.start < end && row.end > start {
+                        failed_boundaries.extend(ts.iter().copied());
+                    }
+                }
+            }
+        }
+    }
+    hourly_rows.sort_by_key(|row| (row.start, row.end));
+    hourly_rows.dedup_by(|a, b| a.start == b.start && a.end == b.end);
+    if daily.is_empty() {
+        if !intervals_cover(&fetched, window.current_start, cutoff) {
+            failed_boundaries.push(window.current_start);
+        }
+        if !intervals_cover(&fetched, window.previous_start, window.current_start) {
+            failed_boundaries.push(window.previous_start);
+        }
+        if seasonal_elapsed && elapsed > 0 {
+            let previous_to_date_end = (window.previous_start + elapsed).min(window.current_start);
+            if !intervals_cover(&fetched, window.previous_start, previous_to_date_end) {
+                failed_boundaries.push(window.previous_start);
+            }
+        }
+    }
+    let mut replaced_daily = Vec::new();
+    let mut kept_daily: Vec<(i64, i64)> = Vec::new();
+    for row in &daily {
+        if row.end > now || row.start < window.previous_start - BASELINE_SECONDS {
+            continue;
+        }
+        if hourly_replacement_ok(row, &hourly_rows, &daily) {
+            replaced_daily.push((row.start, row.end));
+        } else {
+            kept_daily.push((row.start, row.end));
+            if row.start < cutoff && cutoff <= row.end {
+                failed_boundaries.push(cutoff);
+            } else if let Some((_, ts)) = boundary_rows
+                .iter()
+                .find(|(r, _)| r.start == row.start && r.end == row.end)
+            {
+                failed_boundaries.extend(ts.iter().copied());
+            }
+        }
+    }
+    hourly_rows.retain(|h| {
+        !kept_daily
+            .iter()
+            .any(|(s, e)| h.start >= *s && h.start < *e)
+    });
+    if !hourly_rows.iter().any(|h| h.end == cutoff && usable(h)) {
+        return Err(AppError::Internal("period total is not available".into()));
+    }
+    Ok((
+        combine_cycle_rows(daily, &replaced_daily, hourly_rows),
+        cutoff,
+        failed_boundaries,
+    ))
 }
 
 /// Billing-period totals for one entity bound in this dashboard, for a viewer
@@ -277,17 +681,8 @@ pub async fn dashboard_cycle<A: crate::live::ActionPrincipal + ?Sized>(
     };
     let now = OffsetDateTime::now_utc().unix_timestamp();
     let window = cycle_window(cycle_start, now)?;
-    let statistics = connector::fetch_statistics(
-        &url,
-        token.as_str(),
-        &entity_id,
-        window.previous_start - BASELINE_SECONDS,
-        now,
-        "hour",
-        &["change", "sum"],
-    )
-    .await
-    .map_err(|_| AppError::Internal("Home Assistant statistics request failed".into()))?;
+    let (rows, cutoff, failed_boundaries) =
+        cycle_statistics(&url, token.as_str(), &entity_id, &window, now).await?;
     // Revalidate the exact session/account after Home Assistant answered, then
     // check current visibility (role, selection, kind) before returning data.
     let fresh_user = crate::live::revalidate_principal(state, actor).await?;
@@ -297,7 +692,7 @@ pub async fn dashboard_cycle<A: crate::live::ActionPrincipal + ?Sized>(
     {
         return Err(forbidden());
     }
-    let numbers = compute_cycle(&window, &statistics, &entity_id, now)
+    let numbers = compute_cycle_rows(&window, &rows, now, cutoff, &failed_boundaries)
         .ok_or_else(|| AppError::Internal("period total is not available".into()))?;
     Ok(json!({
         "previous_to_date": numbers.previous_to_date,
@@ -327,6 +722,15 @@ mod tests {
             "change": change,
             "sum": sum
         })
+    }
+
+    fn srow(start: i64, end: i64, change: Option<f64>, sum: Option<f64>) -> StatRow {
+        StatRow {
+            start,
+            end,
+            change,
+            sum,
+        }
     }
 
     fn full_year_rows(
@@ -664,5 +1068,211 @@ mod tests {
         let cycle_seconds = window.current_end - window.current_start;
         let expected = Some(5.0 * cycle_seconds as f64 / (12 * 3600) as f64);
         assert_eq!(numbers.prediction, expected);
+    }
+    #[test]
+    fn mixed_change_and_sum_rows_do_not_double_count_or_break_on_reset() {
+        let rows = vec![
+            srow(0, 10, Some(0.0), Some(100.0)),
+            srow(10, 20, Some(10.0), None),
+            srow(20, 30, None, Some(125.0)),
+        ];
+        assert_eq!(window_total(&rows, 10, 30), Some(25.0));
+        let reset = vec![
+            srow(0, 10, Some(0.0), Some(100.0)),
+            srow(10, 20, Some(10.0), None),
+            srow(20, 30, None, Some(5.0)),
+        ];
+        assert_eq!(window_total(&reset, 10, 30), Some(15.0));
+    }
+
+    #[test]
+    fn null_only_measurements_are_unavailable_not_zero() {
+        let rows = vec![
+            srow(0, 10, Some(0.0), Some(100.0)),
+            srow(10, 20, None, None),
+        ];
+        assert_eq!(window_total(&rows, 10, 20), None);
+        let no_rows = vec![srow(0, 10, Some(0.0), Some(100.0))];
+        assert_eq!(window_total(&no_rows, 10, 20), Some(0.0));
+    }
+
+    #[test]
+    fn earlier_numeric_baseline_is_used_when_latest_baseline_is_null() {
+        let rows = vec![
+            srow(0, 10, Some(50.0), Some(50.0)),
+            srow(10, 20, Some(0.0), None),
+            srow(20, 30, Some(5.0), Some(5.0)),
+        ];
+        assert_eq!(window_total(&rows, 20, 30), Some(5.0));
+    }
+
+    #[test]
+    fn pre_window_change_only_row_advances_baseline() {
+        let rows = vec![
+            srow(0, 10, Some(0.0), Some(100.0)),
+            srow(10, 20, Some(10.0), None),
+            srow(20, 30, None, Some(125.0)),
+        ];
+        assert_eq!(window_total(&rows, 20, 30), Some(15.0));
+    }
+
+    #[test]
+    fn fractional_utc_offset_uses_hourly_start_membership() {
+        // Local midnight at UTC+05:30 is 18:30 UTC; the day contains 24
+        // hourly rows by start, including the last hour that ends after the day.
+        let day_start = 18 * 3600 + 30 * 60;
+        let day_end = day_start + 86400;
+        let previous = srow(-86400, 0, Some(0.0), Some(0.0));
+        let day = srow(day_start, day_end, Some(24.0), Some(24.0));
+        let mut hourly = Vec::new();
+        let mut sum = 0.0;
+        for hour in 0..24 {
+            let start = day_start + 1800 + hour * 3600;
+            sum += 1.0;
+            hourly.push(srow(start, start + 3600, Some(1.0), Some(sum)));
+        }
+        // Nonzero crossing hour starts before this local day and belongs to
+        // the previous local day, so it must not be counted in this day.
+        hourly.push(srow(
+            day_start - 1800,
+            day_start + 1800,
+            Some(5.0),
+            Some(5.0),
+        ));
+        assert!(hourly_replacement_ok(&day, &hourly, &[previous, day]));
+        let combined = combine_cycle_rows(vec![previous, day], &[(day_start, day_end)], hourly);
+        let inside: Vec<&StatRow> = combined
+            .iter()
+            .filter(|row| row.start >= day_start && row.start < day_end && row.change.is_some())
+            .collect();
+        assert_eq!(inside.len(), 24);
+        assert_eq!(
+            inside.iter().filter_map(|row| row.change).sum::<f64>(),
+            24.0
+        );
+        assert!(combined
+            .iter()
+            .any(|row| row.start == day_start - 1800 && row.change == Some(5.0)));
+    }
+
+    #[test]
+    fn conflicting_ending_sum_rejects_hourly_replacement() {
+        let prior = srow(-86400, 0, Some(0.0), Some(0.0));
+        let day = srow(0, 86400, Some(10.0), Some(5.0));
+        let hourly = (0..24)
+            .map(|h| {
+                srow(
+                    h * 3600,
+                    (h + 1) * 3600,
+                    Some(10.0 / 24.0),
+                    Some(100.0 + (h + 1) as f64 * (10.0 / 24.0)),
+                )
+            })
+            .collect::<Vec<_>>();
+        let daily = vec![prior, day];
+        assert!(!hourly_replacement_ok(&day, &hourly, &daily));
+    }
+
+    #[test]
+    fn complete_change_history_needs_no_daily_baseline() {
+        let day = srow(0, 86400, Some(24.0), None);
+        let hourly = (0..24)
+            .map(|h| srow(h * 3600, (h + 1) * 3600, Some(1.0), Some((h + 1) as f64)))
+            .collect::<Vec<_>>();
+        assert!(hourly_replacement_ok(
+            &day,
+            &hourly,
+            std::slice::from_ref(&day)
+        ));
+    }
+
+    #[test]
+    fn partial_or_inconsistent_hourly_replacement_is_rejected() {
+        let day = srow(0, 86400, Some(24.0), Some(24.0));
+        let prior = srow(-86400, 0, Some(0.0), Some(0.0));
+        let daily = vec![prior, day];
+        assert!(!hourly_replacement_ok(
+            &day,
+            &[srow(0, 3600, Some(1.0), Some(1.0))],
+            &daily
+        ));
+        let flat = srow(86400, 172800, Some(0.0), Some(24.0));
+        let daily = vec![day, flat];
+        assert!(hourly_replacement_ok(
+            &flat,
+            &[srow(86400, 90000, Some(0.0), Some(24.0))],
+            &daily
+        ));
+        // A sum-only hour with a consistent cumulative sum is valid.
+        let mixed = srow(172800, 259200, Some(24.0), Some(48.0));
+        let daily = vec![flat, mixed];
+        let hourly = vec![
+            srow(172800, 176400, Some(1.0), Some(25.0)),
+            srow(176400, 180000, None, Some(26.0)),
+        ];
+        let rest = (2..24)
+            .map(|h| {
+                srow(
+                    172800 + h * 3600,
+                    172800 + (h + 1) * 3600,
+                    Some(1.0),
+                    Some(26.0 + (h - 1) as f64),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut all = hourly;
+        all.extend(rest);
+        assert!(hourly_replacement_ok(&mixed, &all, &daily));
+        // Null-only hourly rows invalidate the proposed replacement.
+        let mut with_null = all.clone();
+        with_null.push(srow(259200, 262800, None, None));
+        let next = srow(259200, 345600, Some(24.0), Some(72.0));
+        let daily = vec![mixed, next];
+        assert!(!hourly_replacement_ok(&next, &with_null, &daily));
+    }
+
+    #[test]
+    fn verified_cutoff_overrides_later_retained_daily_row() {
+        let now = at(2026, 6, 14, 6);
+        let window = cycle_window("06-13", now).unwrap();
+        let rows = vec![
+            srow(
+                window.previous_start - 3600,
+                window.previous_start,
+                Some(0.0),
+                Some(0.0),
+            ),
+            srow(
+                window.previous_start,
+                window.current_start,
+                Some(100.0),
+                Some(100.0),
+            ),
+            srow(window.current_start, now - 3600, Some(10.0), Some(10.0)),
+            srow(window.current_start, now, Some(999.0), Some(999.0)),
+        ];
+        let numbers = compute_cycle_rows(&window, &rows, now, now - 3600, &[]).unwrap();
+        assert_eq!(numbers.current, 10.0);
+    }
+
+    #[test]
+    fn utc_boundary_replaces_local_daily_row_with_hourly_rows() {
+        // Local midnight at UTC+2 for a boundary at t=100000: daily row spans
+        // two hours before the UTC boundary and 22 hours after it.
+        let t = 100_000i64;
+        let daily = vec![
+            srow(t - 2 * 3600 - 86400, t - 2 * 3600, Some(1.0), Some(1.0)),
+            srow(t - 2 * 3600, t + 22 * 3600, Some(22.0), Some(23.0)),
+            srow(t + 22 * 3600, t + 46 * 3600, Some(1.0), Some(24.0)),
+        ];
+        let hourly = vec![
+            srow(t - 3600, t, Some(0.5), Some(2.5)),
+            srow(t, t + 3600, Some(3.0), Some(5.5)),
+            srow(t + 3600, t + 2 * 3600, Some(4.0), Some(9.5)),
+        ];
+        let combined = combine_cycle_rows(daily, &[(t - 2 * 3600, t + 22 * 3600)], hourly);
+        // Consumption from UTC boundary to two hours later includes both hourly
+        // changes after t and excludes the daily row's pre-boundary 2 hours.
+        assert_eq!(window_total(&combined, t, t + 2 * 3600), Some(7.0));
     }
 }

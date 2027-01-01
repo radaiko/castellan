@@ -29,9 +29,33 @@ const HTML: &str = "<div data-castellan-widget=\"cycle\" data-castellan-entity=\
 #[derive(Default)]
 struct MockCycle {
     stats: Option<Value>,
+    daily: Option<Value>,
+    hourly: Option<Value>,
+    fail_hourly_at: Option<i64>,
     mutation: Option<String>,
     pool: Option<SqlitePool>,
     commands: Vec<Value>,
+}
+
+fn filter_stats(value: &Value, start: i64, end: i64) -> Value {
+    let mut out = serde_json::Map::new();
+    if let Some(obj) = value.as_object() {
+        for (entity, rows) in obj {
+            let kept: Vec<Value> = rows
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|row| {
+                    let row_start = row.get("start").and_then(Value::as_i64).unwrap_or(0) / 1000;
+                    let row_end = row.get("end").and_then(Value::as_i64).unwrap_or(0) / 1000;
+                    row_end > start && row_start < end
+                })
+                .cloned()
+                .collect();
+            out.insert(entity.clone(), Value::Array(kept));
+        }
+    }
+    Value::Object(out)
 }
 
 fn text_response(value: Value) -> Message {
@@ -78,10 +102,31 @@ async fn handle_ws(mut socket: WebSocket, mock: Arc<Mutex<MockCycle>>) {
             }
             Some("recorder/statistics_during_period") if authed => {
                 let id = value.get("id").and_then(Value::as_u64).unwrap_or(0);
+                let start = value
+                    .get("start_time")
+                    .and_then(Value::as_str)
+                    .and_then(|raw| OffsetDateTime::parse(raw, &Rfc3339).ok())
+                    .map(|at| at.unix_timestamp())
+                    .unwrap_or(0);
+                let end = value
+                    .get("end_time")
+                    .and_then(Value::as_str)
+                    .and_then(|raw| OffsetDateTime::parse(raw, &Rfc3339).ok())
+                    .map(|at| at.unix_timestamp())
+                    .unwrap_or(i64::MAX);
                 let (stats, mutation, pool) = {
                     let mut mock = mock.lock().unwrap();
                     mock.commands.push(value.clone());
-                    (mock.stats.clone(), mock.mutation.take(), mock.pool.clone())
+                    let chosen = match value.get("period").and_then(Value::as_str) {
+                        Some("day") => mock.daily.clone().or_else(|| mock.stats.clone()),
+                        Some("hour") => mock.hourly.clone().or_else(|| mock.stats.clone()),
+                        _ => mock.stats.clone(),
+                    };
+                    (
+                        chosen.map(|stats| filter_stats(&stats, start, end)),
+                        mock.mutation.take(),
+                        mock.pool.clone(),
+                    )
                 };
                 if let (Some(sql), Some(pool)) = (mutation, pool) {
                     sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -89,14 +134,28 @@ async fn handle_ws(mut socket: WebSocket, mock: Arc<Mutex<MockCycle>>) {
                         .await
                         .unwrap();
                 }
-                let reply = match stats {
-                    Some(result) => json!({
-                        "id": id, "type": "result", "success": true, "result": result
-                    }),
-                    None => json!({
+                let failed_request = {
+                    let mock = mock.lock().unwrap();
+                    value.get("period").and_then(Value::as_str) == Some("hour")
+                        && mock
+                            .fail_hourly_at
+                            .is_some_and(|at| start <= at && at <= end)
+                };
+                let reply = if failed_request {
+                    json!({
                         "id": id, "type": "result", "success": false,
-                        "error": { "code": "unknown_error", "message": "no statistics" }
-                    }),
+                        "error": { "code": "timeout", "message": "simulated timeout" }
+                    })
+                } else {
+                    match stats {
+                        Some(result) => json!({
+                            "id": id, "type": "result", "success": true, "result": result
+                        }),
+                        None => json!({
+                            "id": id, "type": "result", "success": false,
+                            "error": { "code": "unknown_error", "message": "no statistics" }
+                        }),
+                    }
                 };
                 if socket.send(text_response(reply)).await.is_err() {
                     return;
@@ -289,6 +348,241 @@ async fn cycle_needs_a_bound_entity_a_valid_start_and_a_bucket_role() {
     assert!(f.mock.lock().unwrap().commands.is_empty());
 }
 
+fn shifted_daily_and_hourly(cycle_start: &str) -> (i64, i64, Value, Value) {
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let window = cycle_window(cycle_start, now).unwrap();
+    let anchor = window.previous_start - 2 * 3600; // local midnight at UTC-2
+    let mut daily = Vec::new();
+    let mut hourly = Vec::new();
+    let mut day = anchor;
+    let mut day_sum = 0.0;
+    while day < now + 86400 {
+        let completed = day + 86400 <= now;
+        let base_sum = day_sum;
+        if completed {
+            day_sum += 24.0;
+            daily.push(json!({
+                "start": day * 1000, "end": (day + 86400) * 1000,
+                "change": 24.0, "sum": day_sum
+            }));
+        }
+        for hour in 0..24 {
+            let start = day + hour * 3600;
+            if start >= now || (completed && start + 3600 > now) {
+                break;
+            }
+            hourly.push(json!({
+                "start": start * 1000, "end": (start + 3600) * 1000,
+                "change": 1.0, "sum": base_sum + (hour + 1) as f64
+            }));
+        }
+        day += 86400;
+    }
+    let cutoff = hourly
+        .iter()
+        .filter_map(|row| row["end"].as_i64())
+        .map(|ms| ms / 1000)
+        .filter(|end| *end <= now)
+        .max()
+        .unwrap();
+    (
+        now,
+        cutoff,
+        json!({ "sensor.gas": daily }),
+        json!({ "sensor.gas": hourly }),
+    )
+}
+
+#[tokio::test]
+async fn sparse_recent_hourly_falls_back_without_double_counting() {
+    let start = test_cycle_start();
+    let (now, _cutoff, daily, hourly) = shifted_daily_and_hourly(&start);
+    let recent_bound = now - 2 * 86400;
+    let filtered: Vec<Value> = hourly["sensor.gas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["end"].as_i64().unwrap() / 1000 <= recent_bound)
+        .cloned()
+        .collect();
+    let daily_filtered: Vec<Value> = daily["sensor.gas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["end"].as_i64().unwrap() / 1000 <= recent_bound)
+        .cloned()
+        .collect();
+    let f = fixture_with(MockCycle {
+        daily: Some(json!({ "sensor.gas": daily_filtered })),
+        hourly: Some(json!({ "sensor.gas": filtered })),
+        ..Default::default()
+    })
+    .await;
+    f.allow_viewer().await;
+    let out = f.cycle(HTML, "sensor.gas", &start).await.unwrap();
+    let window = cycle_window(&start, now).unwrap();
+    let fallback_day = daily_filtered
+        .iter()
+        .max_by_key(|row| row["end"].as_i64().unwrap())
+        .unwrap();
+    let fallback_start = fallback_day["start"].as_i64().unwrap() / 1000;
+    let fallback_end = fallback_day["end"].as_i64().unwrap() / 1000;
+    let expected_current = (fallback_end - window.current_start) as f64 / 3600.0;
+    let expected_previous = (window.current_start - window.previous_start) as f64 / 3600.0;
+    assert_eq!(out["current"], expected_current);
+    assert_eq!(out["previous"], expected_previous);
+    assert_eq!(out["previous_to_date"], expected_current);
+    assert_eq!(out["prediction"], expected_previous);
+    let fetches = f
+        .mock
+        .lock()
+        .unwrap()
+        .commands
+        .iter()
+        .filter(|command| {
+            if command["period"] != "hour" {
+                return false;
+            }
+            let start = OffsetDateTime::parse(command["start_time"].as_str().unwrap(), &Rfc3339)
+                .unwrap()
+                .unix_timestamp();
+            let end = OffsetDateTime::parse(command["end_time"].as_str().unwrap(), &Rfc3339)
+                .unwrap()
+                .unix_timestamp();
+            start == fallback_start && end == fallback_end
+        })
+        .count();
+    assert_eq!(fetches, 1);
+}
+
+#[tokio::test]
+async fn first_cycle_day_with_only_hourly_coverage_is_available() {
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let today = OffsetDateTime::from_unix_timestamp(now).unwrap().date();
+    let date = format!("{:02}-{:02}", u8::from(today.month()), today.day());
+    // Skip at the exact UTC midnight; the test needs at least one hour elapsed.
+    if now % 86400 < 3600 {
+        return;
+    }
+    let window = cycle_window(&date, now).unwrap();
+    let cutoff = (now / 3600) * 3600;
+    let mut hourly = Vec::new();
+    let local_start = window.current_start - 2 * 3600;
+    let mut at = local_start;
+    let mut sum = 0.0;
+    while at < cutoff {
+        sum += 1.0;
+        hourly.push(json!({
+            "start": at * 1000, "end": (at + 3600) * 1000,
+            "change": 1.0, "sum": sum
+        }));
+        at += 3600;
+    }
+    let daily = json!({ "sensor.gas": [json!({
+        "start": (local_start - 86400) * 1000,
+        "end": local_start * 1000,
+        "change": 24.0, "sum": 24.0
+    })]});
+    let f = fixture_with(MockCycle {
+        daily: Some(daily),
+        hourly: Some(json!({ "sensor.gas": hourly })),
+        ..Default::default()
+    })
+    .await;
+    f.allow_viewer().await;
+    let out = f.cycle(HTML, "sensor.gas", &date).await.unwrap();
+    assert_eq!(
+        out["current"],
+        (cutoff - window.current_start) as f64 / 3600.0
+    );
+}
+
+#[tokio::test]
+async fn first_day_with_empty_daily_and_complete_hourly_is_available() {
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let today = OffsetDateTime::from_unix_timestamp(now).unwrap().date();
+    let date = format!("{:02}-{:02}", u8::from(today.month()), today.day());
+    if now % 86400 < 2 * 3600 {
+        return;
+    }
+    let window = cycle_window(&date, now).unwrap();
+    let hourly = json!({ "sensor.gas": [
+        json!({"start": (window.current_start - 3600) * 1000,
+               "end": window.current_start * 1000, "change": 0.0, "sum": 100.0}),
+        json!({"start": window.current_start * 1000,
+               "end": (window.current_start + 3600) * 1000, "change": 5.0, "sum": 105.0}),
+        json!({"start": (window.current_start + 3600) * 1000,
+               "end": (window.current_start + 7200) * 1000, "change": 3.0, "sum": 108.0})
+    ]});
+    let f = fixture_with(MockCycle {
+        daily: Some(json!({ "sensor.gas": [] })),
+        hourly: Some(hourly),
+        ..Default::default()
+    })
+    .await;
+    f.allow_viewer().await;
+    let out = f.cycle(HTML, "sensor.gas", &date).await.unwrap();
+    assert_eq!(out["current"], 8.0);
+    assert!(out["previous"].is_null(), "{out}");
+    assert!(out["previous_to_date"].is_null(), "{out}");
+    assert!(out["prediction"].is_null(), "{out}");
+}
+
+#[tokio::test]
+async fn shifted_local_midnight_uses_hourly_boundaries_and_daily_interior() {
+    let start = test_cycle_start();
+    let (now, cutoff, daily, hourly) = shifted_daily_and_hourly(&start);
+    let window = cycle_window(&start, now).unwrap();
+    let f = fixture_with(MockCycle {
+        daily: Some(daily),
+        hourly: Some(hourly),
+        ..Default::default()
+    })
+    .await;
+    f.allow_viewer().await;
+    let out = f.cycle(HTML, "sensor.gas", &start).await.unwrap();
+    let expected_current = (cutoff - window.current_start) as f64 / 3600.0;
+    let expected_previous = (window.current_start - window.previous_start) as f64 / 3600.0;
+    assert_eq!(out["current"], expected_current);
+    assert_eq!(out["previous"], expected_previous);
+    assert_eq!(out["previous_to_date"], expected_current);
+    assert_eq!(out["prediction"], expected_previous);
+
+    let commands = f.mock.lock().unwrap().commands.clone();
+    assert!(commands.iter().any(|c| c["period"] == "day"));
+    assert!(commands.iter().any(|c| c["period"] == "hour"));
+    // Every hourly request should cover only a small boundary/recent region.
+    for command in commands.iter().filter(|c| c["period"] == "hour") {
+        let start =
+            OffsetDateTime::parse(command["start_time"].as_str().unwrap(), &Rfc3339).unwrap();
+        let end = OffsetDateTime::parse(command["end_time"].as_str().unwrap(), &Rfc3339).unwrap();
+        assert!((end - start).whole_seconds() <= 4 * 86400);
+    }
+}
+
+#[tokio::test]
+async fn missing_previous_hourly_boundary_keeps_current_and_nulls_comparison() {
+    let start = test_cycle_start();
+    let (now, cutoff, daily, hourly) = shifted_daily_and_hourly(&start);
+    let window = cycle_window(&start, now).unwrap();
+    let f = fixture_with(MockCycle {
+        daily: Some(daily),
+        hourly: Some(hourly),
+        fail_hourly_at: Some(window.previous_start),
+        ..Default::default()
+    })
+    .await;
+    f.allow_viewer().await;
+    let out = f.cycle(HTML, "sensor.gas", &start).await.unwrap();
+    assert_eq!(
+        out["current"],
+        (cutoff - window.current_start) as f64 / 3600.0
+    );
+    assert!(out["previous"].is_null(), "{out}");
+    assert!(out["previous_to_date"].is_null(), "{out}");
+    assert!(out["prediction"].is_null(), "{out}");
+}
+
 #[tokio::test]
 async fn cycle_totals_use_statistics_changes_and_leak_only_numbers() {
     let start = test_cycle_start();
@@ -319,17 +613,28 @@ async fn cycle_totals_use_statistics_changes_and_leak_only_numbers() {
     assert!(!text.contains("attributes"));
 
     let mock = f.mock.lock().unwrap();
-    assert_eq!(mock.commands.len(), 1);
-    let command = &mock.commands[0];
-    assert_eq!(command["type"], "recorder/statistics_during_period");
-    assert_eq!(command["statistic_ids"], json!(["sensor.gas"]));
-    assert_eq!(command["period"], "hour");
-    assert_eq!(command["types"], json!(["change", "sum"]));
-    let sent_start =
-        OffsetDateTime::parse(command["start_time"].as_str().unwrap(), &Rfc3339).unwrap();
-    let sent_end = OffsetDateTime::parse(command["end_time"].as_str().unwrap(), &Rfc3339).unwrap();
-    assert_eq!(sent_start.unix_timestamp(), previous_start - 3600);
+    assert!(
+        mock.commands.len() >= 2,
+        "expected daily plus hourly requests"
+    );
+    assert!(mock.commands.iter().all(|command| {
+        command["type"] == "recorder/statistics_during_period"
+            && command["statistic_ids"] == json!(["sensor.gas"])
+            && command["types"] == json!(["change", "sum"])
+    }));
+    let day = mock
+        .commands
+        .iter()
+        .find(|command| command["period"] == "day")
+        .expect("daily request");
+    let sent_start = OffsetDateTime::parse(day["start_time"].as_str().unwrap(), &Rfc3339).unwrap();
+    let sent_end = OffsetDateTime::parse(day["end_time"].as_str().unwrap(), &Rfc3339).unwrap();
+    assert_eq!(sent_start.unix_timestamp(), previous_start - 2 * 86400);
     assert!((sent_end.unix_timestamp() - now).abs() <= 5);
+    assert!(mock
+        .commands
+        .iter()
+        .any(|command| command["period"] == "hour"));
 }
 
 #[tokio::test]
@@ -375,7 +680,7 @@ async fn cycle_rejects_when_data_is_unavailable() {
     f.allow_viewer().await;
     let err = f.cycle(HTML, "sensor.gas", &start).await;
     assert!(matches!(err, Err(AppError::Internal(_))), "{err:?}");
-    assert_eq!(f.mock.lock().unwrap().commands.len(), 1);
+    assert!(!f.mock.lock().unwrap().commands.is_empty());
 }
 
 #[tokio::test]
@@ -430,7 +735,7 @@ async fn cycle_rejects_after_session_revocation_or_role_demotion() {
             ),
             _ => assert!(matches!(result, Err(AppError::Forbidden(_))), "{result:?}"),
         }
-        assert_eq!(f.mock.lock().unwrap().commands.len(), 1);
+        assert!(!f.mock.lock().unwrap().commands.is_empty());
     }
 }
 
