@@ -358,6 +358,7 @@ fn shifted_daily_and_hourly(cycle_start: &str) -> (i64, i64, Value, Value) {
     let mut day_sum = 0.0;
     while day < now + 86400 {
         let completed = day + 86400 <= now;
+        let base_sum = day_sum;
         if completed {
             day_sum += 24.0;
             daily.push(json!({
@@ -372,7 +373,7 @@ fn shifted_daily_and_hourly(cycle_start: &str) -> (i64, i64, Value, Value) {
             }
             hourly.push(json!({
                 "start": start * 1000, "end": (start + 3600) * 1000,
-                "change": 1.0, "sum": day_sum + (hour + 1) as f64
+                "change": 1.0, "sum": base_sum + (hour + 1) as f64
             }));
         }
         day += 86400;

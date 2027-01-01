@@ -330,9 +330,7 @@ fn combine_cycle_rows(
                 .filter(|row| row.start >= start && row.end <= end)
                 .max_by_key(|row| row.end)
             {
-                if last.sum.is_none() {
-                    last.sum = Some(sum);
-                }
+                last.sum = Some(sum);
             }
         }
     }
@@ -400,29 +398,57 @@ fn hourly_replacement_ok(row: &StatRow, hourly: &[StatRow], daily: &[StatRow]) -
     if rows.is_empty() || rows.iter().any(|h| !usable(h)) {
         return false;
     }
-    let baseline = numeric_baseline(daily, row.start).or_else(|| match (row.sum, row.change) {
-        (Some(sum), Some(change)) => Some((sum - change).max(0.0)),
-        _ => None,
-    });
-    let Some(baseline) = baseline else {
-        return false;
-    };
-    let Some(actual) = hourly_total(&rows, baseline) else {
-        return false;
-    };
-    let expected = if let Some(change) = row.change {
-        change
-    } else if let Some(sum) = row.sum {
-        let difference = sum - baseline;
-        if difference >= 0.0 {
+    if let Some(change) = row.change {
+        if rows.iter().all(|h| h.change.is_some()) {
+            let sum: f64 = rows.iter().filter_map(|h| h.change).sum();
+            if (sum - change).abs() > 1e-6 * (1.0 + change.abs()) {
+                return false;
+            }
+        } else {
+            let baseline =
+                numeric_baseline(daily, row.start).or_else(|| match (row.sum, row.change) {
+                    (Some(sum), Some(change)) => Some((sum - change).max(0.0)),
+                    _ => None,
+                });
+            let Some(baseline) = baseline else {
+                return false;
+            };
+            let Some(actual) = hourly_total(&rows, baseline) else {
+                return false;
+            };
+            if (actual - change).abs() > 1e-6 * (1.0 + change.abs()) {
+                return false;
+            }
+        }
+    } else if let Some(daily_sum) = row.sum {
+        let Some(baseline) = numeric_baseline(daily, row.start) else {
+            return false;
+        };
+        let difference = daily_sum - baseline;
+        let expected = if difference >= 0.0 {
             difference
         } else {
-            sum.max(0.0)
+            daily_sum.max(0.0)
+        };
+        let Some(actual) = hourly_total(&rows, baseline) else {
+            return false;
+        };
+        if (actual - expected).abs() > 1e-6 * (1.0 + expected.abs()) {
+            return false;
         }
     } else {
         return false;
-    };
-    (actual - expected).abs() <= 1e-6 * (1.0 + expected.abs())
+    }
+    if let Some(daily_sum) = row.sum {
+        if let Some(last) = rows.iter().max_by_key(|h| h.end) {
+            if let Some(hour_sum) = last.sum {
+                if (hour_sum - daily_sum).abs() > 1e-6 * (1.0 + daily_sum.abs()) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Fetch daily statistics for the full cycle, plus hourly statistics for the
@@ -1048,6 +1074,37 @@ mod tests {
             srow(20, 30, None, Some(125.0)),
         ];
         assert_eq!(window_total(&rows, 20, 30), Some(15.0));
+    }
+
+    #[test]
+    fn conflicting_ending_sum_rejects_hourly_replacement() {
+        let prior = srow(-86400, 0, Some(0.0), Some(0.0));
+        let day = srow(0, 86400, Some(10.0), Some(5.0));
+        let hourly = (0..24)
+            .map(|h| {
+                srow(
+                    h * 3600,
+                    (h + 1) * 3600,
+                    Some(10.0 / 24.0),
+                    Some(100.0 + (h + 1) as f64 * (10.0 / 24.0)),
+                )
+            })
+            .collect::<Vec<_>>();
+        let daily = vec![prior, day];
+        assert!(!hourly_replacement_ok(&day, &hourly, &daily));
+    }
+
+    #[test]
+    fn complete_change_history_needs_no_daily_baseline() {
+        let day = srow(0, 86400, Some(24.0), None);
+        let hourly = (0..24)
+            .map(|h| srow(h * 3600, (h + 1) * 3600, Some(1.0), Some((h + 1) as f64)))
+            .collect::<Vec<_>>();
+        assert!(hourly_replacement_ok(
+            &day,
+            &hourly,
+            std::slice::from_ref(&day)
+        ));
     }
 
     #[test]
