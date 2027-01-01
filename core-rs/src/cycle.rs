@@ -141,12 +141,13 @@ fn parse_rows(result: &Value, entity_id: &str) -> Option<Vec<StatRow>> {
     Some(parsed)
 }
 
-/// Sum one fully covered window `[start, end)` from contiguous hourly rows.
-/// A baseline row ending at `start` must exist, and the chain must reach `end`
-/// exactly; a gap or missing baseline makes the total unavailable rather than
-/// zero. `change` already handles total_increasing resets; without change
-/// values, `sum` differences from the pre-window baseline are used (a downward
-/// jump is treated as a meter reset).
+/// Total one covered window `[start, end)` from hourly statistics rows.
+/// A pre-window baseline with a numeric `sum` must exist (so a newly installed
+/// meter is not treated as measured zero). Home Assistant statistics have
+/// gaps when a counter did not change, so in-window rows need not be
+/// contiguous; missing intervals add no change. `change` handles
+/// total_increasing resets when every in-window row has it; otherwise `sum`
+/// differences from the baseline are used.
 fn window_total(rows: &[StatRow], start: i64, end: i64) -> Option<f64> {
     if end <= start {
         return None;
@@ -155,38 +156,21 @@ fn window_total(rows: &[StatRow], start: i64, end: i64) -> Option<f64> {
         .iter()
         .filter(|row| row.end <= start)
         .max_by_key(|row| row.end)?;
-    if baseline.end != start {
-        return None;
-    }
     let baseline_sum = baseline.sum?;
-    let mut chain: Vec<&StatRow> = Vec::new();
-    let mut cursor = start;
-    for row in rows {
-        if row.end <= start {
-            continue;
-        }
-        if row.start >= end {
-            break;
-        }
-        if row.start != cursor || row.end > end {
-            return None;
-        }
-        chain.push(row);
-        cursor = row.end;
-        if cursor == end {
-            break;
-        }
+    let in_window: Vec<&StatRow> = rows
+        .iter()
+        .filter(|row| row.start >= start && row.end <= end)
+        .collect();
+    if in_window.is_empty() {
+        return Some(0.0);
     }
-    if cursor != end {
-        return None;
-    }
-    if chain.iter().all(|row| row.change.is_some()) {
-        let total: f64 = chain.iter().filter_map(|row| row.change).sum();
+    if in_window.iter().all(|row| row.change.is_some()) {
+        let total: f64 = in_window.iter().filter_map(|row| row.change).sum();
         return total.is_finite().then_some(total);
     }
     let mut previous_sum = baseline_sum;
     let mut total = 0.0;
-    for row in chain {
+    for row in in_window {
         let sum = row.sum?;
         let difference = sum - previous_sum;
         if difference >= 0.0 {
@@ -206,7 +190,11 @@ fn compute_cycle(
     now: i64,
 ) -> Option<CycleNumbers> {
     let rows = parse_rows(result, entity_id)?;
-    let cutoff = latest_completed_cutoff(window.current_start, now)?;
+    let cutoff = rows
+        .iter()
+        .filter(|row| row.start >= window.current_start && row.end <= now)
+        .map(|row| row.end)
+        .max()?;
     let elapsed = cutoff - window.current_start;
     if elapsed <= 0 {
         return None;
@@ -620,12 +608,42 @@ mod tests {
         assert_eq!(numbers.previous, None);
         assert_eq!(numbers.prediction, None);
 
-        // Partial current coverage (gap after the period start) is unavailable.
+        // Partial current coverage (statistics start after the period start,
+        // with no pre-window baseline) is unavailable.
         let partial_current = json!({ "sensor.gas": [
-            row(window.current_start - 3600, window.current_start, Some(0.0), Some(0.0)),
             row(window.current_start + 3600, window.current_start + 7200, Some(7.0), Some(7.0))
         ]});
         assert!(compute_cycle(&window, &partial_current, "sensor.gas", now).is_none());
+    }
+
+    #[test]
+    fn sparse_statistics_rows_keep_their_changes() {
+        let now = at(2026, 6, 14, 6);
+        let window = cycle_window("06-13", now).unwrap();
+        let rows = vec![
+            row(
+                window.current_start - 3600,
+                window.current_start,
+                Some(0.0),
+                Some(0.0),
+            ),
+            row(
+                window.current_start,
+                window.current_start + 3600,
+                Some(5.0),
+                Some(5.0),
+            ),
+            // gap of three hours (counter unchanged)
+            row(
+                window.current_start + 5 * 3600,
+                window.current_start + 6 * 3600,
+                Some(2.0),
+                Some(7.0),
+            ),
+        ];
+        let numbers =
+            compute_cycle(&window, &json!({ "sensor.gas": rows }), "sensor.gas", now).unwrap();
+        assert_eq!(numbers.current, 7.0);
     }
 
     #[test]
