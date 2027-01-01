@@ -384,7 +384,7 @@ async fn cycle_rejects_partial_current_coverage() {
     let now = OffsetDateTime::now_utc().unix_timestamp();
     let window = cycle_window(&start, now).unwrap();
     let cutoff = window.current_start + ((now - window.current_start) / 3600) * 3600;
-    let mut rows = vec![hourly(window.current_start - 3600, 0.0, 0.0)];
+    let mut rows = Vec::new();
     let mut at = window.current_start + 3600;
     while at < cutoff {
         rows.push(hourly(at, 1.0, 1.0));
