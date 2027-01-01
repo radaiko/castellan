@@ -158,6 +158,7 @@ fn window_total(rows: &[StatRow], start: i64, end: i64) -> Option<f64> {
     if baseline.end != start {
         return None;
     }
+    let baseline_sum = baseline.sum?;
     let mut chain: Vec<&StatRow> = Vec::new();
     let mut cursor = start;
     for row in rows {
@@ -183,7 +184,7 @@ fn window_total(rows: &[StatRow], start: i64, end: i64) -> Option<f64> {
         let total: f64 = chain.iter().filter_map(|row| row.change).sum();
         return total.is_finite().then_some(total);
     }
-    let mut previous_sum = baseline.sum?;
+    let mut previous_sum = baseline_sum;
     let mut total = 0.0;
     for row in chain {
         let sum = row.sum?;
@@ -207,23 +208,38 @@ fn compute_cycle(
     let rows = parse_rows(result, entity_id)?;
     let cutoff = latest_completed_cutoff(window.current_start, now)?;
     let elapsed = cutoff - window.current_start;
-    let previous_to_date_end = (window.previous_start + elapsed).min(window.current_start);
+    if elapsed <= 0 {
+        return None;
+    }
+    let cycle_seconds = window.current_end - window.current_start;
+    let previous_cycle_seconds = window.current_start - window.previous_start;
+    // During a leap year's final day the current elapsed span is longer than
+    // the whole previous cycle, so there is no equal-duration seasonal shape.
+    let seasonal_elapsed = elapsed < previous_cycle_seconds
+        || (elapsed == previous_cycle_seconds && previous_cycle_seconds == cycle_seconds);
     let current = window_total(&rows, window.current_start, cutoff)?;
     let previous = window_total(&rows, window.previous_start, window.current_start);
-    let previous_to_date = window_total(&rows, window.previous_start, previous_to_date_end);
-    let prediction = match (previous, previous_to_date) {
-        (Some(previous), Some(previous_to_date)) => {
-            let prediction = if previous_to_date > 0.0 && previous > 0.0 {
-                current * previous / previous_to_date
-            } else if elapsed > 0 {
-                let cycle_seconds = window.current_end - window.current_start;
-                current * cycle_seconds as f64 / elapsed as f64
-            } else {
-                return None;
-            };
-            prediction.is_finite().then_some(prediction)
-        }
-        _ => None,
+    let previous_to_date = if seasonal_elapsed {
+        let previous_to_date_end = (window.previous_start + elapsed).min(window.current_start);
+        window_total(&rows, window.previous_start, previous_to_date_end)
+    } else {
+        None
+    };
+    let linear = || {
+        let prediction = current * cycle_seconds as f64 / elapsed as f64;
+        prediction.is_finite().then_some(prediction)
+    };
+    let prediction = match previous {
+        None => None,
+        Some(_) if !seasonal_elapsed => linear(),
+        Some(previous) => match previous_to_date {
+            Some(previous_to_date) if previous_to_date > 0.0 && previous > 0.0 => {
+                let prediction = current * previous / previous_to_date;
+                prediction.is_finite().then_some(prediction)
+            }
+            Some(_) => linear(),
+            None => None,
+        },
     };
     Some(CycleNumbers {
         previous_to_date,
@@ -506,6 +522,46 @@ mod tests {
             },
         ];
         assert_eq!(window_total(&reset, 3600, 14400), Some(80.0));
+    }
+
+    #[test]
+    fn change_totals_require_a_numeric_baseline_sum() {
+        let rows = vec![
+            StatRow {
+                start: 0,
+                end: 3600,
+                change: Some(0.0),
+                sum: None,
+            },
+            StatRow {
+                start: 3600,
+                end: 7200,
+                change: Some(10.0),
+                sum: Some(110.0),
+            },
+        ];
+        assert_eq!(window_total(&rows, 3600, 7200), None);
+    }
+
+    #[test]
+    fn leap_year_final_day_uses_linear_projection_not_current_total() {
+        let now = at(2024, 12, 31, 12);
+        let window = cycle_window("01-01", now).unwrap();
+        assert_eq!(window.current_start, at(2024, 1, 1, 0));
+        assert_eq!(window.current_end, at(2025, 1, 1, 0));
+        assert_eq!(window.previous_start, at(2023, 1, 1, 0));
+        let rows = full_year_rows(&window, |_| 1.0, |_| 1.0, now);
+        let stats = json!({ "sensor.gas": rows });
+        let numbers = compute_cycle(&window, &stats, "sensor.gas", now).unwrap();
+        let elapsed_hours = (latest_completed_cutoff(window.current_start, now).unwrap()
+            - window.current_start)
+            / 3600;
+        assert_eq!(numbers.current, elapsed_hours as f64);
+        assert_eq!(numbers.previous, Some((365 * 24) as f64));
+        assert_eq!(numbers.previous_to_date, None);
+        let expected = Some(numbers.current * (366 * 24) as f64 / elapsed_hours as f64);
+        assert_eq!(numbers.prediction, expected);
+        assert!(numbers.prediction != Some(numbers.current));
     }
 
     #[test]

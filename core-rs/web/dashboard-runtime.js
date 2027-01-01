@@ -617,7 +617,24 @@
     panel.note.textContent = "";
   }
 
+  function cycleSource(info) {
+    return info && typeof info.site_id === "string" ? info.site_id : "";
+  }
+
+  function startCycleRequest(panel) {
+    panel.withheld = false;
+    if (CYCLE_START_RE.test(panel.cycleStart)) {
+      setCycleLoading(panel);
+      requestCycle(panel);
+    } else {
+      showCycleUnavailable(panel);
+    }
+  }
+
   function requestCycle(panel) {
+    if (panel.withheld || !CYCLE_START_RE.test(panel.cycleStart)) {
+      return;
+    }
     if (!port) {
       showCycleUnavailable(panel);
       return;
@@ -655,6 +672,7 @@
       forecastRow: forecast.row,
       forecastDelta: delta,
       note: addPart(node, "span", "castellan-note"),
+      source: null,
       generation: 0,
       withheld: false
     };
@@ -662,9 +680,8 @@
       showCycleUnavailable(panel);
       return panel;
     }
-    requestCycle(panel);
     setInterval(function () {
-      if (box.offsetParent !== null) {
+      if (box.offsetParent !== null && !panel.withheld) {
         requestCycle(panel);
       }
     }, 900000);
@@ -810,6 +827,7 @@
         return;
       }
       if (status === "unavailable" || !info) {
+        cyclePanel.source = null;
         if (!cyclePanel.withheld) {
           cyclePanel.withheld = true;
           cyclePanel.generation += 1;
@@ -818,14 +836,24 @@
         }
         return;
       }
+      var source = cycleSource(info);
       if (cyclePanel.withheld) {
-        cyclePanel.withheld = false;
-        if (CYCLE_START_RE.test(cyclePanel.cycleStart)) {
-          setCycleLoading(cyclePanel);
-          requestCycle(cyclePanel);
-        } else {
-          showCycleUnavailable(cyclePanel);
-        }
+        cyclePanel.source = source;
+        startCycleRequest(cyclePanel);
+        return;
+      }
+      if (cyclePanel.source === null) {
+        cyclePanel.source = source;
+        startCycleRequest(cyclePanel);
+        return;
+      }
+      if (cyclePanel.source !== source) {
+        cyclePanel.source = source;
+        cyclePanel.generation += 1;
+        cyclePanel.requestId = "";
+        cyclePanel.withheld = true;
+        showCycleUnavailable(cyclePanel);
+        startCycleRequest(cyclePanel);
       }
       return;
     }
@@ -931,6 +959,13 @@
       var node = nodes[i];
       var entityId = String(node.getAttribute("data-castellan-entity") || "");
       var info = entities[entityId];
+      if (node.getAttribute("data-castellan-widget") === "cycle") {
+        var cycleStatus = statusOf(info);
+        mark(node, "data-castellan-status", cycleStatus);
+        mark(node, "data-castellan-alert", "");
+        renderWidget(node, info, cycleStatus);
+        continue;
+      }
       var isAction = node.hasAttribute("data-castellan-action");
       if (isAction) {
         var allowed = !!(info && info.can_control);
@@ -1009,6 +1044,7 @@
   function mergeEntity(entityId, data) {
     var current = entities[entityId] && typeof entities[entityId] === "object" ? entities[entityId] : {};
     var next = {
+      site_id: typeof current.site_id === "string" ? current.site_id : "",
       state: current.state,
       attributes: current.attributes && typeof current.attributes === "object" ? current.attributes : {},
       friendly_name: current.friendly_name,
@@ -1069,7 +1105,7 @@
       var entry = cyclePending[data.request_id];
       delete cyclePending[data.request_id];
       var cyclePanel = entry && entry.panel;
-      if (!cyclePanel || entry.generation !== cyclePanel.generation || cyclePanel.requestId !== data.request_id) {
+      if (!cyclePanel || cyclePanel.withheld || entry.generation !== cyclePanel.generation || cyclePanel.requestId !== data.request_id) {
         return;
       }
       if (data.ok === true && data.data && typeof data.data === "object" && !Array.isArray(data.data)) {
@@ -1134,6 +1170,14 @@
   }
 
   document.addEventListener("click", function (event) {
+    var origin = event.target;
+    while (origin && origin.nodeType === 1) {
+      if (origin.getAttribute("data-castellan-widget") === "cycle" ||
+          /(^| )castellan-cycle(-| |$)/.test(origin.getAttribute("class") || "")) {
+        return;
+      }
+      origin = origin.parentNode;
+    }
     var target = event.target;
     while (target && target.nodeType === 1 && !target.hasAttribute("data-castellan-action")) {
       // Using a tab, slider, History button or cycle widget must not fire an enclosing action.
