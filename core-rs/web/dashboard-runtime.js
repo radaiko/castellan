@@ -646,7 +646,8 @@
       type: "castellan:cycle",
       request_id: requestId,
       entity_id: panel.entityId,
-      cycle_start: panel.cycleStart
+      cycle_start: panel.cycleStart,
+      site_id: panel.source || cycleSource(entities[panel.entityId])
     });
   }
 
@@ -1174,6 +1175,7 @@
     while (origin && origin.nodeType === 1) {
       if (origin.getAttribute("data-castellan-widget") === "cycle" ||
           /(^| )castellan-cycle(-| |$)/.test(origin.getAttribute("class") || "")) {
+        event.preventDefault();
         return;
       }
       origin = origin.parentNode;

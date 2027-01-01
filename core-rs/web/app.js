@@ -2260,7 +2260,7 @@
         }
         const reply = { type: "castellan:cycle-result", request_id: job.requestId, ok: false };
         try {
-          reply.data = await api("/api/v1/dashboards/" + encodeURIComponent(job.dashboardId) + "/cycle?entity=" + encodeURIComponent(job.entityId) + "&cycle_start=" + encodeURIComponent(job.cycleStart));
+          reply.data = await api("/api/v1/dashboards/" + encodeURIComponent(job.dashboardId) + "/cycle?entity=" + encodeURIComponent(job.entityId) + "&cycle_start=" + encodeURIComponent(job.cycleStart) + "&site_id=" + encodeURIComponent(job.siteId));
           reply.ok = true;
         } catch {
           // The widget shows that the period total is not available.
@@ -2297,8 +2297,9 @@
       return;
     }
     if (data.type === "castellan:cycle") {
-      if (parseDashboardBinding(entityId) && typeof data.cycle_start === "string" && /^(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])$/.test(data.cycle_start)) {
-        state.dashboardCycleQueue.push({ dashboardId: dashboardId, channel: state.dashboardChannel, requestId: requestId, entityId: entityId, cycleStart: data.cycle_start });
+      if (parseDashboardBinding(entityId) && typeof data.cycle_start === "string" && /^(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])$/.test(data.cycle_start) &&
+          typeof data.site_id === "string" && /^[A-Za-z0-9_-]{1,80}$/.test(data.site_id)) {
+        state.dashboardCycleQueue.push({ dashboardId: dashboardId, channel: state.dashboardChannel, requestId: requestId, entityId: entityId, cycleStart: data.cycle_start, siteId: data.site_id });
         pumpDashboardCycle();
       }
       return;

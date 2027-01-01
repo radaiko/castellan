@@ -510,6 +510,7 @@ pub async fn get_dashboard_history(
 pub struct DashboardCycleQuery {
     pub entity: String,
     pub cycle_start: String,
+    pub site_id: String,
 }
 
 pub async fn get_dashboard_cycle(
@@ -528,6 +529,7 @@ pub async fn get_dashboard_cycle(
         &current,
         &query.entity,
         &query.cycle_start,
+        &query.site_id,
     )
     .await
     .map(Json)

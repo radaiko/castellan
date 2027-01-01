@@ -259,6 +259,7 @@ pub async fn dashboard_cycle<A: crate::live::ActionPrincipal + ?Sized>(
     actor: &A,
     binding: &str,
     cycle_start: &str,
+    expected_site: &str,
 ) -> Result<Value, AppError> {
     if parse_cycle_start(cycle_start).is_none() {
         return Err(AppError::Unprocessable(
@@ -278,6 +279,9 @@ pub async fn dashboard_cycle<A: crate::live::ActionPrincipal + ?Sized>(
     let (site_id, entity_id) = crate::live::visible_binding(state, actor.user(), binding, scope)
         .await?
         .ok_or_else(forbidden)?;
+    if site_id != expected_site {
+        return Err(forbidden());
+    }
     let Some((url, token)) = crate::live::load_connection(state, &site_id).await? else {
         return Err(AppError::Internal(
             "Home Assistant connection for this site is not configured".into(),
@@ -301,6 +305,7 @@ pub async fn dashboard_cycle<A: crate::live::ActionPrincipal + ?Sized>(
     let fresh_user = crate::live::revalidate_principal(state, actor).await?;
     if crate::live::visible_binding(state, &fresh_user, binding, scope).await?
         != Some((site_id.clone(), entity_id.clone()))
+        || site_id != expected_site
     {
         return Err(forbidden());
     }

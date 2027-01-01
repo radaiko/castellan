@@ -178,7 +178,16 @@ impl Fixture {
 
     async fn cycle(&self, html: &str, binding: &str, cycle_start: &str) -> Result<Value, AppError> {
         let scope = DashboardScope::Global;
-        dashboard_cycle(&self.state, html, &scope, &self.user, binding, cycle_start).await
+        dashboard_cycle(
+            &self.state,
+            html,
+            &scope,
+            &self.user,
+            binding,
+            cycle_start,
+            "s",
+        )
+        .await
     }
 
     async fn session_user(&self, token: &str) -> CurrentUser {
@@ -412,7 +421,8 @@ async fn cycle_rejects_after_session_revocation_or_role_demotion() {
             .unwrap();
         let current = f.session_user(&token).await;
         let scope = DashboardScope::Global;
-        let result = dashboard_cycle(&f.state, HTML, &scope, &current, "sensor.gas", &start).await;
+        let result =
+            dashboard_cycle(&f.state, HTML, &scope, &current, "sensor.gas", &start, "s").await;
         match forbidden_like {
             "unauthorized" => assert!(
                 matches!(result, Err(AppError::Unauthorized(_))),
@@ -434,4 +444,24 @@ async fn cycle_start_accepts_mm_dd_and_rejects_bad_values() {
     }
     // Keep Date/Month imports exercised for the helper's calendar semantics.
     let _ = Date::from_calendar_date(2024, Month::June, 13).unwrap();
+}
+
+#[tokio::test]
+async fn cycle_rejects_a_mismatched_source_site_before_contacting_home_assistant() {
+    let start = test_cycle_start();
+    let f = fixture().await;
+    f.allow_viewer().await;
+    let scope = DashboardScope::Global;
+    let result = dashboard_cycle(
+        &f.state,
+        HTML,
+        &scope,
+        &f.user,
+        "sensor.gas",
+        &start,
+        "other-site",
+    )
+    .await;
+    assert!(matches!(result, Err(AppError::Forbidden(_))), "{result:?}");
+    assert!(f.mock.lock().unwrap().commands.is_empty());
 }

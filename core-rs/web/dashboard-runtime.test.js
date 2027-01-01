@@ -923,6 +923,7 @@ test("cycle widget clears totals and re-requests when the resolved site changes"
   const env = createRuntime({ "sensor.gas": gasA }, [cycle]);
   env.intervals.forEach((fn) => fn());
   const first = env.actions.filter((item) => item.type === "castellan:cycle").pop();
+  assert.equal(first.site_id, "site-a");
   env.sendResult({
     type: "castellan:cycle-result",
     request_id: first.request_id,
@@ -939,6 +940,7 @@ test("cycle widget clears totals and re-requests when the resolved site changes"
   assert.equal(requests.length, 2, "source change requests fresh totals");
   const second = requests[1];
   assert.notEqual(second.request_id, first.request_id);
+  assert.equal(second.site_id, "site-b", "site switch request is pinned to the newly displayed site");
   const cleared = findClass(cycle, "castellan-cycle-value").map((node) => node.textContent);
   assert.ok(cleared.every((text) => text === "Loading..." || text === "Unavailable"), cleared.join(","));
 
