@@ -368,32 +368,6 @@ async fn fetch_stat_rows(
     Ok(rows)
 }
 
-fn hourly_total(rows: &[&StatRow], mut previous_sum: f64) -> Option<f64> {
-    let mut rows = rows.to_vec();
-    rows.sort_by_key(|row| (row.start, row.end));
-    let mut total = 0.0;
-    for row in rows {
-        if let Some(change) = row.change {
-            total += change.max(0.0);
-            if let Some(sum) = row.sum {
-                previous_sum = sum;
-            } else {
-                previous_sum += change;
-            }
-        } else {
-            let sum = row.sum?;
-            let difference = sum - previous_sum;
-            if difference >= 0.0 {
-                total += difference;
-            } else {
-                total += sum.max(0.0);
-            }
-            previous_sum = sum;
-        }
-    }
-    total.is_finite().then_some(total)
-}
-
 fn hourly_signed_total(rows: &[&StatRow], mut previous_sum: f64) -> Option<f64> {
     let mut rows = rows.to_vec();
     rows.sort_by_key(|row| (row.start, row.end));
@@ -449,16 +423,11 @@ fn hourly_replacement_ok(row: &StatRow, hourly: &[StatRow], daily: &[StatRow]) -
         let Some(baseline) = numeric_baseline(daily, row.start) else {
             return false;
         };
-        let difference = daily_sum - baseline;
-        let expected = if difference >= 0.0 {
-            difference
-        } else {
-            daily_sum.max(0.0)
-        };
-        let Some(actual) = hourly_total(&rows, baseline) else {
+        let expected_signed = daily_sum - baseline;
+        let Some(actual_signed) = hourly_signed_total(&rows, baseline) else {
             return false;
         };
-        if (actual - expected).abs() > 1e-6 * (1.0 + expected.abs()) {
+        if (actual_signed - expected_signed).abs() > 1e-6 * (1.0 + expected_signed.abs()) {
             return false;
         }
     } else {
@@ -1114,6 +1083,23 @@ mod tests {
         ];
         assert!(hourly_replacement_ok(&daily, &hourly, &[prior, daily]));
         let incomplete = vec![srow(0, 1800, Some(-80.0), None)];
+        assert!(!hourly_replacement_ok(&daily, &incomplete, &[prior, daily]));
+    }
+
+    #[test]
+    fn sum_only_replacement_reconciles_signed_endpoint() {
+        let prior = srow(-3600, 0, Some(0.0), Some(100.0));
+        let daily = srow(0, 10800, None, Some(105.0));
+        let complete = vec![
+            srow(0, 3600, Some(-80.0), None),
+            srow(3600, 7200, Some(5.0), None),
+            srow(7200, 10800, Some(80.0), None),
+        ];
+        assert!(hourly_replacement_ok(&daily, &complete, &[prior, daily]));
+        let incomplete = vec![
+            srow(0, 3600, Some(-80.0), None),
+            srow(3600, 7200, Some(5.0), None),
+        ];
         assert!(!hourly_replacement_ok(&daily, &incomplete, &[prior, daily]));
     }
 
