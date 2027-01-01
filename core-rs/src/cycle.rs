@@ -213,6 +213,7 @@ fn window_total(rows: &[StatRow], start: i64, end: i64) -> Option<f64> {
 }
 
 #[cfg(test)]
+#[cfg(test)]
 fn compute_cycle(
     window: &CycleWindow,
     result: &Value,
@@ -220,10 +221,15 @@ fn compute_cycle(
     now: i64,
 ) -> Option<CycleNumbers> {
     let rows = parse_rows(result, entity_id)?;
-    compute_cycle_rows(window, &rows, now)
+    compute_cycle_rows(window, &rows, now, &[])
 }
 
-fn compute_cycle_rows(window: &CycleWindow, rows: &[StatRow], now: i64) -> Option<CycleNumbers> {
+fn compute_cycle_rows(
+    window: &CycleWindow,
+    rows: &[StatRow],
+    now: i64,
+    failed_boundaries: &[i64],
+) -> Option<CycleNumbers> {
     let cutoff = rows
         .iter()
         .filter(|row| {
@@ -243,11 +249,24 @@ fn compute_cycle_rows(window: &CycleWindow, rows: &[StatRow], now: i64) -> Optio
     // the whole previous cycle, so there is no equal-duration seasonal shape.
     let seasonal_elapsed = elapsed < previous_cycle_seconds
         || (elapsed == previous_cycle_seconds && previous_cycle_seconds == cycle_seconds);
-    let current = window_total(rows, window.current_start, cutoff)?;
-    let previous = window_total(rows, window.previous_start, window.current_start);
+    let blocked = |start: i64, end: i64| failed_boundaries.iter().any(|&t| t == start || t == end);
+    let current = if blocked(window.current_start, cutoff) {
+        return None;
+    } else {
+        window_total(rows, window.current_start, cutoff)?
+    };
+    let previous = if blocked(window.previous_start, window.current_start) {
+        None
+    } else {
+        window_total(rows, window.previous_start, window.current_start)
+    };
     let previous_to_date = if seasonal_elapsed {
         let previous_to_date_end = (window.previous_start + elapsed).min(window.current_start);
-        window_total(rows, window.previous_start, previous_to_date_end)
+        if blocked(window.previous_start, previous_to_date_end) {
+            None
+        } else {
+            window_total(rows, window.previous_start, previous_to_date_end)
+        }
     } else {
         None
     };
@@ -275,56 +294,12 @@ fn compute_cycle_rows(window: &CycleWindow, rows: &[StatRow], now: i64) -> Optio
     })
 }
 
-async fn fetch_stat_rows(
-    url: &str,
-    token: &str,
-    entity_id: &str,
-    start: i64,
-    end: i64,
-    period: &str,
-) -> Result<Vec<StatRow>, AppError> {
-    let result = connector::fetch_statistics(
-        url,
-        token,
-        entity_id,
-        start,
-        end,
-        period,
-        &["change", "sum"],
-    )
-    .await
-    .map_err(|_| AppError::Internal("Home Assistant statistics request failed".into()))?;
-    Ok(parse_rows(&result, entity_id).unwrap_or_default())
+fn daily_row_containing(daily: &[StatRow], at: i64) -> Option<&StatRow> {
+    daily.iter().find(|row| row.start <= at && at < row.end)
 }
 
-fn expand_over_daily(daily: &[StatRow], mut start: i64, mut end: i64) -> (i64, i64) {
-    loop {
-        let mut changed = false;
-        for row in daily {
-            if row.start < end && row.end > start {
-                if row.start < start {
-                    start = row.start;
-                    changed = true;
-                }
-                if row.end > end {
-                    end = row.end;
-                    changed = true;
-                }
-            }
-        }
-        if !changed {
-            return (start, end);
-        }
-    }
-}
-
-fn boundary_region(daily: &[StatRow], at: i64) -> (i64, i64) {
-    let (start, end) = daily
-        .iter()
-        .find(|row| row.start <= at && at < row.end)
-        .map(|row| (row.start, row.end))
-        .unwrap_or((at - DAY_SECONDS, at + DAY_SECONDS));
-    expand_over_daily(daily, start, end)
+fn usable(row: &StatRow) -> bool {
+    row.change.is_some() || row.sum.is_some()
 }
 
 fn merge_regions(mut regions: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
@@ -347,12 +322,16 @@ fn merge_regions(mut regions: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
 
 fn combine_cycle_rows(
     daily: Vec<StatRow>,
-    regions: &[(i64, i64)],
+    replaced_rows: &[(i64, i64)],
     hourly: Vec<StatRow>,
 ) -> Vec<StatRow> {
     let mut rows: Vec<StatRow> = daily
         .into_iter()
-        .filter(|row| !regions.iter().any(|(s, e)| row.start < *e && row.end > *s))
+        .filter(|row| {
+            !replaced_rows
+                .iter()
+                .any(|(s, e)| row.start == *s && row.end == *e)
+        })
         .collect();
     rows.extend(hourly);
     rows.sort_by_key(|row| (row.start, row.end));
@@ -360,17 +339,43 @@ fn combine_cycle_rows(
     rows
 }
 
-/// Fetch daily statistics for the full cycle, plus hourly statistics around
-/// UTC boundaries and the current period. Daily rows follow Home Assistant's
-/// local timezone, so UTC boundaries inside those rows are replaced with
-/// hourly rows; faster than hourly rows for the whole year.
+async fn fetch_stat_rows(
+    url: &str,
+    token: &str,
+    entity_id: &str,
+    start: i64,
+    end: i64,
+    period: &str,
+    required: bool,
+) -> Result<Vec<StatRow>, AppError> {
+    let result = connector::fetch_statistics(
+        url,
+        token,
+        entity_id,
+        start,
+        end,
+        period,
+        &["change", "sum"],
+    )
+    .await
+    .map_err(|_| AppError::Internal("Home Assistant statistics request failed".into()))?;
+    let rows = parse_rows(&result, entity_id).unwrap_or_default();
+    if required && rows.is_empty() {
+        return Err(AppError::Internal("period total is not available".into()));
+    }
+    Ok(rows)
+}
+
+/// Fetch daily statistics for the full cycle, plus hourly statistics for each
+/// local day that contains a UTC boundary, and for the current period. Each
+/// daily row is replaced only when its own interval has hourly coverage.
 async fn cycle_statistics(
     url: &str,
     token: &str,
     entity_id: &str,
     window: &CycleWindow,
     now: i64,
-) -> Result<Vec<StatRow>, AppError> {
+) -> Result<(Vec<StatRow>, Vec<i64>), AppError> {
     let daily = fetch_stat_rows(
         url,
         token,
@@ -378,83 +383,116 @@ async fn cycle_statistics(
         window.previous_start - BASELINE_SECONDS,
         now,
         "day",
+        true,
     )
     .await?;
     let usable_cutoff = |rows: &[StatRow]| {
         rows.iter()
-            .filter(|row| {
-                row.start >= window.current_start
-                    && row.end <= now
-                    && (row.change.is_some() || row.sum.is_some())
-            })
+            .filter(|row| usable(row) && row.start >= window.current_start && row.end <= now)
             .map(|row| row.end)
             .max()
     };
-    let recent = expand_over_daily(&daily, now - 2 * DAY_SECONDS, now);
-    let mut recent_rows =
-        fetch_stat_rows(url, token, entity_id, recent.0, recent.1.min(now), "hour").await?;
-    let mut regions = vec![recent];
-    let mut cutoff = usable_cutoff(&recent_rows);
+    let recent_rows_indices: Vec<usize> = daily
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.end > now - 2 * DAY_SECONDS && row.start < now)
+        .map(|(i, _)| i)
+        .collect();
+    let mut day_regions: Vec<(i64, i64)> = recent_rows_indices
+        .iter()
+        .map(|&i| (daily[i].start, daily[i].end.min(now)))
+        .collect();
+    let mut hourly_rows = Vec::new();
+    let mut replaced_daily: Vec<(i64, i64)> = Vec::new();
+    let mut failed_boundaries: Vec<i64> = Vec::new();
+
+    let recent_regions = merge_regions(day_regions.clone());
+    for &(start, end) in &recent_regions {
+        if end > start {
+            hourly_rows
+                .extend(fetch_stat_rows(url, token, entity_id, start, end, "hour", false).await?);
+        }
+    }
+    let mut cutoff = usable_cutoff(&hourly_rows);
     if cutoff.is_none() {
-        // Sparse counters may have no hourly row in the last two days; fetch
-        // hourly rows for the latest populated day before choosing a cutoff.
         if let Some(day) = daily
             .iter()
-            .filter(|row| row.end <= now && (row.change.is_some() || row.sum.is_some()))
+            .filter(|row| row.end <= now && usable(row))
             .max_by_key(|row| row.end)
         {
-            let (s, e) = expand_over_daily(&daily, day.start, day.end);
-            let region = (s, e.min(now));
-            if region.1 > region.0
-                && !regions
-                    .iter()
-                    .any(|(rs, re)| region.0 >= *rs && region.1 <= *re)
-            {
+            let region = (day.start, day.end.min(now));
+            if region.1 > region.0 {
                 let extra =
-                    fetch_stat_rows(url, token, entity_id, region.0, region.1, "hour").await?;
-                recent_rows.extend(extra);
-                cutoff = usable_cutoff(&recent_rows);
-                regions.push(region);
+                    fetch_stat_rows(url, token, entity_id, region.0, region.1, "hour", false)
+                        .await?;
+                hourly_rows.extend(extra);
+                day_regions.push(region);
+                cutoff = usable_cutoff(&hourly_rows);
             }
         }
     }
+    let cutoff =
+        cutoff.ok_or_else(|| AppError::Internal("period total is not available".into()))?;
+    let elapsed = cutoff - window.current_start;
+    let current_cycle_seconds = window.current_end - window.current_start;
+    let previous_cycle_seconds = window.current_start - window.previous_start;
+    let seasonal_elapsed = elapsed < previous_cycle_seconds
+        || (elapsed == previous_cycle_seconds && previous_cycle_seconds == current_cycle_seconds);
     let mut boundaries = vec![window.previous_start, window.current_start];
-    if let Some(cutoff) = cutoff {
-        let elapsed = cutoff - window.current_start;
-        let current_cycle_seconds = window.current_end - window.current_start;
-        let previous_cycle_seconds = window.current_start - window.previous_start;
-        let seasonal_elapsed = elapsed < previous_cycle_seconds
-            || (elapsed == previous_cycle_seconds
-                && previous_cycle_seconds == current_cycle_seconds);
-        if seasonal_elapsed && elapsed > 0 {
-            boundaries.push((window.previous_start + elapsed).min(window.current_start));
+    if seasonal_elapsed && elapsed > 0 {
+        boundaries.push((window.previous_start + elapsed).min(window.current_start));
+    }
+    let mut boundary_rows: Vec<(i64, i64, i64)> = Vec::new();
+    for &t in &boundaries {
+        let aligned = daily.iter().any(|row| row.start == t || row.end == t);
+        if aligned {
+            continue;
+        }
+        if let Some(row) = daily_row_containing(&daily, t) {
+            let key = (row.start, row.end);
+            if !boundary_rows
+                .iter()
+                .any(|(s, e, _)| *s == key.0 && *e == key.1)
+            {
+                boundary_rows.push((row.start, row.end, t));
+                day_regions.push((row.start, row.end.min(now)));
+            }
+        } else {
+            failed_boundaries.push(t);
         }
     }
-    regions.push(boundary_region(&daily, window.previous_start));
-    regions.push(boundary_region(&daily, window.current_start));
-    for &t in boundaries.iter().skip(2) {
-        regions.push(boundary_region(&daily, t));
-    }
-    let regions = merge_regions(regions);
-    let mut hourly_rows = recent_rows;
-    let mut replace_regions = Vec::new();
+    let regions = merge_regions(day_regions);
     for &(start, end) in &regions {
-        let end = end.min(now);
-        if end > start && !(start >= recent.0 && end <= recent.1) {
-            hourly_rows.extend(fetch_stat_rows(url, token, entity_id, start, end, "hour").await?);
+        let already_recent = recent_regions.iter().any(|(s, e)| start >= *s && end <= *e);
+        let already_fallback = hourly_rows.iter().any(|h| h.start >= start && h.end <= end);
+        if !already_recent && !already_fallback && end > start {
+            let fetched = fetch_stat_rows(url, token, entity_id, start, end, "hour", false).await?;
+            hourly_rows.extend(fetched);
         }
-        let has_rows = hourly_rows.iter().any(|row| {
-            row.start >= start && row.end <= end && (row.change.is_some() || row.sum.is_some())
-        });
-        let overlapping_daily = daily.iter().any(|row| row.start < end && row.end > start);
-        if has_rows {
-            replace_regions.push((start, end));
-        } else if overlapping_daily && boundaries.iter().any(|&t| t >= start && t < end) {
-            return Err(AppError::Internal("period total is not available".into()));
-        }
-        // Otherwise keep the daily rows if an interior replacement is missing.
     }
-    Ok(combine_cycle_rows(daily, &replace_regions, hourly_rows))
+    for row in &daily {
+        if row.end > now || row.start < window.previous_start - BASELINE_SECONDS {
+            continue;
+        }
+        let has_hourly = hourly_rows
+            .iter()
+            .any(|h| usable(h) && h.start >= row.start && h.end <= row.end);
+        if has_hourly {
+            replaced_daily.push((row.start, row.end));
+        } else if let Some((_, _, t)) = boundary_rows
+            .iter()
+            .find(|(s, e, _)| *s == row.start && *e == row.end)
+        {
+            failed_boundaries.push(*t);
+        }
+    }
+    if !hourly_rows.iter().any(|h| h.end == cutoff && usable(h)) {
+        return Err(AppError::Internal("period total is not available".into()));
+    }
+    Ok((
+        combine_cycle_rows(daily, &replaced_daily, hourly_rows),
+        failed_boundaries,
+    ))
 }
 
 /// Billing-period totals for one entity bound in this dashboard, for a viewer
@@ -497,7 +535,8 @@ pub async fn dashboard_cycle<A: crate::live::ActionPrincipal + ?Sized>(
     };
     let now = OffsetDateTime::now_utc().unix_timestamp();
     let window = cycle_window(cycle_start, now)?;
-    let rows = cycle_statistics(&url, token.as_str(), &entity_id, &window, now).await?;
+    let (rows, failed_boundaries) =
+        cycle_statistics(&url, token.as_str(), &entity_id, &window, now).await?;
     // Revalidate the exact session/account after Home Assistant answered, then
     // check current visibility (role, selection, kind) before returning data.
     let fresh_user = crate::live::revalidate_principal(state, actor).await?;
@@ -507,7 +546,7 @@ pub async fn dashboard_cycle<A: crate::live::ActionPrincipal + ?Sized>(
     {
         return Err(forbidden());
     }
-    let numbers = compute_cycle_rows(&window, &rows, now)
+    let numbers = compute_cycle_rows(&window, &rows, now, &failed_boundaries)
         .ok_or_else(|| AppError::Internal("period total is not available".into()))?;
     Ok(json!({
         "previous_to_date": numbers.previous_to_date,

@@ -333,6 +333,109 @@ async fn cycle_needs_a_bound_entity_a_valid_start_and_a_bucket_role() {
     assert!(f.mock.lock().unwrap().commands.is_empty());
 }
 
+fn shifted_daily_and_hourly(cycle_start: &str) -> (i64, i64, Value, Value) {
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let window = cycle_window(cycle_start, now).unwrap();
+    let anchor = window.previous_start - 2 * 3600; // local midnight at UTC-2
+    let mut daily = Vec::new();
+    let mut hourly = Vec::new();
+    let mut day = anchor;
+    let mut day_sum = 0.0;
+    while day < now + 86400 {
+        day_sum += 24.0;
+        daily.push(json!({
+            "start": day * 1000, "end": (day + 86400) * 1000,
+            "change": 24.0, "sum": day_sum
+        }));
+        for hour in 0..24 {
+            let start = day + hour * 3600;
+            hourly.push(json!({
+                "start": start * 1000, "end": (start + 3600) * 1000,
+                "change": 1.0, "sum": day_sum - 24.0 + (hour + 1) as f64
+            }));
+        }
+        day += 86400;
+    }
+    let cutoff = hourly
+        .iter()
+        .filter_map(|row| row["end"].as_i64())
+        .map(|ms| ms / 1000)
+        .filter(|end| *end <= now)
+        .max()
+        .unwrap();
+    (
+        now,
+        cutoff,
+        json!({ "sensor.gas": daily }),
+        json!({ "sensor.gas": hourly }),
+    )
+}
+
+#[tokio::test]
+async fn shifted_local_midnight_uses_hourly_boundaries_and_daily_interior() {
+    let start = test_cycle_start();
+    let (now, cutoff, daily, hourly) = shifted_daily_and_hourly(&start);
+    let window = cycle_window(&start, now).unwrap();
+    let f = fixture_with(MockCycle {
+        daily: Some(daily),
+        hourly: Some(hourly),
+        ..Default::default()
+    })
+    .await;
+    f.allow_viewer().await;
+    let out = f.cycle(HTML, "sensor.gas", &start).await.unwrap();
+    let expected_current = (cutoff - window.current_start) as f64 / 3600.0;
+    let expected_previous = (window.current_start - window.previous_start) as f64 / 3600.0;
+    assert_eq!(out["current"], expected_current);
+    assert_eq!(out["previous"], expected_previous);
+    assert_eq!(out["previous_to_date"], expected_current);
+    assert_eq!(out["prediction"], expected_previous);
+
+    let commands = f.mock.lock().unwrap().commands.clone();
+    assert!(commands.iter().any(|c| c["period"] == "day"));
+    assert!(commands.iter().any(|c| c["period"] == "hour"));
+    // Every hourly request should cover only a small boundary/recent region.
+    for command in commands.iter().filter(|c| c["period"] == "hour") {
+        let start =
+            OffsetDateTime::parse(command["start_time"].as_str().unwrap(), &Rfc3339).unwrap();
+        let end = OffsetDateTime::parse(command["end_time"].as_str().unwrap(), &Rfc3339).unwrap();
+        assert!((end - start).whole_seconds() <= 4 * 86400);
+    }
+}
+
+#[tokio::test]
+async fn missing_previous_hourly_boundary_keeps_current_and_nulls_comparison() {
+    let start = test_cycle_start();
+    let (now, cutoff, daily, hourly) = shifted_daily_and_hourly(&start);
+    let window = cycle_window(&start, now).unwrap();
+    // Drop hourly rows around previous_start so that boundary cannot be reconstructed.
+    let filtered: Vec<Value> = hourly["sensor.gas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| {
+            let at = row["start"].as_i64().unwrap() / 1000;
+            at < window.previous_start - 3 * 3600 || at > window.previous_start + 3 * 3600
+        })
+        .cloned()
+        .collect();
+    let f = fixture_with(MockCycle {
+        daily: Some(daily),
+        hourly: Some(json!({ "sensor.gas": filtered })),
+        ..Default::default()
+    })
+    .await;
+    f.allow_viewer().await;
+    let out = f.cycle(HTML, "sensor.gas", &start).await.unwrap();
+    assert_eq!(
+        out["current"],
+        (cutoff - window.current_start) as f64 / 3600.0
+    );
+    assert!(out["previous"].is_null(), "{out}");
+    assert!(out["previous_to_date"].is_null(), "{out}");
+    assert!(out["prediction"].is_null(), "{out}");
+}
+
 #[tokio::test]
 async fn cycle_totals_use_statistics_changes_and_leak_only_numbers() {
     let start = test_cycle_start();
