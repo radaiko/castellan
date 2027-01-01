@@ -34,7 +34,7 @@ def test_clicking_cycle_inside_label_does_not_fire_action(tmp_path):
         assert resp.status_code == 201, resp.text
         client.close()
         with sync_playwright() as pw:
-            browser = pw.chromium.launch(headless=True)
+            browser = pw.chromium.launch(headless=True, chromium_sandbox=True)
             page = browser.new_page()
             action_requests = []
             page.on("request", lambda req: action_requests.append(req.url) if "/actions" in req.url else None)
