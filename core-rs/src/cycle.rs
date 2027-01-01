@@ -394,6 +394,32 @@ fn hourly_reset_consumption(rows: &[&StatRow], mut previous_sum: f64) -> Option<
     total.is_finite().then_some(total)
 }
 
+fn hourly_window_consumption(rows: &[&StatRow], mut previous_sum: f64) -> Option<f64> {
+    let mut rows = rows.to_vec();
+    rows.sort_by_key(|row| (row.start, row.end));
+    let mut total = 0.0;
+    for row in rows {
+        if let Some(change) = row.change {
+            total += change.max(0.0);
+            if let Some(sum) = row.sum {
+                previous_sum = sum;
+            } else {
+                previous_sum += change;
+            }
+        } else {
+            let sum = row.sum?;
+            let difference = sum - previous_sum;
+            if difference >= 0.0 {
+                total += difference;
+            } else {
+                total += sum.max(0.0);
+            }
+            previous_sum = sum;
+        }
+    }
+    total.is_finite().then_some(total)
+}
+
 fn hourly_signed_total(rows: &[&StatRow], mut previous_sum: f64) -> Option<f64> {
     let mut rows = rows.to_vec();
     rows.sort_by_key(|row| (row.start, row.end));
@@ -408,7 +434,11 @@ fn hourly_signed_total(rows: &[&StatRow], mut previous_sum: f64) -> Option<f64> 
             }
         } else {
             let sum = row.sum?;
-            total += sum - previous_sum;
+            if sum < previous_sum {
+                total += sum.max(0.0);
+            } else {
+                total += sum - previous_sum;
+            }
             previous_sum = sum;
         }
     }
@@ -454,10 +484,12 @@ fn hourly_replacement_ok(row: &StatRow, hourly: &[StatRow], daily: &[StatRow]) -
         row.sum.zip(baseline).map(|(sum, baseline)| sum - baseline)
     };
     let all_changes = ordered.iter().all(|h| h.change.is_some());
-    let signed_actual = if all_changes {
+    let signed_actual = if let Some(baseline) = baseline {
+        hourly_signed_total(&ordered, baseline)
+    } else if all_changes {
         Some(ordered.iter().filter_map(|h| h.change).sum::<f64>())
     } else {
-        baseline.and_then(|baseline| hourly_signed_total(&ordered, baseline))
+        None
     };
     let signed_ok = match (expected_signed, signed_actual) {
         (Some(expected), Some(actual)) => {
@@ -465,33 +497,9 @@ fn hourly_replacement_ok(row: &StatRow, hourly: &[StatRow], daily: &[StatRow]) -
         }
         _ => false,
     };
-    let expected_consumption = if let Some(change) = row.change {
-        Some(change.max(0.0))
-    } else {
-        row.sum.zip(baseline).map(|(sum, baseline)| {
-            let difference = sum - baseline;
-            if difference >= 0.0 {
-                difference
-            } else {
-                sum.max(0.0)
-            }
-        })
-    };
-    let hourly_consumption =
-        baseline.and_then(|baseline| hourly_reset_consumption(&ordered, baseline));
-    let consumption_matches = match (expected_consumption, hourly_consumption) {
-        (Some(expected), Some(actual)) => {
-            (actual - expected).abs() <= 1e-6 * (1.0 + expected.abs())
-        }
-        _ => false,
-    };
-    if signed_ok {
-        if inferred_drop && !consumption_matches {
-            return false;
-        }
-    } else {
+    if !signed_ok {
         let explicit_changes = row.change.is_some() && all_changes;
-        if explicit_changes || row.change.is_some_and(|change| change < 0.0) {
+        if explicit_changes {
             return false;
         }
         let reset_evidence = inferred_drop
@@ -499,7 +507,34 @@ fn hourly_replacement_ok(row: &StatRow, hourly: &[StatRow], daily: &[StatRow]) -
                 .sum
                 .zip(baseline)
                 .is_some_and(|(sum, baseline)| sum < baseline);
-        if !reset_evidence || !consumption_matches {
+        if !reset_evidence {
+            return false;
+        }
+        let expected_consumption = if let Some(change) = row.change {
+            change.max(0.0)
+        } else if let (Some(sum), Some(baseline)) = (row.sum, baseline) {
+            let difference = sum - baseline;
+            if difference >= 0.0 {
+                difference
+            } else {
+                sum.max(0.0)
+            }
+        } else {
+            return false;
+        };
+        let Some(baseline) = baseline else {
+            return false;
+        };
+        let Some(actual_signed) = hourly_reset_consumption(&ordered, baseline) else {
+            return false;
+        };
+        let Some(actual_window) = hourly_window_consumption(&ordered, baseline) else {
+            return false;
+        };
+        let tolerance = 1e-6 * (1.0 + expected_consumption.abs());
+        if (actual_signed - expected_consumption).abs() > tolerance
+            || (actual_window - expected_consumption).abs() > tolerance
+        {
             return false;
         }
     }
@@ -1370,6 +1405,25 @@ mod tests {
         let daily = srow(0, 3600, Some(0.0), None);
         let hourly = vec![srow(0, 3600, None, Some(0.0))];
         assert!(hourly_replacement_ok(&daily, &hourly, &[prior5, daily]));
+    }
+
+    #[test]
+    fn reset_aware_signed_total_reconciles_negative_changes() {
+        let prior = srow(-3600, 0, Some(0.0), Some(100.0));
+        // Daily -100 ending 0 must reject hourly sum 80 then -80 (counts 80).
+        let daily = srow(0, 7200, Some(-100.0), Some(0.0));
+        let hourly = vec![
+            srow(0, 3600, None, Some(80.0)),
+            srow(3600, 7200, Some(-80.0), Some(0.0)),
+        ];
+        assert!(!hourly_replacement_ok(&daily, &hourly, &[prior, daily]));
+        // Daily -5 ending 5 accepts hourly -10 ending 90 then sum-only 5.
+        let daily = srow(0, 7200, Some(-5.0), Some(5.0));
+        let hourly = vec![
+            srow(0, 3600, Some(-10.0), Some(90.0)),
+            srow(3600, 7200, None, Some(5.0)),
+        ];
+        assert!(hourly_replacement_ok(&daily, &hourly, &[prior, daily]));
     }
 
     #[test]
